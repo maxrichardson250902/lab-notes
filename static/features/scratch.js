@@ -1036,6 +1036,102 @@ function _spSeedMetadataFromSchema(rawSchema) {
 // during Save-to-Entry so the workflow doc records what the run actually
 // used (primers/temps/samples). Skipped silently if schema or metadata
 // are empty — no visual clutter when there's nothing to say.
+
+/* Extract the wells-like table from a run's metadata for the data-wells
+   attribute stashed on the ported workflow block. Returns
+   { label, columns: [...], rows: [{...}] } or null if there's no wells
+   field or it hasn't been filled in. Prefers a field with id='wells'
+   (matches dna_gel / sds_page presets), falls back to the first
+   type=table field with rows. Kept minimal — just what gel-annotation
+   needs to reconstruct lane data. */
+function _spExtractWellsForPort(rs) {
+  var schema = _spParseSchema(rs.protocol && rs.protocol.metadata_schema);
+  if (!schema || !Array.isArray(schema.fields)) return null;
+  var meta = rs.metadata || {};
+  var field = null;
+  for (var i = 0; i < schema.fields.length; i++) {
+    if (schema.fields[i].id === 'wells' && schema.fields[i].type === 'table' &&
+        Array.isArray(meta[schema.fields[i].id]) && meta[schema.fields[i].id].length) {
+      field = schema.fields[i]; break;
+    }
+  }
+  if (!field) {
+    for (var j = 0; j < schema.fields.length; j++) {
+      if (schema.fields[j].type === 'table' &&
+          Array.isArray(meta[schema.fields[j].id]) && meta[schema.fields[j].id].length) {
+        field = schema.fields[j]; break;
+      }
+    }
+  }
+  if (!field) return null;
+  return {
+    label: field.label || field.id,
+    columns: field.columns || [],
+    rows: meta[field.id],
+  };
+}
+
+
+/* Render the run's TICKED recipe rows (the ones the user marked as
+   "added" via the checkbox column in the run form) as a small table
+   for the ported workflow block. Only ticked rows are included —
+   unticked rows aren't part of the "what was actually done" record.
+
+   Applies the current scaling factor to the volume column so numbers
+   in the workflow match what was pipetted. Returns '' if the recipe
+   has no rows or none were ticked. */
+function _spRenderCheckedRecipeForWorkflow(rs) {
+  if (!rs || !rs.recipe || !Array.isArray(rs.recipe.rows) || !rs.recipe.rows.length) return '';
+  var addedTables = (rs.recipe._addedTables) || {};
+  /* Currently the run form renders a single recipe table (tableIndex=0).
+     Iterate all _addedTables keys to be forward-compatible with any
+     multi-table recipes that might land later. */
+  var keys = Object.keys(addedTables);
+  if (!keys.length) return '';
+  var cols = rs.recipe.columns || [];
+  if (!cols.length) return '';
+  var volCol = _volColIndex(cols);
+  var scaling = !!rs.scaling;
+  var factor = rs.scaleFactor || 1;
+
+  var html = '';
+  keys.forEach(function(key) {
+    var addedRow = addedTables[key] || [];
+    /* Collect ticked rows for THIS table index. For key='0' use
+       rs.recipe.rows; other keys have no in-run data source today, so
+       they're skipped. */
+    if (key !== '0') return;
+    var checkedRows = [];
+    for (var i = 0; i < rs.recipe.rows.length; i++) {
+      if (addedRow[i]) checkedRows.push(rs.recipe.rows[i]);
+    }
+    if (!checkedRows.length) return;
+    html += '<div style="margin-top:6px"><strong>Reagents added</strong>';
+    html += '<table><thead><tr>';
+    cols.forEach(function(c) { html += '<th>' + _gelEsc(c) + '</th>'; });
+    html += '</tr></thead><tbody>';
+    checkedRows.forEach(function(row) {
+      html += '<tr>';
+      cols.forEach(function(_, ci) {
+        var val = row[ci] || '';
+        /* Apply scaling to the volume column, matching how the run form
+           displays scaled values. Non-numeric cells and fill-to-volume
+           strings are left as-is (rare edge case; the notebook entry
+           path in this same function has richer handling if needed). */
+        if (ci === volCol && scaling && factor && val) {
+          var n = parseFloat(val);
+          if (!isNaN(n)) val = (n * factor).toFixed(2).replace(/\.00$/, '') + ' (scaled)';
+        }
+        html += '<td>' + _gelEsc(String(val)) + '</td>';
+      });
+      html += '</tr>';
+    });
+    html += '</tbody></table></div>';
+  });
+  return html;
+}
+
+
 function _spRenderMetaForWorkflow(rs) {
   var schema = _spParseSchema(rs.protocol && rs.protocol.metadata_schema);
   var meta = rs.metadata || {};
@@ -1098,8 +1194,20 @@ function _spRenderMetaTable(f, values) {
   if (!Array.isArray(values[f.id])) values[f.id] = [];
   var rows = values[f.id];
   var cols = f.columns || [];
+  /* Two small action buttons in the label row:
+     — Paste: opens a modal, parses TSV/CSV/markdown, strict-validates
+       against the schema, replaces the current rows on Import.
+     — Copy prompt: puts a prefilled LLM prompt on the clipboard
+       (column schema + current rows or empty placeholders) so you can
+       paste it straight into Claude/ChatGPT and get back a TSV to
+       feed back through the Paste flow. */
   var h = '<div class="sp-meta-field sp-meta-table">' +
-    '<label>' + esc(f.label || f.id) + ' <span style="color:#8a7f72;font-weight:normal">(' + rows.length + ' row' + (rows.length === 1 ? '' : 's') + ')</span></label>' +
+    '<label style="display:flex;align-items:baseline;gap:10px">' +
+      '<span>' + esc(f.label || f.id) + ' <span style="color:#8a7f72;font-weight:normal">(' + rows.length + ' row' + (rows.length === 1 ? '' : 's') + ')</span></span>' +
+      '<span style="flex:1"></span>' +
+      '<button class="sp-meta-tblbtn" onclick="_spMetaTablePastePrompt(\'' + esc(f.id) + '\')" title="Paste TSV, CSV, or markdown-table rows here (columns must match the schema)">\uD83D\uDCCB Paste</button>' +
+      '<button class="sp-meta-tblbtn" onclick="_spMetaTableCopyPrompt(\'' + esc(f.id) + '\')" title="Copy an LLM prompt to your clipboard — paste it into Claude/ChatGPT and it will respond with a TSV you can paste back">\uD83D\uDCE4 Copy prompt</button>' +
+    '</label>' +
     '<table><thead><tr>';
   cols.forEach(function(c) {
     h += '<th>' + esc(c.label || c.id) + '</th>';
@@ -1120,6 +1228,279 @@ function _spRenderMetaTable(f, values) {
     '<button class="sp-meta-addrow" onclick="_spMetaTableAddRow(\'' + esc(f.id) + '\')">+ Add row</button>' +
   '</div>';
   return h;
+}
+
+
+/* ═════════════════════════════════════════════════════════════════════
+   Paste + Copy for meta-table fields
+   ═════════════════════════════════════════════════════════════════════
+   Both operate on the CURRENT active protocol run's metadata. Paste
+   validates strictly against the schema's columns — anything that
+   doesn't map cleanly is refused with a plain-English message so the
+   user can reformat their input.
+   ══════════════════════════════════════════════════════════════════ */
+
+/* Parse a text blob into cell rows. Auto-detects TSV, markdown pipe
+   tables, CSV, and whitespace-separated fallback. Auto-drops a header
+   row when the first line's cells match schema column ids or labels.
+   Strips ```-fenced code blocks (LLM output is usually fenced). Returns
+   { rows: [{colId: value, …}, …], format: 'tsv|md|csv|ws' } on success
+   or { error: 'string reason' } on failure. */
+function _spParseTablePaste(text, cols) {
+  if (!text || !text.trim()) return { error: 'Nothing pasted' };
+  // Strip leading/trailing code fences (```tsv, ```csv, ```, etc.)
+  text = text.replace(/^\s*```(?:\w+)?\s*\n/, '').replace(/\n\s*```\s*$/, '').trim();
+  var raw = text.split(/\r?\n/).map(function(l) { return l.trim(); }).filter(function(l) { return l.length > 0; });
+  if (!raw.length) return { error: 'Nothing to import' };
+
+  // Detect format — check in priority order. Markdown pipe wins if any
+  // line contains |, since spreadsheet TSV/CSV rarely contains | in the
+  // wild. Then tab-separated. Then comma-separated. Whitespace fallback.
+  var isMd  = raw.some(function(l) { return /\|/.test(l); });
+  var isTsv = !isMd && raw.some(function(l) { return /\t/.test(l); });
+  var isCsv = !isMd && !isTsv && raw.some(function(l) { return /,/.test(l); });
+  var format = isMd ? 'md' : (isTsv ? 'tsv' : (isCsv ? 'csv' : 'ws'));
+
+  var rows;
+  if (format === 'md') {
+    // Strip surrounding | on each line, drop separator rows (|---|---|)
+    rows = raw
+      .map(function(l) { return l.replace(/^\|/, '').replace(/\|$/, ''); })
+      .filter(function(l) { return !/^\s*:?-{2,}:?(\s*\|\s*:?-{2,}:?)*\s*$/.test(l); })
+      .map(function(l) { return l.split('|').map(function(c) { return c.trim(); }); });
+  } else if (format === 'tsv') {
+    rows = raw.map(function(l) { return l.split('\t').map(function(c) { return c.trim(); }); });
+  } else if (format === 'csv') {
+    /* Simple CSV split — no quoted-comma handling. Sufficient for lab
+       inputs where users tend to have clean cells. Real CSVs with
+       embedded commas should be pasted as TSV instead. */
+    rows = raw.map(function(l) { return l.split(',').map(function(c) { return c.trim(); }); });
+  } else {
+    /* Fallback: split on runs of 2+ spaces or tabs. Fragile — the copy-
+       prompt output uses TSV so users using our own round-trip won't
+       hit this path. */
+    rows = raw.map(function(l) { return l.split(/\t+|\s{2,}/).map(function(c) { return c.trim(); }); });
+  }
+
+  // Auto-skip a header row if the first line looks like column IDs/labels
+  if (rows.length > 1) {
+    var first = rows[0].map(function(c) { return String(c).toLowerCase(); });
+    var idSet = {}, labelSet = {};
+    cols.forEach(function(c) {
+      idSet[String(c.id).toLowerCase()] = true;
+      if (c.label) labelSet[String(c.label).toLowerCase()] = true;
+    });
+    var matches = first.filter(function(cell) { return idSet[cell] || labelSet[cell]; }).length;
+    if (matches >= Math.max(1, Math.ceil(cols.length / 2))) {
+      rows.shift();
+    }
+  }
+
+  // Strict validation. Collect up to 5 errors so the user can fix them
+  // in one pass. Everything must map cleanly — no partial imports.
+  var errs = [];
+  var expectedN = cols.length;
+  rows.forEach(function(r, i) {
+    if (r.length !== expectedN) {
+      errs.push('Row ' + (i + 1) + ' has ' + r.length + ' cells (expected ' + expectedN + ')');
+      return;
+    }
+    cols.forEach(function(c, ci) {
+      if (c.type === 'number' && r[ci] !== '' && r[ci] != null) {
+        var n = parseFloat(r[ci]);
+        if (isNaN(n)) {
+          errs.push('Row ' + (i + 1) + ' \u00b7 column "' + (c.label || c.id) + '": "' + r[ci] + '" is not a number');
+        }
+      }
+    });
+  });
+  if (errs.length) {
+    return {
+      error: errs.slice(0, 5).join('\n') + (errs.length > 5 ? '\n\u2026 and ' + (errs.length - 5) + ' more' : ''),
+      format: format,
+    };
+  }
+
+  // Build row objects mapped by column id, coercing numbers where set.
+  var rowObjs = rows.map(function(r) {
+    var o = {};
+    cols.forEach(function(c, ci) {
+      var v = r[ci] == null ? '' : r[ci];
+      if (c.type === 'number' && v !== '') {
+        var n = parseFloat(v);
+        v = isNaN(n) ? v : n;
+      }
+      o[c.id] = v;
+    });
+    return o;
+  });
+  return { rows: rowObjs, format: format };
+}
+
+
+/* Open the paste-rows modal for a specific table field. Textarea +
+   Cancel/Import buttons. Import calls _spMetaTablePasteImport which
+   either populates the table or shows an inline error. */
+function _spMetaTablePastePrompt(fieldId) {
+  var rs = _scratchProtoRun; if (!rs) return;
+  var schema = _spParseSchema(rs.protocol && rs.protocol.metadata_schema);
+  if (!schema || !schema.fields) return;
+  var f = null;
+  for (var i = 0; i < schema.fields.length; i++) {
+    if (schema.fields[i].id === fieldId) { f = schema.fields[i]; break; }
+  }
+  if (!f || f.type !== 'table') return;
+
+  var cols = f.columns || [];
+  var colDesc = cols.map(function(c) {
+    return (c.label || c.id) + (c.type === 'number' ? ' (number)' : '');
+  }).join(' \u00b7 ');
+
+  var overlay = document.createElement('div');
+  overlay.className = 'sp-paste-ov';
+  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.4);z-index:10000;display:flex;align-items:center;justify-content:center';
+  overlay.onclick = function(e) { if (e.target === overlay) overlay.remove(); };
+
+  var modal = document.createElement('div');
+  modal.style.cssText = 'background:#faf8f4;border:1px solid #d5cec0;border-radius:8px;padding:20px;width:min(640px,92vw);max-height:80vh;overflow:auto;box-shadow:0 12px 40px rgba(0,0,0,0.2)';
+  modal.onclick = function(e) { e.stopPropagation(); };
+  modal.innerHTML =
+    '<h3 style="margin:0 0 6px;font-size:16px;color:#4a4139">Paste rows for "' + esc(f.label || f.id) + '"</h3>' +
+    '<div style="font-size:12px;color:#6a5f52;margin-bottom:12px">Expected columns (in order): <code style="background:#ece7dd;padding:2px 6px;border-radius:3px">' + esc(colDesc) + '</code></div>' +
+    '<div style="font-size:11px;color:#8a7f72;margin-bottom:6px">Accepts TSV (from Excel/Sheets), CSV, or a markdown pipe table. A header row is auto-detected and skipped.</div>' +
+    '<textarea id="sp-paste-ta" style="width:100%;height:180px;font-family:\'SF Mono\',Monaco,Consolas,monospace;font-size:12px;padding:10px;border:1px solid #d5cec0;border-radius:4px;resize:vertical;box-sizing:border-box" placeholder="Paste your rows here\u2026"></textarea>' +
+    '<div id="sp-paste-err" style="color:#c25a4a;font-size:12px;margin-top:10px;white-space:pre-line;min-height:1.2em;line-height:1.5"></div>' +
+    '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px">' +
+      '<button class="btn" onclick="this.closest(\'.sp-paste-ov\').remove()" style="padding:7px 14px">Cancel</button>' +
+      '<button class="btn primary" style="padding:7px 14px;background:#5b7a5e;color:#fff;border:none;border-radius:4px;cursor:pointer" onclick="_spMetaTablePasteImport(\'' + esc(fieldId) + '\')">Import</button>' +
+    '</div>';
+  overlay.appendChild(modal);
+  document.body.appendChild(overlay);
+  setTimeout(function() {
+    var ta = document.getElementById('sp-paste-ta');
+    if (ta) ta.focus();
+  }, 50);
+}
+
+function _spMetaTablePasteImport(fieldId) {
+  var rs = _scratchProtoRun; if (!rs) return;
+  var schema = _spParseSchema(rs.protocol && rs.protocol.metadata_schema);
+  if (!schema || !schema.fields) return;
+  var f = null;
+  for (var i = 0; i < schema.fields.length; i++) {
+    if (schema.fields[i].id === fieldId) { f = schema.fields[i]; break; }
+  }
+  if (!f) return;
+  var ta = document.getElementById('sp-paste-ta');
+  var errEl = document.getElementById('sp-paste-err');
+  if (!ta || !errEl) return;
+  var parsed = _spParseTablePaste(ta.value, f.columns || []);
+  if (parsed.error) {
+    errEl.textContent = 'Cannot import:\n' + parsed.error + '\n\nPlease reformat the pasted content so it has one row per line and one cell per column (' + (f.columns || []).length + ' columns expected).';
+    return;
+  }
+  if (!rs.metadata) rs.metadata = {};
+  rs.metadata[fieldId] = parsed.rows;
+  _saveRun(rs);
+  var overlay = document.querySelector('.sp-paste-ov');
+  if (overlay) overlay.remove();
+  // Re-render the meta panel so the table shows new rows
+  var el = document.getElementById('sp-meta-panel');
+  if (el) el.innerHTML = _spRenderMetaPanel(rs);
+  toast('Imported ' + parsed.rows.length + ' row' + (parsed.rows.length === 1 ? '' : 's') + ' (' + parsed.format + ')');
+}
+
+
+/* Build an LLM-oriented prompt describing the table's schema + current
+   rows, put it on the clipboard, toast confirming. The LLM's response
+   can be pasted back through the Paste flow. */
+function _spMetaTableCopyPrompt(fieldId) {
+  var rs = _scratchProtoRun; if (!rs) return;
+  var schema = _spParseSchema(rs.protocol && rs.protocol.metadata_schema);
+  if (!schema || !schema.fields) return;
+  var f = null;
+  for (var i = 0; i < schema.fields.length; i++) {
+    if (schema.fields[i].id === fieldId) { f = schema.fields[i]; break; }
+  }
+  if (!f || f.type !== 'table') return;
+
+  var cols = f.columns || [];
+  var currentRows = Array.isArray(rs.metadata && rs.metadata[fieldId]) ? rs.metadata[fieldId] : [];
+  var protoTitle = (rs.protocol && rs.protocol.title) || 'this protocol';
+
+  /* Build a compact prompt. Column schema lines give the LLM enough
+     context to produce sensible values (labels + types). Then a
+     tab-separated skeleton of the current rows (or three empty rows
+     if there aren't any yet) so the LLM's response is directly
+     paste-compatible with our importer. */
+  var lines = [];
+  lines.push('I need to fill in a table for a lab protocol run: ' + protoTitle + '.');
+  lines.push('Table name: ' + (f.label || f.id));
+  lines.push('');
+  lines.push('Columns (in order, name — type):');
+  cols.forEach(function(c) {
+    lines.push('  - ' + (c.label || c.id) + ' \u2014 ' + (c.type || 'text'));
+  });
+  lines.push('');
+  lines.push('Please respond with ONLY tab-separated values \u2014 one row per line, ' +
+             'one cell per column (' + cols.length + ' cells per row), in the order above. ' +
+             'No header row. No prose. No code fences. Use empty cells for values I need to fill in myself.');
+  lines.push('');
+  if (currentRows.length) {
+    lines.push('Current values (edit / extend as needed):');
+    currentRows.forEach(function(row) {
+      lines.push(cols.map(function(c) {
+        var v = row[c.id];
+        return (v == null ? '' : String(v));
+      }).join('\t'));
+    });
+  } else {
+    lines.push('Skeleton (fill in with real values, add or remove rows as needed):');
+    // Three empty rows as a hint
+    var emptyRow = cols.map(function() { return ''; }).join('\t');
+    lines.push(emptyRow);
+    lines.push(emptyRow);
+    lines.push(emptyRow);
+  }
+  var prompt = lines.join('\n');
+
+  // Write to clipboard (async — falls back to a manual copy dialog if the
+  // Clipboard API isn't available, e.g. non-HTTPS contexts).
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(prompt).then(function() {
+      toast('Prompt copied \u2014 paste into your LLM');
+    }, function() {
+      _spMetaTableShowPromptFallback(prompt);
+    });
+  } else {
+    _spMetaTableShowPromptFallback(prompt);
+  }
+}
+
+function _spMetaTableShowPromptFallback(prompt) {
+  /* Fallback: show the prompt in a modal with a preselected textarea so
+     the user can Ctrl+C it manually. Fires when clipboard API is
+     unavailable (older browsers, non-secure origin). */
+  var overlay = document.createElement('div');
+  overlay.className = 'sp-paste-ov';
+  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.4);z-index:10000;display:flex;align-items:center;justify-content:center';
+  overlay.onclick = function(e) { if (e.target === overlay) overlay.remove(); };
+  var modal = document.createElement('div');
+  modal.style.cssText = 'background:#faf8f4;border:1px solid #d5cec0;border-radius:8px;padding:20px;width:min(640px,92vw);max-height:80vh;overflow:auto';
+  modal.onclick = function(e) { e.stopPropagation(); };
+  modal.innerHTML =
+    '<h3 style="margin:0 0 8px;font-size:15px">Copy this prompt</h3>' +
+    '<div style="font-size:11px;color:#8a7f72;margin-bottom:8px">Clipboard access unavailable \u2014 select all and copy manually (Ctrl+A, Ctrl+C).</div>' +
+    '<textarea id="sp-copy-ta" style="width:100%;height:220px;font-family:monospace;font-size:12px;padding:8px;border:1px solid #d5cec0;border-radius:4px;box-sizing:border-box" readonly></textarea>' +
+    '<div style="display:flex;justify-content:flex-end;margin-top:12px">' +
+      '<button class="btn primary" onclick="this.closest(\'.sp-paste-ov\').remove()" style="padding:6px 14px">Close</button>' +
+    '</div>';
+  overlay.appendChild(modal);
+  document.body.appendChild(overlay);
+  var ta = document.getElementById('sp-copy-ta');
+  ta.value = prompt;
+  ta.focus();
+  ta.select();
 }
 
 // State mutations — all funnel through _saveRun so debounce handles
@@ -1197,6 +1578,8 @@ function spEditProtocol(protocolId) {
     '.sp-meta-x{background:none;border:none;color:#c0796a;cursor:pointer;font-size:14px;padding:0}',
     '.sp-meta-addrow{margin-top:6px;padding:4px 10px;font-size:11px;background:#fff;border:1px solid #d5cec0;border-radius:3px;color:#5b7a5e;cursor:pointer}',
     '.sp-meta-addrow:hover{background:#5b7a5e;color:#fff}',
+    '.sp-meta-tblbtn{padding:2px 8px;font-size:11px;background:transparent;border:1px solid #d5cec0;border-radius:3px;color:#5b7a5e;cursor:pointer;font-weight:normal}',
+    '.sp-meta-tblbtn:hover{background:#5b7a5e;color:#fff;border-color:#5b7a5e}',
     '@media (max-width:1000px){.sp-run-layout{grid-template-columns:1fr !important}.sp-meta-panel{position:static;max-height:none}}',
   ].join('');
   var s = document.createElement('style');
@@ -1452,7 +1835,7 @@ function spShowSummary() {
 }
 
 // ── save to entry + record completed run ──────────────────────────────────────
-async function spSaveRunToEntry(runId) {
+async function spSaveRunToEntry(runId, opts) {
   var rs = null;
   if (runId) {
     // fetch from DB first
@@ -1466,6 +1849,17 @@ async function spSaveRunToEntry(runId) {
     rs = _scratchProtoRun;
   }
   if (!rs) { toast('Run not found', true); return; }
+
+  /* Auto-tick any unchecked steps. Clicking "Save & complete" is the
+     user's commitment that the run is finished — every step gets marked
+     done so the ported block, notebook entry, and history all reflect a
+     complete run. If a step was deliberately un-completable, the user
+     should have left a deviation on it (deviation state is preserved). */
+  var autoTicked = 0;
+  rs.steps.forEach(function(s) {
+    if (!s.done) { s.done = true; autoTicked++; }
+  });
+  if (autoTicked > 0) _saveRun(rs);
 
   var done  = rs.steps.filter(function(s) { return s.done; }).length;
   var devs  = rs.steps.filter(function(s) { return s.deviation.trim(); });
@@ -1532,18 +1926,58 @@ async function spSaveRunToEntry(runId) {
           return '<li>' + line + '</li>';
         }).join('') + '</ul>';
       }
+      /* Ticked recipe rows — user marked these components as "added"
+         during the run via the checkbox column. Render them as a table
+         in the ported block so the workflow log carries a record of
+         what was actually pipetted (scaled values if scaling was on).
+         Empty when no rows are ticked. */
+      var recipeHtml = _spRenderCheckedRecipeForWorkflow(rs);
+      /* Data-run-id anchors this block so a subsequent Save-to-entry (or
+         explicit re-sync) can find and replace it via the
+         /workflow/document/replace-run-block endpoint. Preserves user
+         edits to OTHER blocks in the same document — only THIS block
+         gets swapped.
+         Data-wells stashes the run's wells-like table (rows + column
+         schema) as URL-encoded JSON so gel-annotation's Load-from-run
+         can pick it up from THIS DAY's document, without depending on
+         the active run still existing. Only emitted when the run has
+         a wells-like field with rows. */
+      var runAnchor = 'run_' + (rs.runId || Date.now());
+      var wellsAttr = '';
+      try {
+        var wellsPayload = _spExtractWellsForPort(rs);
+        if (wellsPayload) {
+          /* encodeURIComponent avoids collision with " ' & < > in the attribute value */
+          wellsAttr = ' data-wells="' + encodeURIComponent(JSON.stringify(wellsPayload)) + '"';
+        }
+      } catch(_wellsErr) { /* non-fatal — port without data-wells */ }
       var completionHtml =
-        '<p class="wf-block wf-protocol">' +
-          '<strong>\u2713 Completed protocol:</strong> ' + _gelEsc(rs.protocol.title) +
+        '<div class="wf-block wf-protocol" data-run-id="' + _gelEsc(runAnchor) + '"' + wellsAttr + '>' +
+          '<p><strong>\u2713 Completed protocol:</strong> ' + _gelEsc(rs.protocol.title) +
           ' (' + doneSteps.length + ' / ' + rs.steps.length + ' steps' +
           (devSteps.length ? ', ' + devSteps.length + ' deviation' + (devSteps.length > 1 ? 's' : '') : '') +
-          ')' +
-        '</p>' + _spRenderMetaForWorkflow(rs) + stepHtml;
-      await api('POST', '/api/workflow/document/append', {
-        date: today,
+          ')</p>' + _spRenderMetaForWorkflow(rs) + recipeHtml + stepHtml +
+        '</div>';
+      /* Tab defaults to 'workflow' but can be overridden by opts.tab.
+         The Save-to-entry UI passes analysis when the user picks that
+         option so results-ish content lands in the right place. */
+      var targetTab = (opts && opts.tab) || 'workflow';
+      /* Try replace first (idempotent re-save). If the anchor doesn't
+         exist yet in any document, replaced=false → fall back to append. */
+      var replaceResp = await api('POST', '/api/workflow/document/replace-run-block', {
+        run_id: runAnchor,
         html: completionHtml,
         groups: rs.group_name ? [rs.group_name] : null,
-      });
+      }).catch(function() { return { replaced: false }; });
+      if (!replaceResp || !replaceResp.replaced) {
+        await api('POST', '/api/workflow/document/append', {
+          date: today,
+          html: completionHtml,
+          groups: rs.group_name ? [rs.group_name] : null,
+          tab: targetTab,
+          run_id: runAnchor,
+        });
+      }
     } catch(_appendErr) {
       /* Non-fatal — notebook entry already saved successfully */
     }
@@ -1561,7 +1995,19 @@ function _gelEsc(s) {
   });
 }
 
-function spSaveToEntry() { spSaveRunToEntry(null); }
+/* Save-to-entry entry point from the run detail toolbar. Asks the user
+   which workflow tab to port to (Workflow for procedure, Analysis for
+   results-shaped output). Defaults to Workflow if they hit Cancel or
+   type something unrecognised. If the run has been ported before (data-
+   run-id already exists), the replace-run-block path fires regardless
+   of tab choice — the block gets updated in whichever tab it originally
+   landed in. */
+function spSaveToEntry() {
+  var choice = prompt('Port this run to which workflow tab?\n\nType "w" for Workflow (procedure) or "a" for Analysis (results).\n\nCancel to abort.', 'w');
+  if (choice === null) return;
+  var tab = /^a/i.test(choice.trim()) ? 'analysis' : 'workflow';
+  spSaveRunToEntry(null, { tab: tab });
+}
 
 // expose for protocols.js active runs section
 async function spGetActiveRuns() { return await _getAllRuns(); }

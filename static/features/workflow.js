@@ -559,6 +559,7 @@ async function renderWorkflow(el) {
       onBlur: function(html) { _wfSaveDoc(html); },
     });
     docEl.addEventListener('keydown', _wfDocKeydownExtras);
+    docEl.addEventListener('input', _wfDocInputAutoMark);
     docEl.addEventListener('click', _wfRefreshCurrentBlock);
     docEl.addEventListener('keyup', _wfRefreshCurrentBlock);
     /* If redact mode was toggled on before this render (e.g., user was on
@@ -642,6 +643,21 @@ function _wfInjectDocStyles() {
     '#wf-doc [data-groups]::after { content: attr(data-groups); position:absolute; top:-9px; right:6px; font-family:"SF Mono",Monaco,Consolas,monospace; font-size:10px; line-height:1; color: var(--wf-tag-pill-fg, #3a5a3d); background: var(--wf-tag-pill-bg, #e8f0e8); border:1px solid var(--wf-tag-pill-border, #7a9e7e); padding:2px 8px 3px 8px; border-radius:9px; pointer-events:none; z-index:1; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }',
     '#wf-doc .wf-current-block { box-shadow: -3px 0 0 0 #5b7a5e inset; }',
     '.wf-time { display:inline-block; font-family:"SF Mono",Monaco,Consolas,monospace; font-size:.8em; padding:1px 6px; background:#f0ebe3; border-radius:3px; color:#8a7f72; user-select:none; margin-right:4px; }',
+    /* Gutter timestamps: block-level data-ts renders as a monospaced
+       time in a left gutter via ::before. Legacy inline .wf-time chips
+       coexist — old docs keep their inline chips, new blocks get gutter. */
+    '#wf-doc { padding-left: 60px; }',
+    '#wf-doc [data-ts] { position: relative; }',
+    '#wf-doc [data-ts]::before { content: attr(data-ts); position: absolute; left: -60px; top: 2px; width: 50px; text-align: right; color: #a89e91; font-family: "SF Mono",Monaco,Consolas,monospace; font-size: 11px; padding-right: 6px; pointer-events: none; user-select: none; }',
+    /* Read-mode also inherits the gutter so timestamps stay visible when
+       viewing past days without an editor. */
+    '.wf-read-day-body { padding-left: 60px; }',
+    '.wf-read-day-body [data-ts] { position: relative; }',
+    '.wf-read-day-body [data-ts]::before { content: attr(data-ts); position: absolute; left: -60px; top: 2px; width: 50px; text-align: right; color: #a89e91; font-family: "SF Mono",Monaco,Consolas,monospace; font-size: 11px; padding-right: 6px; pointer-events: none; user-select: none; }',
+    /* Narrow screens: hide the gutter, drop the padding so content
+       still reads. Stamps stay in the DOM (attribute unchanged) and
+       reappear when the viewport widens. */
+    '@media (max-width: 640px) { #wf-doc { padding-left: 0; } #wf-doc [data-ts]::before { display: none; } .wf-read-day-body { padding-left: 0; } .wf-read-day-body [data-ts]::before { display: none; } }',
     '.wf-group-chip { display:inline-block; padding:2px 8px; background:#e8f0e8; color:#3a5a3d; border:1px solid #b5ccb5; border-radius:10px; font-size:11px; margin:2px 3px 2px 0; cursor:pointer; }',
     '.wf-group-chip.active { background:#5b7a5e; color:#fff; border-color:#5b7a5e; }',
     '.wf-tag-modal { position:fixed; inset:0; z-index:1100; background:rgba(60,52,42,.35); display:flex; align-items:center; justify-content:center; }',
@@ -807,9 +823,30 @@ async function _wfLoadDoc() {
     };
     if (window._wfDocApi) {
       window._wfDocApi.setHtml(_wfTabContent[_wfActiveTab] || '');
+      _wfMarkLoadedBlocks();
       _wfRefreshSidebar();
     }
   } catch(e) {}
+}
+
+/* Marker WeakSet — blocks present at doc-load time (from server-fetch
+   or tab-switch) are considered "old" and should never get a timestamp
+   stamped retroactively. Blocks created during the session (by Enter,
+   paste, drag-drop, whatever) are NOT in this set and are stamp-
+   eligible on their first input.
+
+   WeakSet so entries auto-clear when blocks are removed from the DOM —
+   no manual bookkeeping needed. */
+var _wfLoadedBlocks = new WeakSet();
+
+function _wfMarkLoadedBlocks() {
+  var docEl = document.getElementById('wf-doc');
+  if (!docEl) return;
+  /* Only direct children — nested elements aren't blocks in the
+     block-walker sense and don't get stamps themselves. */
+  for (var i = 0; i < docEl.children.length; i++) {
+    _wfLoadedBlocks.add(docEl.children[i]);
+  }
 }
 
 // Tab bar per-tab UX: swap the visible editor content, force-save the
@@ -817,6 +854,10 @@ async function _wfLoadDoc() {
 async function _wfSwitchTab(nextTab) {
   if (nextTab === _wfActiveTab) return;
   if (!(nextTab in _wfTabContent)) return;
+  /* If leaving Planning, force-flush any pending daily-plan sync
+     before the tab swap. Otherwise a partial []-line typed just
+     before switching would sit un-synced until the user came back. */
+  if (_wfActiveTab === 'planning') _wfFlushDailyPlanSync();
   // Save current tab first (await) — the editor is a single instance
   // we're about to overwrite. Cached copy stays in sync.
   if (window._wfDocApi) {
@@ -828,7 +869,10 @@ async function _wfSwitchTab(nextTab) {
   _wfActiveTab = nextTab;
   var docEl = document.getElementById('wf-doc');
   if (docEl) docEl.setAttribute('data-placeholder', _wfDocPlaceholderFor(nextTab));
-  if (window._wfDocApi) window._wfDocApi.setHtml(_wfTabContent[nextTab] || '');
+  if (window._wfDocApi) {
+    window._wfDocApi.setHtml(_wfTabContent[nextTab] || '');
+    _wfMarkLoadedBlocks();
+  }
   // Re-render just the tab pills (highlight moves) and the protocol
   // picker button (Run vs Plan vs hidden). Cheap; no full renderWorkflow.
   document.querySelectorAll('.wf-doc-tab').forEach(function(el, i) {
@@ -853,7 +897,7 @@ function _wfProtoPickerButton(tab) {
 
 function _wfDocPlaceholderFor(tab) {
   if (tab === 'planning') {
-    return 'What are you planning to do? Use "Plan a protocol" to insert a filled-in metadata block for the experiment.';
+    return 'What are you planning to do? Type "[]" at the start of a line to send it to Today\u2019s plan in Reminders (unfinished items roll over to tomorrow). Use "Plan a protocol" to insert a filled-in metadata block.';
   }
   if (tab === 'analysis') {
     return 'Notes on results — attach gels, images, and text. Same tools as Workflow.';
@@ -888,9 +932,240 @@ async function _wfSaveDoc(html, tabOverride) {
     _wfTabContent[tab] = html;
     if (tab === _wfActiveTab) window._wfDocApi.markClean();
     if (saveEl) saveEl.textContent = 'Saved \u00b7 ' + new Date().toLocaleTimeString();
+
+    /* Daily-plan sync: when the tab being saved is Planning, defer the
+       actual sync to a separate longer-inactivity timer. Regular saves
+       fire every ~1.5s while typing, which meant sync was running
+       mid-word and either creating dupes (before the growth fix) or
+       needing complex growth-detection heuristics. Deferring by 10s of
+       inactivity means the user has finished typing before we snapshot
+       what to sync. See _wfSyncDailyPlan. Only runs for today's date. */
+    if (tab === 'planning' && _workflowDate === todayLocal()) {
+      _wfScheduleDailyPlanSync();
+    }
   } catch(e) {
     if (saveEl) saveEl.textContent = 'Save failed';
   }
+}
+
+/* Debounce daily-plan sync — 10s of typing inactivity before we snapshot
+   the []-lines and diff against DB. Successive saves reset the timer.
+   Firing on tab switch away from Planning also flushes it (see caller
+   in _wfSwitchTab). */
+var _wfDailyPlanSyncTimer = null;
+function _wfScheduleDailyPlanSync() {
+  if (_wfDailyPlanSyncTimer) clearTimeout(_wfDailyPlanSyncTimer);
+  _wfDailyPlanSyncTimer = setTimeout(function() {
+    _wfDailyPlanSyncTimer = null;
+    _wfSyncDailyPlan();
+  }, 10000);
+}
+
+/* Force-flush any pending daily-plan sync. Used when switching AWAY from
+   Planning, closing the doc, or navigating away — we want the sync to
+   run before those transitions rather than getting lost. */
+function _wfFlushDailyPlanSync() {
+  if (_wfDailyPlanSyncTimer) {
+    clearTimeout(_wfDailyPlanSyncTimer);
+    _wfDailyPlanSyncTimer = null;
+    _wfSyncDailyPlan();
+  }
+}
+
+/* Scan the Planning-tab editor for all `[]`-prefixed lines and create
+   daily-plan items for any that don't already exist. Diff-based against
+   the DB (dedup by text) instead of the older per-block data-plan-id
+   marker — that broke as soon as the editor put multiple lines in one
+   paragraph (separated by <br>), because the block-level marker meant
+   only the first line ever synced.
+
+   Uses innerText (not textContent) so <br>-separated lines within one
+   <p> parse correctly. Skips wf-plan-block cards (rendered protocols).
+
+   Trade-offs vs the old model:
+   - Editing the text of an already-synced item will create a duplicate
+     under the new text (old one persists in the reminders view).
+   - Removing an item from Planning does NOT remove it from reminders
+     (soft, add-only sync — same as before, matches the "commit to the
+     plan" intent).
+   Both trade-offs match the previous documented behaviour. */
+async function _wfSyncDailyPlan() {
+  if (_wfActiveTab !== 'planning') return;
+  var docEl = document.getElementById('wf-doc');
+  if (!docEl) return;
+
+  var extracted = _wfExtractPlanningTasks(docEl);
+  if (!extracted.length) return;
+
+  var today = todayLocal();
+  var existing;
+  try {
+    var res = await api('GET', '/api/daily-plan?date=' + encodeURIComponent(today));
+    existing = (res && res.items) || [];
+  } catch(e) { return; }
+
+  var todaysSource = 'planning:' + today;
+  /* Only touch items we sourced from THIS DAY's planning. Rollovers from
+     earlier dates or manually-added items must stay untouched. */
+  var mineFromToday = existing.filter(function(it) { return it.source === todaysSource; });
+
+  /* Build a set of extracted texts for quick existence checks. */
+  var extractedSet = {};
+  for (var e = 0; e < extracted.length; e++) extractedSet[extracted[e]] = true;
+
+  /* Track which existing items have been "claimed" by an extracted line
+     (either exact match or growth). Claimed items get updated in place
+     instead of leaving a stale short version behind. */
+  var claimed = {};
+
+  /* Pass 1 — exact matches. If a line already has an exact reminder,
+     mark it claimed so a "See if" doesn't accidentally get promoted
+     into "See if ERCK" when both texts exist verbatim in Planning. */
+  for (var i = 0; i < mineFromToday.length; i++) {
+    if (extractedSet[mineFromToday[i].text]) claimed[mineFromToday[i].id] = true;
+  }
+
+  /* Pass 2 — for each extracted line that DIDN'T match exactly, look
+     for an existing item whose text is a PROPER PREFIX of the line.
+     If found (and not already claimed, and its text isn't itself in
+     the extracted set — otherwise Pass 1 would have claimed it),
+     that's a growth event: UPDATE the item to the new longer text.
+
+     Prefer the LONGEST matching prefix — user typed "See if ERCK"
+     after "See if"; the existing "See if" should promote all the
+     way, not chain through intermediate items. */
+  var toCreate = [];
+  var toUpdate = [];   /* [{id, text}] */
+  var seenGrowthTargets = {};
+
+  for (var j = 0; j < extracted.length; j++) {
+    var line = extracted[j];
+    /* Exact match — Pass 1 already marked its claim. Nothing to do. */
+    var exactId = _wfFindExisting(line, mineFromToday);
+    if (exactId != null && claimed[exactId]) continue;
+    /* Find the longest-prefix existing item that isn't already claimed
+       or itself an extracted text (which means it should stay put).
+
+       We accept ANY strict prefix — no whitespace-boundary requirement.
+       The earlier version required a whitespace char right after the
+       prefix so "Test" wouldn't promote into "Testify"; but that meant
+       typing letter-by-letter across a word boundary (e.g. "See if E"
+       → "See if ER") triggered CREATE instead of UPDATE, producing a
+       cascade of duplicate items for every save mid-word. In practice
+       user tasks are phrases; substring-prefix collisions between
+       genuinely different tasks are rare, whereas mid-typing dupes are
+       the observed pain. */
+    var best = null;
+    for (var k = 0; k < mineFromToday.length; k++) {
+      var it = mineFromToday[k];
+      if (claimed[it.id]) continue;
+      if (extractedSet[it.text]) continue;      /* it stays as its own item */
+      if (seenGrowthTargets[it.id]) continue;   /* already promoted this pass */
+      if (line.length > it.text.length &&
+          line.substr(0, it.text.length) === it.text) {
+        if (!best || it.text.length > best.text.length) best = it;
+      }
+    }
+    if (best) {
+      toUpdate.push({ id: best.id, text: line });
+      claimed[best.id] = true;
+      seenGrowthTargets[best.id] = true;
+      continue;
+    }
+    /* Pass 3 — skip creation if this line is itself a strict prefix of
+       some existing item. Means the user shortened a line; fork model
+       says don't remove/shorten, so don't create a new "short" version
+       either. Same no-boundary rule as growth check. */
+    var isShortenOfExisting = false;
+    for (var m = 0; m < mineFromToday.length; m++) {
+      var it2 = mineFromToday[m];
+      if (it2.text.length > line.length &&
+          it2.text.substr(0, line.length) === line) {
+        isShortenOfExisting = true; break;
+      }
+    }
+    if (isShortenOfExisting) continue;
+
+    toCreate.push(line);
+  }
+
+  /* Apply updates first, then creates. Order doesn't matter for
+     correctness but this keeps the DB in a consistent state through
+     the batch. */
+  for (var u = 0; u < toUpdate.length; u++) {
+    try {
+      await api('PUT', '/api/reminders/' + toUpdate[u].id, { text: toUpdate[u].text });
+    } catch (err) { /* skip, next save retries */ }
+  }
+  for (var c = 0; c < toCreate.length; c++) {
+    try {
+      await api('POST', '/api/daily-plan', {
+        text: toCreate[c],
+        plan_date: today,
+        source: todaysSource,
+      });
+    } catch (err) { /* skip */ }
+  }
+}
+
+/* Tiny helpers for the sync. */
+function _wfFindExisting(text, list) {
+  for (var i = 0; i < list.length; i++) if (list[i].text === text) return list[i].id;
+  return null;
+}
+
+/* Extract all `[]`-marked task texts from the Planning-tab editor.
+   Handles both editor styles:
+     - one <p> per line (textContent works)
+     - one <p> with <br>-separated lines (needs innerText or DOM walk)
+   Also handles the "-" or "*" bullet prefix (`- []`, `* []`).
+   Skips wf-plan-block cards and their descendants (rendered protocols
+   have their own metadata schema and shouldn't be captured as tasks). */
+function _wfExtractPlanningTasks(docEl) {
+  var results = [];
+  /* Get every leaf-ish block (nothing that contains another block).
+     If a block has a child block, its content is covered by the child
+     — process the child instead to avoid double-counting. */
+  var blocks = docEl.querySelectorAll('p, div, li, h3, h4, blockquote');
+  for (var i = 0; i < blocks.length; i++) {
+    var b = blocks[i];
+    /* Skip container-only blocks — they have block descendants */
+    if (b.querySelector('p, div, li, h3, h4, blockquote')) continue;
+    /* Skip plan-block cards (protocol renders) */
+    if (b.classList && b.classList.contains('wf-plan-block')) continue;
+    var anc = b.parentNode;
+    var skip = false;
+    while (anc && anc.id !== 'wf-doc') {
+      if (anc.classList && anc.classList.contains('wf-plan-block')) { skip = true; break; }
+      anc = anc.parentNode;
+    }
+    if (skip) continue;
+
+    /* innerText renders <br> as a newline. It triggers layout but the
+       Planning tab is small enough that a full sweep is trivial. */
+    var raw = b.innerText || b.textContent || '';
+    /* Strip any leading time-chip text (chips are contenteditable=false
+       and their content shows up in innerText). */
+    var chip = b.querySelector('.wf-time');
+    if (chip) raw = raw.replace(chip.textContent || '', '');
+    var lines = raw.split(/\r?\n/);
+    for (var li = 0; li < lines.length; li++) {
+      var text = lines[li].trim();
+      /* Accept:  "[]task"  " []task"  "-[]task"  "- []task"  "* []task" */
+      var m = /^(?:[-*]\s*)?\[\s*\]\s*(.+)$/.exec(text);
+      if (!m) continue;
+      var itemText = m[1].trim();
+      if (itemText) results.push(itemText);
+    }
+  }
+  /* Dedupe within this batch too — user might have accidentally
+     duplicated a line while typing. */
+  var seen = {};
+  return results.filter(function(t) {
+    if (seen[t]) return false;
+    seen[t] = true;
+    return true;
+  });
 }
 
 /* Time chip — inserts current HH:MM as a non-editable chip */
@@ -900,29 +1175,34 @@ async function _wfSaveDoc(html, tabOverride) {
    (auto-insert enforces it separately in _wfDocKeydownExtras Enter path).
    Always fires the time_events log for immediate hours-copy visibility. */
 /* Return the wall-clock timestamp (ms since epoch) of the most-recent
-   .wf-time chip in the current doc, using today's date. Returns 0 if
-   there are no chips yet — the caller treats 0 as "no last chip, first
-   chip always allowed". Chips carry only HH:MM in textContent so we
-   assume they're from today (correct for the current-day session; past
-   days are skipped by the caller anyway via _wfIsTrackingActive). */
+   time marker in the current doc, using today's date. Scans both:
+     - inline .wf-time chips (legacy — kept in old docs, still authoritative)
+     - block-level [data-ts] attributes (new gutter stamps)
+   Returns 0 if the doc has neither — the caller treats 0 as "no last
+   stamp, first stamp always allowed". */
 function _wfLastChipTime() {
   var docEl = document.getElementById('wf-doc');
   if (!docEl) return 0;
-  var chips = docEl.querySelectorAll('.wf-time');
-  if (!chips.length) return 0;
   var maxMs = 0;
   var todayBase = new Date();
   todayBase.setHours(0, 0, 0, 0);
   var base = todayBase.getTime();
-  for (var i = 0; i < chips.length; i++) {
-    var t = (chips[i].textContent || '').trim();
-    var m = /^(\d{1,2}):(\d{2})/.exec(t);
-    if (!m) continue;
+  function consumeTimeText(t) {
+    var m = /^(\d{1,2}):(\d{2})/.exec(t || '');
+    if (!m) return;
     var hh = parseInt(m[1], 10);
     var mm = parseInt(m[2], 10);
-    if (isNaN(hh) || isNaN(mm) || hh > 23 || mm > 59) continue;
+    if (isNaN(hh) || isNaN(mm) || hh > 23 || mm > 59) return;
     var ms = base + (hh * 3600 + mm * 60) * 1000;
     if (ms > maxMs) maxMs = ms;
+  }
+  var chips = docEl.querySelectorAll('.wf-time');
+  for (var i = 0; i < chips.length; i++) {
+    consumeTimeText((chips[i].textContent || '').trim());
+  }
+  var stamped = docEl.querySelectorAll('[data-ts]');
+  for (var j = 0; j < stamped.length; j++) {
+    consumeTimeText(stamped[j].getAttribute('data-ts') || '');
   }
   return maxMs;
 }
@@ -1097,105 +1377,129 @@ function _wfDocKeydownExtras(e) {
   if ((e.ctrlKey || e.metaKey) && (e.key === 'g' || e.key === 'G')) {
     e.preventDefault(); wfOpenTagPicker(); return;
   }
+  /* Auto-chip and auto-tag used to fire from the Enter handler, but that
+     path required the browser to have inserted a new block AND our block-
+     walker to recognise it AND the caret to have moved into an "empty"
+     block. Any of those failing (Planning tab with plan-block cards, IME
+     Enter, deep-nested selection, browser doing something weird) silently
+     skipped the chip. Moved to _wfDocInputAutoMark (input event listener)
+     which fires on any character typed and works from ANY caret position
+     in the editor. */
+
+  /* Post-Enter cleanup: browsers clone the parent block's class list
+     AND some data-* attributes when creating a new block from Enter,
+     which causes visual bleed (gold wf-task-done styling persisting
+     into every subsequent block) and would break replace-run-block by
+     giving multiple blocks the same data-run-id. Strip these from the
+     NEW block after Enter's default fires.
+
+     data-groups is deliberately KEPT — project tagging is meant to be
+     "continuous until turned off", so inheriting it into new blocks
+     is the correct behaviour.
+
+     Runs unconditionally (no gating on old block state) because the
+     cleanup is idempotent and trivial. */
   if (e.key === 'Enter' && !e.shiftKey) {
-    var sel = window.getSelection();
-    if (!sel.anchorNode) return;
-    var inLi = sel.anchorNode.parentNode && sel.anchorNode.parentNode.closest && sel.anchorNode.parentNode.closest('li, td, th');
-    if (inLi) return;
     setTimeout(function() {
-      var s = window.getSelection();
-      if (!s.anchorNode) return;
-      var block = s.anchorNode.parentNode;
-      while (block && block.id !== 'wf-doc' && !(block.matches && block.matches('p, div, h3, h4, blockquote'))) {
-        block = block.parentNode;
+      _wfRefreshCurrentBlock();
+      var block = _wfCurrentBlock;
+      if (!block) return;
+      if (block.classList) {
+        block.classList.remove('wf-task-done');
+        block.classList.remove('wf-protocol');
       }
-      if (!block || block.id === 'wf-doc') return;
-
-      /* ── Auto-tag with active project ────────────────────────────────────
-         Runs FIRST — independent of the time-chip logic below. Only tags
-         "empty" blocks so mid-block Enter splits (where the second half has
-         inherited text) don't get their tags overridden.
-         Empty = no user text, tolerating a browser-inserted <br> and any
-         already-existing time chip. */
-      var activeProj = _wfGetActiveProject();
-      if (activeProj) {
-        var text = (block.textContent || '').trim();
-        // Strip any existing time-chip text before deciding empty-ness
-        var chipEls = block.querySelectorAll('.wf-time');
-        for (var ci = 0; ci < chipEls.length; ci++) {
-          text = text.replace(chipEls[ci].textContent, '').trim();
-        }
-        if (text === '') {
-          block.setAttribute('data-groups', activeProj);
-          if (window._wfDocApi) _wfDocDebouncedSave();
-        }
-      }
-
-      if (block.querySelector && block.querySelector('.wf-time')) return;
-
-      /* ── Idle-threshold check ────────────────────────────────────────
-         Stamp a chip only if it's been ≥ wf_chip_idle_minutes since
-         the LAST CHIP was inserted anywhere in the doc.
-
-         The previous model compared against _wfLastActivityAt (last
-         keystroke), which bumps on every keypress — so the condition
-         "gap since last keystroke > N min" almost never fires during
-         normal work, no matter how long the session. Users ended up
-         hitting Ctrl+T manually every time.
-
-         New model: chips mark thought boundaries. Every N min of
-         active work, when you naturally Enter to start a new thought,
-         you get a timestamp. Return after a real break (lunch) →
-         last chip is hours ago → next Enter stamps a fresh chip.
-         Continuous flow without Enter deliberately gets no chips
-         (Ctrl+T for that).
-
-         Also skip if we're editing a past day — those chips carry
-         historical times and inserting a "now" chip mid-history is
-         wrong. */
-      if (_wfIsTrackingActive && _wfIsTrackingActive()) return;
-      var thresholdMin = (typeof S !== 'undefined' && S.settings && S.settings.wf_chip_idle_minutes) || 2;
-      var now = new Date();
-      var lastChipMs = _wfLastChipTime();
-      if (lastChipMs !== 0 && (now.getTime() - lastChipMs) < thresholdMin * 60 * 1000) return;
-
-      var hh = String(now.getHours()).padStart(2, '0');
-      var mm = String(now.getMinutes()).padStart(2, '0');
-      var chip = document.createElement('span');
-      chip.className = 'wf-time';
-      chip.contentEditable = 'false';
-      chip.textContent = hh + ':' + mm;
-      var spaceNode = document.createTextNode(' ');
-      block.insertBefore(chip, block.firstChild);
-      block.insertBefore(spaceNode, chip.nextSibling);
-
-      /* Bump activity timestamp so the next Enter after this doesn't
-         immediately try to insert again (idle since this chip = 0). */
-      _wfLastActivityAt = now.getTime();
-
-      /* Log to time_events immediately so hours copy-from-workflow sees
-         this chip without waiting for the debounced doc save. Deduped
-         against the eventual live-parsed chip so no double-count. */
-      var dateIso = (typeof _workflowDate !== 'undefined' && _workflowDate)
-                    ? _workflowDate : (new Date()).toISOString().slice(0, 10);
-      _wfLogChipEvent(dateIso, hh, mm, (block.textContent || '').trim());
-
-      /* ── Cursor fix ───────────────────────────────────────────────────
-         Previously the caret stayed at position 0 (before the chip) so the
-         next character typed went BEFORE the timestamp. Move caret to
-         after the trailing space so typing continues normally after the chip. */
-      try {
-        var range = document.createRange();
-        range.setStartAfter(spaceNode);
-        range.collapse(true);
-        var newSel = window.getSelection();
-        newSel.removeAllRanges();
-        newSel.addRange(range);
-      } catch (ex) { /* selection API can be flaky mid-input; chip inserted regardless */ }
-
-      if (window._wfDocApi) _wfDocDebouncedSave();
+      ['data-ts', 'data-run-id', 'data-wells', 'data-plan-id'].forEach(function(a) {
+        block.removeAttribute(a);
+      });
     }, 0);
   }
+}
+
+
+/* Fires on every input to #wf-doc — any keystroke, paste, or IME commit.
+   Two responsibilities: apply the active project's data-groups to the
+   current block if it isn't tagged yet, and prepend a time chip if it's
+   been > wf_chip_idle_minutes since the last chip anywhere in the doc.
+
+   Both are idempotent — once done for a block they don't repeat on
+   subsequent keystrokes (fast-path exit). Fires on ANY input so it works
+   regardless of block type, tab (Workflow / Planning / Analysis), or DOM
+   shape — none of the Enter-handler's failure modes apply here. */
+function _wfDocInputAutoMark() {
+  /* _wfRefreshCurrentBlock walks from sel.anchorNode up to the direct
+     child of #wf-doc, recognising P/DIV/UL/OL/TABLE/PRE/BLOCKQUOTE/H3/H4.
+     Populates _wfCurrentBlock. Refresh here because paste / IME can fire
+     input without a preceding keyup. */
+  _wfRefreshCurrentBlock();
+  var block = _wfCurrentBlock;
+  if (!block) return;
+
+  var hasChip  = !!(block.querySelector && block.querySelector('.wf-time'));
+  var hasTag   = !!(block.getAttribute && block.getAttribute('data-groups'));
+  var activeProj = _wfGetActiveProject();
+  var needTag  = activeProj && !hasTag;
+
+  /* Fast path — both features already applied to this block. Nothing
+     to compute. Handles the steady-state case where the user has been
+     typing in the same block for a while. */
+  if (hasChip && !needTag) return;
+
+  /* Skip inside a plan-block (contenteditable=false renders it as a
+     card; we don't want to tag or chip those). Cheap check on the
+     block itself; walk up in case the block is inside one. */
+  if (block.classList && block.classList.contains('wf-plan-block')) return;
+  var anc = block.parentNode;
+  while (anc && anc.id !== 'wf-doc') {
+    if (anc.classList && anc.classList.contains('wf-plan-block')) return;
+    anc = anc.parentNode;
+  }
+
+  var saveNeeded = false;
+
+  /* ── Apply active project tag ─────────────────────────────────
+     If a project is active and this block isn't already tagged,
+     tag it. Idempotent — subsequent inputs to the same block skip
+     via the fast path above. If the block was ALREADY tagged with a
+     DIFFERENT project (e.g. previously set to Y then user switched
+     the active pill to X), we leave the existing tag alone —
+     switching the active pill only affects untagged blocks. */
+  if (needTag) {
+    block.setAttribute('data-groups', activeProj);
+    saveNeeded = true;
+  }
+
+  /* ── Gutter timestamp on brand-new blocks ─────────────────────
+     Only fires when:
+     - not on Planning tab (task lists don't need timestamps)
+     - not editing a past day (tracked-changes mode)
+     - block has NO inline chip yet (old inline chips stay authoritative)
+     - block has NO data-ts yet (stamped once, never overwritten)
+     - block was CREATED during this session (not in _wfLoadedBlocks —
+       so old blocks being edited don't get retroactive stamps, but
+       new blocks created by Enter/paste/drag DO get stamped even
+       when their initial content is > 2 chars)
+     - threshold since last stamp is met (prevents spam) */
+  if (_wfActiveTab !== 'planning' &&
+      !hasChip &&
+      !block.getAttribute('data-ts') &&
+      !_wfLoadedBlocks.has(block) &&
+      !(_wfIsTrackingActive && _wfIsTrackingActive())) {
+    var thresholdMin = (typeof S !== 'undefined' && S.settings && S.settings.wf_chip_idle_minutes) || 2;
+    var now = new Date();
+    var lastChipMs = _wfLastChipTime();
+    if (lastChipMs === 0 || (now.getTime() - lastChipMs) >= thresholdMin * 60 * 1000) {
+      var hh = String(now.getHours()).padStart(2, '0');
+      var mm = String(now.getMinutes()).padStart(2, '0');
+      block.setAttribute('data-ts', hh + ':' + mm);
+      saveNeeded = true;
+      var blockText = (block.innerText || block.textContent || '').trim();
+      var dateIso = (typeof _workflowDate !== 'undefined' && _workflowDate)
+                    ? _workflowDate : todayLocal();
+      _wfLogChipEvent(dateIso, hh, mm, blockText);
+    }
+  }
+
+  if (saveNeeded && window._wfDocApi) _wfDocDebouncedSave();
 }
 
 /* Track current top-level block under caret */

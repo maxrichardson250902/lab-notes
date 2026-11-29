@@ -101,6 +101,18 @@ async function loadReminderGroups() {
 
 async function renderReminders(el) {
   await loadReminderGroups();
+  var today = todayLocal();
+
+  /* Roll over yesterday's incomplete daily-plan items to today. Idempotent
+     — after the first call there's nothing with plan_date < today to move,
+     so calling on every view render is fine (and simpler than tracking
+     "did we do it this session"). Fire-and-forget; the daily-plan fetch
+     below runs regardless so the view still renders if this fails. */
+  api('POST', '/api/daily-plan/rollover').catch(function() {});
+  /* Fetch today's daily-plan items in parallel with regular reminders. */
+  var dailyPlanPromise = api('GET', '/api/daily-plan?date=' + encodeURIComponent(today))
+    .catch(function() { return { items: [] }; });
+
   var params = new URLSearchParams();
   if (showDoneReminders) params.set('include_done', 'true');
   if (reminderFilterGroup && reminderFilterGroup !== '__all__' && reminderFilterGroup !== '__none__') {
@@ -111,7 +123,8 @@ async function renderReminders(el) {
   if (reminderFilterGroup === '__none__') {
     reminders = reminders.filter(function(r) { return !r.group_name; });
   }
-  var today = todayLocal();
+  var dailyPlan = await dailyPlanPromise;
+  var dailyItems = (dailyPlan && dailyPlan.items) || [];
 
   // Group datalist
   var groupOpts = '';
@@ -141,7 +154,53 @@ async function renderReminders(el) {
   var todayIso = _remIso(new Date());
   var tomorrowIso = _remIso(_remAdd(new Date(), 1));
   var nextMonIso = _remIso(_remNextMon(new Date()));
-  var html = '<div class="rem-composer" style="background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:12px 14px;margin-bottom:16px">' +
+
+  /* ── Today's plan section ──────────────────────────────────────────
+     Daily-plan items seeded from `[]` lines on the Planning tab of the
+     workflow. Unchecked items roll over to tomorrow. Tooltip on header
+     explains the flow so a first-time viewer isn't lost. */
+  var html = '';
+  html += '<div class="rem-dailyplan" style="background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:12px 14px;margin-bottom:16px">';
+  html += '<div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:8px">';
+  html += '<h3 style="margin:0;font-size:14px;font-weight:600;color:var(--text)" ' +
+          'title="' + esc('Seeded from lines starting with "[]" on the workflow Planning tab. Ticking here marks the item done; unfinished items automatically roll over to tomorrow.') + '">' +
+          'Today\u2019s plan ' +
+          '<span style="font-size:11px;color:var(--dim);font-weight:400;cursor:help">\u2139</span>' +
+          '</h3>';
+  html += '<span style="font-size:11px;color:var(--dim)">' + esc(today) + '</span>';
+  html += '</div>';
+  if (dailyItems.length === 0) {
+    html += '<div style="font-size:12px;color:var(--dim);font-style:italic;padding:6px 0">' +
+            'No planned items today. Type <code style="background:var(--surface2);padding:1px 5px;border-radius:3px">[]&nbsp;task text</code> at the start of a line on the Planning tab to add one.' +
+            '</div>';
+  } else {
+    html += '<div class="rem-dailyplan-list" style="display:flex;flex-direction:column;gap:4px">';
+    for (var di = 0; di < dailyItems.length; di++) {
+      var itm = dailyItems[di];
+      var done = !!itm.done;
+      var carriedFrom = itm.carried_over_from;
+      var textStyle = 'flex:1;font-size:13px;color:var(--text);' +
+                      (done ? 'text-decoration:line-through;opacity:0.55' : '');
+      html += '<div class="rem-dailyplan-item" style="display:flex;gap:8px;align-items:center;padding:4px 6px;border-radius:4px" data-id="' + itm.id + '">';
+      html += '<input type="checkbox" ' + (done ? 'checked' : '') +
+              ' onchange="_remToggleDaily(' + itm.id + ', this.checked)" style="margin:0;cursor:pointer">';
+      html += '<span style="' + textStyle + '">' + esc(itm.text || '') + '</span>';
+      if (carriedFrom && carriedFrom !== today) {
+        html += '<span title="' + esc('Carried over from ' + carriedFrom) + '" ' +
+                'style="font-size:10px;color:var(--dim);background:var(--surface2);padding:1px 6px;border-radius:3px;letter-spacing:0.02em">\u21bb ' + esc(carriedFrom) + '</span>';
+      }
+      html += '<span onclick="_remDeleteDaily(' + itm.id + ')" ' +
+              'title="Delete this item" ' +
+              'style="cursor:pointer;color:var(--dim);font-size:14px;padding:0 4px" ' +
+              'onmouseover="this.style.color=\'#c25a4a\'" ' +
+              'onmouseout="this.style.color=\'\'">\u00d7</span>';
+      html += '</div>';
+    }
+    html += '</div>';
+  }
+  html += '</div>';
+
+  html += '<div class="rem-composer" style="background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:12px 14px;margin-bottom:16px">' +
     '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px">' +
       '<input type="text" id="rem-text" placeholder="What to remember..." spellcheck="false" style="flex:1;min-width:200px;background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:4px;outline:none;font-family:var(--sans);font-size:14px" onkeydown="if(event.key===\'Enter\')submitReminder()"/>' +
       '<input type="text" id="rem-group" list="rem-groups-dl" placeholder="Project (optional)" style="width:160px;background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:8px 10px;border-radius:4px;outline:none;font-family:var(--sans);font-size:13px"/>' +
@@ -355,6 +414,32 @@ function editReminderPrompt(id) {
     showEditReminderModal(r);
   });
 }
+
+/* Daily-plan handlers — toggle done state via the existing PUT /reminders
+   endpoint (daily-plan items reuse that row semantics), delete via DELETE.
+   Small view-refresh on either so the UI reflects state. */
+async function _remToggleDaily(id, done) {
+  try {
+    await api('PUT', '/api/reminders/' + id, { done: done ? 1 : 0 });
+    /* Re-render just this view so the strikethrough / order updates. */
+    var container = document.querySelector('.rem-dailyplan');
+    if (container && container.parentNode) {
+      renderReminders(container.parentNode);
+    }
+  } catch (e) { toast('Could not update: ' + (e.message || e), true); }
+}
+
+async function _remDeleteDaily(id) {
+  if (!confirm('Delete this daily-plan item?')) return;
+  try {
+    await api('DELETE', '/api/reminders/' + id);
+    var container = document.querySelector('.rem-dailyplan');
+    if (container && container.parentNode) {
+      renderReminders(container.parentNode);
+    }
+  } catch (e) { toast('Could not delete: ' + (e.message || e), true); }
+}
+
 
 function showEditReminderModal(r) {
   var groupOpts = '';

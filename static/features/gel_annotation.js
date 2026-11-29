@@ -70,10 +70,18 @@ var G = {
   cropDrag: null,             // {x0,y0,x1,y1} in overlay-canvas display px during drag
   cropDragging: false,        // true while mouse is down building cropDrag
 
-  /* Rotated pre-render cache. Rebuilt only when G.rotation or the
-     source image dims change. Keyed by "<rotation>|<srcW>|<srcH>". */
+  /* Rotated pre-render cache. Rebuilt only when G.rotation, G.mirror,
+     or the source image dims change. Keyed by
+     "<rotation>|<mirror>|<srcW>|<srcH>". */
   _rotCanvas: null,
   _rotCanvasKey: '',
+
+  /* Mirror: horizontal flip applied BEFORE rotation in gelGetRotatedCanvas.
+     Baked into the rotated pre-render, so annotations placed post-flip
+     land in the flipped coord space and are stable across reloads.
+     Annotations placed pre-flip will appear at their (now flipped) x
+     coordinate — see the toolbar toggle for the warning. */
+  mirror: false,
 
   /* Layout panel: whether the pad-settings popover is open. Panel edits
      global S.settings values directly via /api/settings PUT — no per-gel
@@ -145,8 +153,9 @@ function gelGetRotatedCanvas() {
   var img = document.getElementById('gelImg');
   if (!img || !img.naturalWidth) return null;
   var rot = G.rotation || 0;
+  var mir = !!G.mirror;
   var srcW = img.naturalWidth, srcH = img.naturalHeight;
-  var key = rot.toFixed(4) + '|' + srcW + '|' + srcH;
+  var key = rot.toFixed(4) + '|' + (mir ? '1' : '0') + '|' + srcW + '|' + srcH;
   if (G._rotCanvas && G._rotCanvasKey === key) return G._rotCanvas;
   var rad = rot * Math.PI / 180;
   var cos = Math.abs(Math.cos(rad)), sin = Math.abs(Math.sin(rad));
@@ -157,6 +166,12 @@ function gelGetRotatedCanvas() {
   var ctx = c.getContext('2d');
   ctx.translate(bboxW / 2, bboxH / 2);
   ctx.rotate(rad);
+  /* Mirror: horizontal flip in image-local space (before drawImage
+     recentres). Flipping AFTER rotate but BEFORE draw means the flip
+     axis is the image's own vertical centreline — a mirrored + rotated
+     image looks like "shot from the other side of the plate" rather
+     than "rotated by 180 minus the original angle". */
+  if (mir) ctx.scale(-1, 1);
   ctx.drawImage(img, -srcW / 2, -srcH / 2);
   G._rotCanvas = c;
   G._rotCanvasKey = key;
@@ -357,6 +372,8 @@ async function gelLoadGel(id) {
   // Straighten: only hydrate if a sensible finite number in range.
   var rot = parseFloat(G.annotations.rotation);
   G.rotation = (isFinite(rot) ? gelClamp(rot, -15, 15) : 0);
+  // Mirror: strict boolean; anything else falls back to false.
+  G.mirror = G.annotations.mirror === true;
   // Crop: only hydrate if all four fields present and rect is inside 0..1.
   var c = G.annotations.crop;
   if (c && isFinite(c.x) && isFinite(c.y) && isFinite(c.w) && isFinite(c.h) &&
@@ -396,6 +413,7 @@ async function gelSave() {
   if (!G.annotations.expectedMarks) G.annotations.expectedMarks = [];
   G.annotations.rotation = G.rotation || 0;
   G.annotations.crop = G.crop || null;
+  G.annotations.mirror = !!G.mirror;
   await api('PUT', '/api/gels/' + G.gel.id, {
     ladder_type: G.gel.ladder_type || '',
     entry_id: G.gel.entry_id || null,
@@ -609,6 +627,431 @@ function gelStraightenReset() {
   gelInvalidateRotCache();
   gelExitStraighten();
 }
+
+/* Toggle horizontal-flip of the gel image. Baked into the rotated
+   pre-render (see gelGetRotatedCanvas), so the change is immediate
+   and stable across reloads via annotations.mirror.
+
+   If existing annotations are already placed, warn once — those
+   coordinates are in the pre-flip rotated frame and will appear
+   flipped along with the image. That's usually fine (the visual
+   position on the flipped image is the mirror of where they were),
+   but occasionally users want to keep annotations where they are
+   and only flip the image — the confirm gives them a chance to
+   back out. */
+function gelToggleMirror() {
+  var hasAnns = false;
+  if (G.annotations) {
+    hasAnns = (G.annotations.ladderMarks && G.annotations.ladderMarks.length) ||
+              (G.annotations.expectedMarks && G.annotations.expectedMarks.length) ||
+              (G.annotations.lanes && G.annotations.lanes.length);
+  }
+  if (hasAnns && !G.mirror) {
+    /* Only warn on turn-ON; turn-OFF is always a safe reversal. */
+    if (!confirm('Mirror the image?\n\nExisting ladder marks, lanes and expected-size marks will appear at their mirrored positions. You can toggle mirror off again to restore.')) return;
+  }
+  G.mirror = !G.mirror;
+  G.dirty = true;
+  gelInvalidateRotCache();
+  /* Full render so the toolbar (which shows the current mirror state)
+     repaints alongside the canvas. */
+  if (typeof gelRenderFull === 'function') gelRenderFull();
+  else if (typeof gelReflowCanvases === 'function') gelReflowCanvases();
+}
+
+
+/* Load lane sample names + expected sizes from an active protocol run's
+   wells-like metadata table. Fetches active runs, filters to those with
+   a `type=table` field named 'wells' (or the first table field as
+   fallback), shows a picker, then replaces the gel's current lanes with
+   auto-spaced lanes populated from the run's rows.
+
+   User will need to drag lanes to their physical positions after
+   loading — the metadata has names but not x-coords. is_ladder is
+   inferred by matching "ladder" or common ladder names in the sample. */
+async function gelLoadLanesFromRun() {
+  var eligible = [];
+
+  /* Source 1: ACTIVE RUNS. Live runs the user is still editing. */
+  try {
+    var data = await api('GET', '/api/active-runs');
+    var runs = (data && data.runs) || [];
+    for (var i = 0; i < runs.length; i++) {
+      var wells = _gelExtractWellsFromRun(runs[i]);
+      if (wells && wells.length) eligible.push({ kind: 'active', run: runs[i], wells: wells });
+    }
+  } catch(e) { /* non-fatal — fall through to day-doc source */ }
+
+  /* Source 2: PORTED BLOCKS FROM THIS GEL'S DAY. If the gel is attached
+     to an entry (entry_id), fetch that entry's date, load its
+     day_document, and scan for wf-block elements carrying data-wells.
+     Lets the user pull wells from runs that have already been ported
+     (and whose active run has been deleted). */
+  try {
+    var dayItems = await _gelWellsFromGelDay();
+    for (var k = 0; k < dayItems.length; k++) eligible.push(dayItems[k]);
+  } catch(e) { /* non-fatal */ }
+
+  if (!eligible.length) {
+    toast('No runs or ported blocks with wells data available', true);
+    return;
+  }
+  _gelShowLoadFromRunPicker(eligible);
+}
+
+/* Look up the workflow date(s) this gel is associated with, then scan
+   each day's document for ported protocol blocks with wells data.
+   Returns picker-shaped items across all found dates.
+
+   Date resolution has two paths:
+   - Preferred: gel has entry_id → walk entry → date. Fast, single day.
+   - Fallback: gel has no entry_id → ask /find-embedded, which reverse-
+     scans day_documents for the gel's <a data-gel-id="…"> anchor.
+     Handles the common case where the user creates a gel via annotate-
+     gel and drops it into a workflow day without attaching to any
+     notebook entry.
+
+   Returns [] if neither path yields a date, or if no ported blocks
+   with wells data exist on any of the found dates. */
+async function _gelWellsFromGelDay() {
+  if (!G.gel) return [];
+
+  var dates = [];
+  if (G.gel.entry_id) {
+    try {
+      var entry = await api('GET', '/api/entries/' + G.gel.entry_id);
+      if (entry && entry.date) dates.push(entry.date);
+    } catch(e) { /* fall through to reverse-lookup */ }
+  }
+  if (!dates.length && G.gel.id) {
+    try {
+      var res = await api('GET', '/api/gels/' + G.gel.id + '/find-embedded');
+      if (res && Array.isArray(res.dates)) dates = res.dates;
+    } catch(e) { return []; }
+  }
+  if (!dates.length) return [];
+
+  var items = [];
+  for (var di = 0; di < dates.length; di++) {
+    var dayItems = await _gelWellsFromDate(dates[di]);
+    items = items.concat(dayItems);
+  }
+  return items;
+}
+
+/* Parse a single day's document for wells-bearing blocks. Two sources
+   (structured data-wells attribute + rendered HTML tables) — deduped
+   via data-run-id. See below for details. */
+async function _gelWellsFromDate(date) {
+  var doc;
+  try { doc = await api('GET', '/api/workflow/' + encodeURIComponent(date) + '/document'); }
+  catch(e) { return []; }
+  var html = (doc.content || '') + '\n' + (doc.planning_content || '') + '\n' + (doc.analysis_content || '');
+  if (!html) return [];
+  var parser = new DOMParser();
+  var docParsed = parser.parseFromString('<div>' + html + '</div>', 'text/html');
+  var items = [];
+  var seenAnchors = {};
+
+  /* Source A: blocks with data-wells attribute (new ports, JSON encoded).
+     Cheap and structured — no HTML parsing needed. Preferred when both
+     sources are available for the same block. */
+  var blocks = docParsed.querySelectorAll('[data-wells]');
+  for (var i = 0; i < blocks.length; i++) {
+    var b = blocks[i];
+    var raw = b.getAttribute('data-wells');
+    if (!raw) continue;
+    var payload;
+    try { payload = JSON.parse(decodeURIComponent(raw)); }
+    catch(e) { continue; }
+    if (!payload || !Array.isArray(payload.rows) || !payload.rows.length) continue;
+    var rowsWithCols = payload.rows.slice();
+    rowsWithCols._cols = payload.columns || [];
+    rowsWithCols._fieldLabel = payload.label || 'Wells';
+    var titleEl = b.querySelector('strong');
+    var titleText = titleEl ? String(titleEl.textContent || '').replace(/^[\u2713\u2714]\s*Completed protocol:\s*/, '').trim() : 'Ported run';
+    var anchor = b.getAttribute('data-run-id') || null;
+    if (anchor) seenAnchors[anchor] = true;
+    items.push({
+      kind: 'ported',
+      wells: rowsWithCols,
+      run: {
+        protocol_json: JSON.stringify({ title: titleText }),
+        started_at: date,
+      },
+      _date: date,
+    });
+  }
+
+  /* Source B: rendered <table> elements inside wf-proto-meta blocks.
+     wf-proto-meta is where _spRenderMetaForWorkflow puts every table.
+     Two shapes in the wild:
+       - New style: <div.wf-protocol data-run-id=...><div.wf-proto-meta>
+         → title from parent div's <strong>
+       - Old style (pre workflow-port-plumbing bundle): <p.wf-protocol>
+         and <div.wf-proto-meta> are top-level SIBLINGS
+         → title from preceding-sibling <p.wf-protocol>'s <strong>
+
+     Dedup against Source A: if a wf-proto-meta is inside a wf-protocol
+     div that already carries data-wells, skip it. */
+  var metaBlocks = docParsed.querySelectorAll('.wf-proto-meta');
+  for (var mi = 0; mi < metaBlocks.length; mi++) {
+    var mb = metaBlocks[mi];
+    /* Skip when the wrapping wf-protocol already has structured
+       data-wells (new-style port) */
+    var wrapper = mb.closest ? mb.closest('.wf-protocol') : null;
+    if (wrapper && wrapper.hasAttribute('data-wells')) continue;
+
+    var tables = mb.querySelectorAll('table');
+    for (var ti = 0; ti < tables.length; ti++) {
+      var parsed = _gelParseRenderedTable(tables[ti]);
+      if (!parsed) continue;
+      var hasSample = parsed.headers.some(function(h) {
+        return /sample|name/i.test(String(h));
+      });
+      if (!hasSample) continue;
+      var pRows = parsed.rows.slice();
+      pRows._cols = parsed.headers.map(function(h) { return { id: h, label: h }; });
+      pRows._fieldLabel = parsed.tableLabel || 'Wells';
+      /* Title resolution — new style (parent) OR old style (preceding sibling) */
+      var pTitleText = _gelFindPortTitle(mb);
+      items.push({
+        kind: 'ported',
+        wells: pRows,
+        run: {
+          protocol_json: JSON.stringify({ title: pTitleText }),
+          started_at: date,
+        },
+        _date: date,
+      });
+      break;   /* one wells table per metadata block */
+    }
+  }
+  return items;
+}
+
+/* Locate the "✓ Completed protocol: <title>" label for a wf-proto-meta
+   block. Two structural cases (see comment above at the caller). */
+function _gelFindPortTitle(metaBlock) {
+  function strip(t) {
+    return String(t || '').replace(/^[\u2713\u2714]\s*Completed protocol:\s*/, '').trim();
+  }
+  /* Case A: metaBlock is nested inside a wf-protocol wrapper (new style) */
+  if (metaBlock.parentElement && metaBlock.parentElement.classList &&
+      metaBlock.parentElement.classList.contains('wf-protocol')) {
+    var s = metaBlock.parentElement.querySelector('strong');
+    if (s) return strip(s.textContent || metaBlock.parentElement.textContent);
+  }
+  /* Case B: preceding sibling is a wf-protocol title <p> (old style).
+     Walk backwards until we find one, stopping if we hit another
+     wf-proto-meta (implies it belongs to an earlier port). */
+  var prev = metaBlock.previousElementSibling;
+  while (prev) {
+    if (prev.classList) {
+      if (prev.classList.contains('wf-proto-meta')) break;
+      if (prev.classList.contains('wf-protocol')) {
+        var s2 = prev.querySelector('strong');
+        return strip(s2 ? s2.textContent : (prev.textContent || ''));
+      }
+    }
+    prev = prev.previousElementSibling;
+  }
+  return 'Ported run';
+}
+
+/* Parse a rendered HTML <table> back into { headers, rows, tableLabel }.
+   Headers come from the first row (either <thead><tr><th> or the first
+   <tr> if no <thead>). Row values come from subsequent <tr>. Empty rows
+   are dropped. Returns null if the table has no headers or no rows.
+
+   The tableLabel is taken from the closest preceding <strong> element
+   in the DOM — that's how _spRenderMetaForWorkflow labels each table
+   (e.g. "Wells" strong immediately before the table). */
+function _gelParseRenderedTable(tableEl) {
+  if (!tableEl) return null;
+  /* Headers */
+  var headerRow = tableEl.querySelector('thead tr') || tableEl.querySelector('tr');
+  if (!headerRow) return null;
+  var headerCells = headerRow.querySelectorAll('th, td');
+  var headers = [];
+  for (var i = 0; i < headerCells.length; i++) {
+    headers.push((headerCells[i].textContent || '').trim());
+  }
+  if (!headers.length) return null;
+
+  /* Body rows */
+  var bodyRows = tableEl.querySelectorAll('tbody tr');
+  if (!bodyRows.length) {
+    /* No explicit tbody — treat all rows after the first as data rows */
+    var all = tableEl.querySelectorAll('tr');
+    bodyRows = Array.prototype.slice.call(all).slice(1);
+  }
+  var rows = [];
+  for (var j = 0; j < bodyRows.length; j++) {
+    var tr = bodyRows[j];
+    var cells = tr.querySelectorAll('td, th');
+    if (!cells.length) continue;
+    var row = {};
+    var nonEmpty = false;
+    for (var k = 0; k < cells.length && k < headers.length; k++) {
+      var v = (cells[k].textContent || '').trim();
+      row[headers[k]] = v;
+      if (v) nonEmpty = true;
+    }
+    if (nonEmpty) rows.push(row);
+  }
+  if (!rows.length) return null;
+
+  /* Table label — nearest preceding <strong> in the same wrapping div,
+     which matches how _spRenderMetaForWorkflow renders labels. */
+  var tableLabel = '';
+  var walkNode = tableEl.previousSibling;
+  while (walkNode && !tableLabel) {
+    if (walkNode.nodeType === 1) {
+      var strong = walkNode.querySelector ? walkNode.querySelector('strong') : null;
+      if (strong) { tableLabel = (strong.textContent || '').trim(); }
+      else if (walkNode.tagName === 'STRONG') { tableLabel = (walkNode.textContent || '').trim(); }
+    }
+    walkNode = walkNode.previousSibling;
+  }
+  if (!tableLabel && tableEl.parentNode) {
+    /* Walk up one level and try again — the strong may be at the parent
+       div's first child rather than a preceding sibling of the table. */
+    var parentStrong = tableEl.parentNode.querySelector('strong');
+    if (parentStrong) tableLabel = (parentStrong.textContent || '').trim();
+  }
+
+  return { headers: headers, rows: rows, tableLabel: tableLabel };
+}
+
+function _gelExtractWellsFromRun(activeRun) {
+  var proto, meta;
+  try { proto = JSON.parse(activeRun.protocol_json || 'null'); } catch(e) { return null; }
+  if (!proto) return null;
+  var schema;
+  try { schema = typeof proto.metadata_schema === 'string' ? JSON.parse(proto.metadata_schema) : proto.metadata_schema; } catch(e) { return null; }
+  if (!schema || !Array.isArray(schema.fields)) return null;
+  var field = null;
+  for (var i = 0; i < schema.fields.length; i++) {
+    if (schema.fields[i].id === 'wells' && schema.fields[i].type === 'table') { field = schema.fields[i]; break; }
+  }
+  if (!field) {
+    for (var j = 0; j < schema.fields.length; j++) {
+      if (schema.fields[j].type === 'table') { field = schema.fields[j]; break; }
+    }
+  }
+  if (!field) return null;
+  try { meta = JSON.parse(activeRun.metadata_values || '{}'); } catch(e) { return null; }
+  var rows = meta[field.id];
+  if (!Array.isArray(rows) || !rows.length) return null;
+  rows._cols = field.columns || [];
+  rows._fieldLabel = field.label || field.id;
+  return rows;
+}
+
+function _gelShowLoadFromRunPicker(eligible) {
+  var overlay = document.createElement('div');
+  overlay.className = 'gel-load-ov';
+  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.4);z-index:10000;display:flex;align-items:center;justify-content:center';
+  overlay.onclick = function(e) { if (e.target === overlay) overlay.remove(); };
+  var box = document.createElement('div');
+  box.style.cssText = 'background:#faf8f4;border:1px solid #d5cec0;border-radius:8px;padding:18px 20px;width:min(520px,92vw);max-height:80vh;overflow:auto';
+  box.onclick = function(e) { e.stopPropagation(); };
+  var listHtml = eligible.map(function(x, i) {
+    var proto = null;
+    try { proto = JSON.parse(x.run.protocol_json || 'null'); } catch(e) {}
+    var title = (proto && proto.title) || 'Untitled protocol';
+    var started = x.run.started_at ? String(x.run.started_at).slice(0, 16).replace('T', ' ') : '';
+    var safeTitle = String(title).replace(/[<>&"]/g, function(c) { return { '<':'&lt;', '>':'&gt;', '&':'&amp;', '"':'&quot;' }[c]; });
+    /* Badge: active runs are green (currently in progress); ported runs
+       are amber (already saved, pulled from workflow document). */
+    var isPorted = x.kind === 'ported';
+    var badgeBg = isPorted ? '#b89a3a' : '#5b7a5e';
+    var badgeText = isPorted ? 'ported' : 'active';
+    var sourceLine = isPorted && x._date
+      ? 'ported on ' + x._date
+      : (started ? 'started ' + started : '');
+    return '<div class="gel-run-pick" ' +
+           'style="padding:10px 12px;border:1px solid #d5cec0;border-radius:4px;margin-bottom:6px;cursor:pointer;background:#fff" ' +
+           'onmouseover="this.style.background=\'#f0ebe0\'" onmouseout="this.style.background=\'#fff\'" ' +
+           'onclick="_gelPickRunForLanes(' + i + ')">' +
+           '<div style="font-weight:600;font-size:13px;color:#4a4139">' + safeTitle +
+             ' <span style="display:inline-block;background:' + badgeBg + ';color:#fff;font-size:10px;font-weight:500;padding:1px 6px;border-radius:3px;vertical-align:1px;margin-left:6px;letter-spacing:0.03em">' + badgeText + '</span>' +
+           '</div>' +
+           '<div style="font-size:11px;color:#8a7f72;margin-top:2px">' +
+             x.wells.length + ' well' + (x.wells.length === 1 ? '' : 's') +
+             (sourceLine ? ' \u00b7 ' + sourceLine : '') +
+           '</div></div>';
+  }).join('');
+  box.innerHTML =
+    '<h3 style="margin:0 0 8px;font-size:15px;color:#4a4139">Load lanes from active run</h3>' +
+    '<div style="font-size:11px;color:#8a7f72;margin-bottom:12px">Populates sample names and expected sizes from the run\u2019s wells table. Existing lanes will be replaced. Drag lanes to their physical positions after loading.</div>' +
+    listHtml +
+    '<div style="display:flex;justify-content:flex-end;margin-top:12px">' +
+      '<button class="gel-btn-sm" onclick="this.closest(\'.gel-load-ov\').remove()">Cancel</button>' +
+    '</div>';
+  overlay.appendChild(box);
+  document.body.appendChild(overlay);
+  overlay._eligible = eligible;
+}
+
+function _gelPickRunForLanes(idx) {
+  var overlay = document.querySelector('.gel-load-ov');
+  if (!overlay) return;
+  var el = overlay._eligible;
+  if (!el || !el[idx]) return;
+  var wells = el[idx].wells;
+  var cols = wells._cols || [];
+  var sampleCol = _gelFindCol(cols, ['sample', 'sample_name', 'name'], ['sample']);
+  var expectedCol = _gelFindCol(cols, ['expected', 'expected_size', 'size', 'expected_bp'], ['expected', 'size']);
+  var laneCol = _gelFindCol(cols, ['lane', 'well'], ['lane', 'well']);
+  var rows = wells.slice();
+  if (laneCol) {
+    rows.sort(function(a, b) {
+      var la = parseFloat(a[laneCol]); var lb = parseFloat(b[laneCol]);
+      if (isNaN(la)) la = 0; if (isNaN(lb)) lb = 0;
+      return la - lb;
+    });
+  }
+  if (G.lanes && G.lanes.length && !confirm('Replace ' + G.lanes.length + ' existing lane(s) with ' + rows.length + ' from this run?')) return;
+  var n = rows.length;
+  G.lanes = rows.map(function(r, i) {
+    var sample = String(r[sampleCol] == null ? '' : r[sampleCol]).trim();
+    var expected = expectedCol ? String(r[expectedCol] == null ? '' : r[expectedCol]).trim() : '';
+    var dispNX = (i + 0.5) / n;
+    return {
+      sample_name: sample,
+      is_ladder: /ladder|marker|kb\s*plus|1\s*kb/i.test(sample),
+      primer_id: null,
+      plasmid_id: null,
+      expected_size: expected,
+      observed_size: '',
+      notes: '',
+      x_position: gelDispNtoViewNX(dispNX),
+    };
+  });
+  G.selIdx = -1;
+  G.dirty = true;
+  overlay.remove();
+  gelDrawOverlay();
+  if (typeof gelRenderLaneEditor === 'function') gelRenderLaneEditor();
+  toast('Loaded ' + n + ' lane' + (n === 1 ? '' : 's') + ' \u2014 drag to their physical positions');
+}
+
+function _gelFindCol(cols, exactIds, labelSubstrings) {
+  var i;
+  for (i = 0; i < cols.length; i++) {
+    if (exactIds.indexOf(String(cols[i].id).toLowerCase()) >= 0) return cols[i].id;
+  }
+  for (i = 0; i < cols.length; i++) {
+    var lab = String(cols[i].label || '').toLowerCase();
+    for (var j = 0; j < labelSubstrings.length; j++) {
+      if (lab.indexOf(labelSubstrings[j]) >= 0) return cols[i].id;
+    }
+  }
+  return null;
+}
+
 
 /* ── crop actions ──
    Drag defines a rect in display coords. Apply converts it to
@@ -1133,6 +1576,13 @@ function gelInitCanvas() {
         G.annotations.expectedMarks[G.expectedReplaceIdx].y = storeYe;
         G.annotations.expectedMarks.sort(function(a, b) { return a.y - b.y; });
         G.expectedReplaceIdx = null;
+      } else if (G._pendingExpectedSize) {
+        /* From-lanes fallback: interpolation failed earlier, we saved
+           the size and asked the user to click. Use the click y + the
+           pending size, then clear the pending flag. */
+        G.annotations.expectedMarks.push({ y: storeYe, size: G._pendingExpectedSize });
+        G.annotations.expectedMarks.sort(function(a, b) { return a.y - b.y; });
+        G._pendingExpectedSize = null;
       } else {
         // Prompt for size. Cancel or empty → don't add.
         var sizeInput = prompt('Expected size at this position (e.g. "1200 bp" or "70 kDa"):');
@@ -1528,6 +1978,7 @@ function gelRenderLadderPanel() {
   html += '<button class="gel-btn-sm" onclick="gelSetMode(\x27ladder\x27)" style="' + (G.mode === 'ladder' ? 'background:#5b7a5e;color:#fff' : '') + '">Place bands</button>';
   html += '<button class="gel-btn-sm" onclick="gelSetMode(\x27lane\x27)" style="' + (G.mode === 'lane' ? 'background:#5b7a5e;color:#fff' : '') + '">Place lanes</button>';
   html += '<button class="gel-btn-sm" onclick="gelSetMode(\x27expected\x27)" style="' + (G.mode === 'expected' ? 'background:#4891a8;color:#fff' : '') + '" title="Click in the gel to add an expected-size marker on the right">Expected sizes</button>';
+  html += '<button class="gel-btn-sm" onclick="gelLoadLanesFromRun()" title="Load lane sample names and expected sizes from an active protocol run\u2019s wells table">\u21d2 Load from run</button>';
   html += '</div>';
 
   /* Reference image toggle — only if the active ladder has one */
@@ -1584,32 +2035,85 @@ function gelRenderLadderPanel() {
      for the right-side theoretical markers. Distinguishing feature:
      teal accent (matches the on-canvas tick colour) so you can tell
      the two lists apart at a glance. */
-  if (G.annotations.expectedMarks && G.annotations.expectedMarks.length) {
+  var laneSizes = gelUniqueLaneSizes();
+  var hasExpectedMarks = G.annotations.expectedMarks && G.annotations.expectedMarks.length;
+  var hasLaneSizes = laneSizes.length > 0;
+  if (hasExpectedMarks || hasLaneSizes || G.mode === 'expected') {
     html += '<div style="margin-top:10px;padding-top:8px;border-top:1px solid #ece7dd">';
     html += '<div class="gel-sc" style="margin-bottom:6px">Expected sizes</div>';
-    html += '<div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px;align-items:center">';
-    G.annotations.expectedMarks.forEach(function(m, i) {
-      var isRe = G.expectedReplaceIdx === i;
-      var bg = isRe ? '#5b7a5e' : '#e6eef1';
-      var fg = isRe ? '#fff' : '#2f5866';
-      html += '<span class="gel-tag" style="background:' + bg + ';color:' + fg + ';cursor:pointer" ' +
-              'onclick="gelSelectExpectedForReplace(' + i + ')" ' +
-              'title="Click then click on the gel to re-place">' + esc(String(m.size));
-      html += ' <span onclick="event.stopPropagation();gelRemoveExpectedMark(' + i + ')" ' +
-              'style="cursor:pointer;margin-left:2px">&times;</span></span>';
-    });
-    html += '</div>';
-    if (G.expectedReplaceIdx !== null && G.expectedReplaceIdx !== undefined) {
-      html += '<div style="font-size:.75rem;color:#5b7a5e;margin-bottom:6px">' +
-              'Click on the gel to re-place the selected mark. ' +
-              '<a onclick="gelCancelExpectedReplace()" style="cursor:pointer;text-decoration:underline">Cancel</a></div>';
+
+    /* Placed marks — click to re-place, × to remove. Hint shown so
+       users don't miss the edit affordance. */
+    if (hasExpectedMarks) {
+      html += '<div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:4px;align-items:center">';
+      G.annotations.expectedMarks.forEach(function(m, i) {
+        var isRe = G.expectedReplaceIdx === i;
+        var bg = isRe ? '#5b7a5e' : '#e6eef1';
+        var fg = isRe ? '#fff' : '#2f5866';
+        html += '<span class="gel-tag" style="background:' + bg + ';color:' + fg + ';cursor:pointer" ' +
+                'onclick="gelSelectExpectedForReplace(' + i + ')" ' +
+                'title="Click then click on the gel to re-place">' + esc(String(m.size));
+        html += ' <span onclick="event.stopPropagation();gelRemoveExpectedMark(' + i + ')" ' +
+                'style="cursor:pointer;margin-left:2px" title="Remove">&times;</span></span>';
+      });
+      html += '</div>';
+      html += '<div style="font-size:.7rem;color:#a89e91;margin-bottom:6px">' +
+              'Click a mark to re-place \u00b7 \u00d7 to remove' +
+              '</div>';
+      if (G.expectedReplaceIdx !== null && G.expectedReplaceIdx !== undefined) {
+        html += '<div style="font-size:.75rem;color:#5b7a5e;margin-bottom:6px">' +
+                'Click on the gel to re-place the selected mark. ' +
+                '<a onclick="gelCancelExpectedReplace()" style="cursor:pointer;text-decoration:underline">Cancel</a></div>';
+      }
+      html += '<button class="gel-btn-sm gel-btn-danger" onclick="gelClearExpectedMarks()" style="font-size:.75rem;margin-bottom:8px">Clear all</button>';
     }
-    html += '<button class="gel-btn-sm gel-btn-danger" onclick="gelClearExpectedMarks()" style="font-size:.75rem">Clear expected marks</button>';
+
+    /* Lane-derived pool — unique expected_size strings from placed
+       lanes. Chips: click to auto-add (interpolated from ladder marks).
+       Already-placed sizes render dimmed with a check icon. */
+    if (hasLaneSizes) {
+      var placedSet = {};
+      if (hasExpectedMarks) {
+        G.annotations.expectedMarks.forEach(function(m) { placedSet[m.size] = true; });
+      }
+      var ladderMarkCount = (G.annotations.ladderMarks || []).length;
+      var canInterpolate = ladderMarkCount >= 2;
+      html += '<div style="font-size:.72rem;color:#8a7f72;margin:6px 0 4px 0">From lanes:</div>';
+      html += '<div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px;align-items:center">';
+      laneSizes.forEach(function(s) {
+        var placed = !!placedSet[s];
+        if (placed) {
+          html += '<span class="gel-tag" style="background:#eee6d8;color:#a89e91;cursor:default" ' +
+                  'title="Already placed">\u2713 ' + esc(s) + '</span>';
+        } else {
+          html += '<span class="gel-tag" style="background:#f0ebe0;color:#5b7a5e;cursor:pointer;border:1px dashed #b5ccb5" ' +
+                  'onclick="gelAddExpectedFromLane(\'' + esc(s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")) + '\')" ' +
+                  'title="Click to auto-place using ladder interpolation">' + esc(s) + '</span>';
+        }
+      });
+      html += '</div>';
+      html += '<div style="display:flex;gap:6px;align-items:center;margin-bottom:8px">';
+      html += '<button class="gel-btn-sm" onclick="gelAutoAddAllLaneSizes()" ' +
+              (canInterpolate ? '' : 'disabled style="opacity:0.5;cursor:not-allowed" ') +
+              'title="' + (canInterpolate ? 'Auto-place every lane size using ladder interpolation' : 'Need at least 2 ladder marks placed to interpolate') + '"' +
+              '>\u21b3 Auto-add all from lanes</button>';
+      if (!canInterpolate) {
+        html += '<span style="font-size:.7rem;color:#c25a4a">(need \u2265 2 ladder marks)</span>';
+      }
+      html += '</div>';
+    }
+
+    if (G.mode === 'expected' && !G._pendingExpectedSize) {
+      html += '<div style="color:#8a7f72;font-size:.75rem">' +
+              'Click on the gel to add an expected mark; you\'ll be asked for its size.' +
+              '</div>';
+    }
+    if (G._pendingExpectedSize) {
+      html += '<div style="color:#5b7a5e;font-size:.75rem">' +
+              'Click on the gel to place <b>' + esc(G._pendingExpectedSize) + '</b>.' +
+              '</div>';
+    }
     html += '</div>';
-  } else if (G.mode === 'expected') {
-    html += '<div style="margin-top:10px;padding-top:8px;border-top:1px solid #ece7dd;color:#8a7f72;font-size:.8rem">' +
-            'Click on the gel where you expect a band; you\'ll be asked for its size.' +
-            '</div>';
   }
 
   /* Modal markup (rendered into the same panel so visibility flips with state) */
@@ -1656,6 +2160,144 @@ function gelClearExpectedMarks() {
   gelRenderLadderPanel();
   gelDrawOverlay();
 }
+
+
+/* Interpolate the rotated-frame y-coord for a target band size using
+   placed ladder marks. Uses log(size) vs y (linear) — standard for
+   gel migration. Returns null if we can't interpolate (fewer than 2
+   ladder marks with numeric sizes, or target size isn't parseable).
+
+   Target OUTSIDE the ladder range extrapolates from the two closest
+   marks. That can go a bit wonky far from the range but gives a
+   sensible starting point that the user can drag if needed. */
+function gelInterpolateY(sizeText) {
+  var m = /(\d+(?:\.\d+)?)/.exec(String(sizeText || ''));
+  if (!m) return null;
+  var num = parseFloat(m[1]);
+  if (!(num > 0)) return null;
+  var marks = (G.annotations && G.annotations.ladderMarks) || [];
+  var pts = [];
+  for (var i = 0; i < marks.length; i++) {
+    var sm = /(\d+(?:\.\d+)?)/.exec(String(marks[i].size));
+    if (!sm) continue;
+    var s = parseFloat(sm[1]);
+    if (s > 0 && isFinite(marks[i].y)) pts.push({ size: s, y: marks[i].y });
+  }
+  if (pts.length < 2) return null;
+  pts.sort(function(a, b) { return a.size - b.size; });
+  var logNum = Math.log(num);
+  /* Bracket search. Exact-hit on a ladder mark returns that y directly. */
+  for (var j = 0; j < pts.length; j++) {
+    if (pts[j].size === num) return pts[j].y;
+  }
+  for (var k = 0; k < pts.length - 1; k++) {
+    if (num > pts[k].size && num < pts[k + 1].size) {
+      var t = (logNum - Math.log(pts[k].size)) / (Math.log(pts[k + 1].size) - Math.log(pts[k].size));
+      return pts[k].y + t * (pts[k + 1].y - pts[k].y);
+    }
+  }
+  /* Extrapolate below the smallest ladder size using the first two points. */
+  if (num < pts[0].size) {
+    var span = Math.log(pts[1].size) - Math.log(pts[0].size);
+    if (span === 0) return pts[0].y;
+    var t2 = (logNum - Math.log(pts[0].size)) / span;
+    return pts[0].y + t2 * (pts[1].y - pts[0].y);
+  }
+  /* Extrapolate above the largest. */
+  var last = pts.length - 1;
+  var span2 = Math.log(pts[last].size) - Math.log(pts[last - 1].size);
+  if (span2 === 0) return pts[last].y;
+  var t3 = (logNum - Math.log(pts[last - 1].size)) / span2;
+  return pts[last - 1].y + t3 * (pts[last].y - pts[last - 1].y);
+}
+
+
+/* Collect unique expected-size strings from placed lanes. Skips
+   ladder lanes and empty values. Preserves first-occurrence order
+   so the button list matches lane order roughly. */
+function gelUniqueLaneSizes() {
+  var seen = {};
+  var out = [];
+  var lanes = G.lanes || [];
+  for (var i = 0; i < lanes.length; i++) {
+    var l = lanes[i];
+    if (l.is_ladder) continue;
+    var s = String(l.expected_size || '').trim();
+    if (!s) continue;
+    if (seen[s]) continue;
+    seen[s] = true;
+    out.push(s);
+  }
+  return out;
+}
+
+
+/* Add an expected-size mark from a lane's expected_size text.
+   Interpolates y from ladder marks. If interpolation fails (not enough
+   ladder marks or unparseable size), the user is prompted to click a
+   position manually — same flow as the normal Expected-sizes mode.
+   No-op if a mark with the same size already exists. */
+function gelAddExpectedFromLane(sizeText) {
+  var s = String(sizeText || '').trim();
+  if (!s) return;
+  if (!G.annotations.expectedMarks) G.annotations.expectedMarks = [];
+  /* Skip if already placed with this exact size string. */
+  for (var i = 0; i < G.annotations.expectedMarks.length; i++) {
+    if (G.annotations.expectedMarks[i].size === s) {
+      toast('"' + s + '" is already placed');
+      return;
+    }
+  }
+  var y = gelInterpolateY(s);
+  if (y === null) {
+    /* Fall back to manual placement: enter expected-mode with the size
+       preloaded so the next click will drop it. */
+    G.mode = 'expected';
+    G._pendingExpectedSize = s;
+    toast('Place at least 2 ladder marks first, then click on the gel to drop "' + s + '"');
+    gelRenderLadderPanel();
+    return;
+  }
+  G.annotations.expectedMarks.push({ y: y, size: s });
+  G.annotations.expectedMarks.sort(function(a, b) { return a.y - b.y; });
+  G.dirty = true;
+  gelDrawOverlay();
+  gelRenderLadderPanel();
+}
+
+
+/* Auto-add all unique expected sizes from lanes as expected marks,
+   interpolated from ladder. Ones already placed are skipped. */
+function gelAutoAddAllLaneSizes() {
+  var sizes = gelUniqueLaneSizes();
+  if (!sizes.length) { toast('No expected sizes on any lane yet'); return; }
+  if (!G.annotations.expectedMarks) G.annotations.expectedMarks = [];
+  var already = {};
+  G.annotations.expectedMarks.forEach(function(m) { already[m.size] = true; });
+  var added = 0;
+  var failed = 0;
+  for (var i = 0; i < sizes.length; i++) {
+    if (already[sizes[i]]) continue;
+    var y = gelInterpolateY(sizes[i]);
+    if (y === null) { failed++; continue; }
+    G.annotations.expectedMarks.push({ y: y, size: sizes[i] });
+    added++;
+  }
+  G.annotations.expectedMarks.sort(function(a, b) { return a.y - b.y; });
+  G.dirty = true;
+  gelDrawOverlay();
+  gelRenderLadderPanel();
+  if (added > 0) {
+    toast('Added ' + added + ' expected mark' + (added === 1 ? '' : 's') +
+          (failed > 0 ? ' (' + failed + ' skipped — need more ladder marks)' : ''));
+  } else if (failed > 0) {
+    toast('Need at least 2 placed ladder marks to interpolate positions', true);
+  } else {
+    toast('All lane sizes already placed');
+  }
+}
+
+
 function gelToggleLadderRefImage() {
   G.ladderRefImageOpen = !G.ladderRefImageOpen;
   gelRenderLadderPanel();
@@ -2123,6 +2765,15 @@ function gelRenderFull() {
         html += '<span style="font-size:.72rem;color:#8a7f72">' + G.rotation.toFixed(1) + '°</span>';
         html += '<button class="gel-btn-sm" onclick="gelStraightenReset()" title="Reset rotation to 0°">Reset</button>';
       }
+      /* Mirror toggle — active-state background when flipped. Fits in
+         the same cluster as Straighten since it's the same class of
+         "pre-annotation image geometry" operation. */
+      html += '<button class="gel-btn-sm" onclick="gelToggleMirror()" ' +
+              'title="Horizontally flip the image (e.g. ladder loaded on the right, need it on the left)" ' +
+              'style="' + (G.mirror ? 'background:#5b7a5e;color:#fff' : '') + '">' +
+              '\u2b0c Mirror' +
+              (G.mirror ? ' \u2713' : '') +
+              '</button>';
     }
     // Crop cluster
     if (G.cropMode) {
@@ -2199,6 +2850,19 @@ function gelRenderFull() {
     html += '<canvas id="gelCanvas" class="gel-canvas"></canvas>';
     html += '</div></div></div>';
 
+    /* Gel notes/description — appears below the canvas, collapsible.
+       Uses native <details> so no JS state to sync. Closed by default
+       when the description is long; open when short so users see quick
+       notes without a click. Only rendered when description non-empty. */
+    if (G.gel.description && G.gel.description.trim()) {
+      var desc = G.gel.description.trim();
+      var openByDefault = desc.length < 80;
+      html += '<details class="gel-notes"' + (openByDefault ? ' open' : '') + '>';
+      html += '<summary>Notes <span class="gel-notes-preview">' + esc(desc.length > 60 ? desc.slice(0, 60) + '\u2026' : desc) + '</span></summary>';
+      html += '<div class="gel-notes-body">' + esc(desc).replace(/\n/g, '<br>') + '</div>';
+      html += '</details>';
+    }
+
     /* controls below image */
     html += '<div class="gel-controls">';
     html += '<div class="gel-controls-left">';
@@ -2260,6 +2924,18 @@ function gelInjectStyles() {
     '.gel-layout-panel { padding:12px 14px; background:#faf8f4; border-bottom:1px solid #e8e2d8; }',
     '.gel-btn-active { background:#e8e2d8; border-color:#a89e8e; }',
     '.gel-controls { display:flex; gap:16px; padding:12px 14px; border-top:1px solid #d5cec0; background:#faf8f4; max-height:280px; overflow-y:auto; flex-wrap:wrap; }',
+    /* Gel notes — hideable description under the canvas.
+       Summary shows a truncated preview when closed so the user can
+       glance without expanding. Full content shows on open with
+       preserved line breaks. */
+    '.gel-notes { padding:8px 14px; background:#faf8f4; border-top:1px solid #ece7dd; }',
+    '.gel-notes > summary { cursor:pointer; font-size:.78rem; color:#8a7f72; user-select:none; list-style:none; display:flex; align-items:center; gap:8px; }',
+    '.gel-notes > summary::-webkit-details-marker { display:none; }',
+    '.gel-notes > summary::before { content:"\u25b8"; display:inline-block; transition:transform 0.15s; color:#a89a87; }',
+    '.gel-notes[open] > summary::before { transform:rotate(90deg); }',
+    '.gel-notes[open] > summary > .gel-notes-preview { display:none; }',
+    '.gel-notes-preview { color:#a89a87; font-style:italic; }',
+    '.gel-notes-body { padding:8px 0 4px 18px; font-size:.85rem; color:#4a4139; line-height:1.5; white-space:pre-wrap; }',
     '.gel-controls-left { flex:1; min-width:260px; }',
     '.gel-controls-right { flex:2; min-width:320px; }',
     '.gel-lane-form { }',

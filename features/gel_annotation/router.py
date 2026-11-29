@@ -140,6 +140,30 @@ def get_gel(gel_id: int):
     return result
 
 
+@router.get("/gels/{gel_id}/find-embedded")
+def find_gel_embedded_dates(gel_id: int):
+    """Return the dates of day_documents that embed this gel via
+    <a data-gel-id="…">. Used by gel-annotation's Load-from-run when
+    the gel has no entry_id — the gel might have been inserted directly
+    into a workflow day without being attached to a notebook entry, in
+    which case we still want Load-from-run to find that day's ported
+    protocol blocks and wells tables.
+
+    Scans all three tab columns (Workflow / Planning / Analysis) via
+    LIKE. Sorted newest-first so if the gel was pasted into multiple
+    days (rare), the most recent gets priority."""
+    pattern = f'%data-gel-id="{gel_id}"%'
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT date FROM day_documents "
+            "WHERE content LIKE ? OR planning_content LIKE ? OR analysis_content LIKE ? "
+            "ORDER BY date DESC",
+            (pattern, pattern, pattern)
+        ).fetchall()
+        dates = [r["date"] for r in rows]
+    return {"dates": dates}
+
+
 @router.post("/gels")
 async def create_gel(
     title: str = Form(...),

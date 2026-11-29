@@ -220,16 +220,24 @@ _ALLOWED_ATTRS = {
     "td":  {"colspan", "rowspan"},
     "th":  {"colspan", "rowspan"},
     # Block-level tags can carry data-groups (comma-separated project group names)
-    # for the unified-document tagging UI.
-    "div": {"data-groups", "contenteditable"},
-    "p":   {"data-groups"},
-    "ul":  {"data-groups"},
-    "ol":  {"data-groups"},
-    "table": {"data-groups"},
-    "pre": {"data-groups"},
-    "blockquote": {"data-groups"},
-    "h3":  {"data-groups"},
-    "h4":  {"data-groups"},
+    # for the unified-document tagging UI. data-plan-id links a Planning-tab line
+    # to a daily_plan reminder row so we don't re-create duplicates on every save.
+    # data-run-id anchors a ported protocol-run block so /replace-run-block can
+    # find and update it later when metadata changes.
+    # data-wells encodes the run's wells table rows + column schema as URL-
+    # encoded JSON so gel-annotation's "Load from run" can extract them from a
+    # ported block without needing the active run to still exist.
+    # data-ts is a gutter-timestamp attribute stamped on new blocks —
+    # rendered by CSS ::before in a left gutter, no inline chip needed.
+    "div": {"data-groups", "data-plan-id", "data-run-id", "data-wells", "data-ts", "contenteditable"},
+    "p":   {"data-groups", "data-plan-id", "data-run-id", "data-wells", "data-ts"},
+    "ul":  {"data-groups", "data-plan-id", "data-run-id", "data-wells", "data-ts"},
+    "ol":  {"data-groups", "data-plan-id", "data-run-id", "data-wells", "data-ts"},
+    "table": {"data-groups", "data-plan-id", "data-run-id", "data-wells", "data-ts"},
+    "pre": {"data-groups", "data-plan-id", "data-run-id", "data-wells", "data-ts"},
+    "blockquote": {"data-groups", "data-plan-id", "data-run-id", "data-wells", "data-ts"},
+    "h3":  {"data-groups", "data-plan-id", "data-run-id", "data-wells", "data-ts"},
+    "h4":  {"data-groups", "data-plan-id", "data-run-id", "data-wells", "data-ts"},
     # span gets contenteditable for the time-chip widget (so it's not editable text)
     "span": {"contenteditable"},
     # generic class allowlist for our own styling hooks
@@ -774,14 +782,23 @@ class AppendBlock(BaseModel):
     date:    Optional[str] = None
     html:    str
     groups:  Optional[list[str]] = None    # list of group names to tag with
+    tab:     Optional[str] = "workflow"    # 'workflow' | 'planning' | 'analysis'
+    run_id:  Optional[str] = None          # for later replace-by-run-id lookups; ignored on append
 
 
 @router.post("/workflow/document/append")
 def append_to_document(body: AppendBlock):
-    """Append HTML to a day's document. Used for protocol starts/completions
-    and task completions. The caller passes pre-built HTML (sanitized server-side)."""
+    """Append HTML to a day's document, on a specific tab. Used for protocol
+    starts/completions and task completions. Sanitised server-side.
+
+    Tab defaults to 'workflow' for backward compat — pre-tab-param callers
+    keep working."""
     date = body.date or datetime.utcnow().strftime("%Y-%m-%d")
     now = datetime.utcnow().isoformat()
+    tab = body.tab or "workflow"
+    col = _TAB_COLUMN.get(tab)
+    if col is None:
+        raise HTTPException(400, f"tab must be one of {list(_TAB_COLUMN)}")
     clean_block = sanitize_html(body.html)
     # If groups were specified, splice them into the top-level block tag(s)
     if body.groups:
@@ -792,19 +809,80 @@ def append_to_document(body: AppendBlock):
             clean_block, count=1
         )
     with get_db() as conn:
-        row = conn.execute("SELECT content FROM day_documents WHERE date=?", (date,)).fetchone()
+        row = conn.execute(f"SELECT {col} AS c FROM day_documents WHERE date=?", (date,)).fetchone()
         if row:
-            new_content = (row["content"] or '') + '\n' + clean_block
-            conn.execute("UPDATE day_documents SET content=?, updated=? WHERE date=?",
+            new_content = (row["c"] or '') + '\n' + clean_block
+            conn.execute(f"UPDATE day_documents SET {col}=?, updated=? WHERE date=?",
                          (new_content, now, date))
         else:
-            conn.execute("INSERT INTO day_documents (date, content, updated) VALUES (?,?,?)",
+            conn.execute(f"INSERT INTO day_documents (date, {col}, updated) VALUES (?,?,?)",
                          (date, clean_block, now))
         conn.execute(
             "INSERT OR IGNORE INTO workflow_migration_log (date, migrated_at) VALUES (?,?)",
             (date, now))
         conn.commit()
-    return {"date": date, "appended": True}
+    return {"date": date, "tab": tab, "appended": True}
+
+
+class ReplaceBlock(BaseModel):
+    """Replace an already-ported wf-block identified by data-run-id.
+    Used by the 'update workflow entry' action so metadata edits after
+    the first Save-to-entry can flow through to the ported block."""
+    run_id: str
+    html:   str
+    groups: Optional[list[str]] = None
+
+
+@router.post("/workflow/document/replace-run-block")
+def replace_run_block(body: ReplaceBlock):
+    """Find a wf-block with data-run-id=<run_id> across all day_documents
+    and all three tab columns; replace it with new html. Returns
+    { replaced: bool, date, tab } — replaced=False if no matching block
+    exists (falls to the caller to decide whether to fall back to append).
+
+    Uses a single-line regex — the sanitizer preserves attribute quoting
+    but not case, so we match case-insensitively. Only replaces the FIRST
+    match found; a given run_id should only appear once."""
+    run_id = (body.run_id or "").strip()
+    if not run_id:
+        raise HTTPException(400, "run_id is required")
+    now = datetime.utcnow().isoformat()
+    clean_block = sanitize_html(body.html)
+    # Apply groups splice like the append endpoint
+    if body.groups:
+        groups_attr = ','.join(body.groups)
+        clean_block = re.sub(
+            r'^<(div|p|ul|ol|table|pre|blockquote|h3|h4)\b',
+            rf'<\1 data-groups="{html_lib.escape(groups_attr)}"',
+            clean_block, count=1
+        )
+    # Build a regex that matches a single top-level block carrying the
+    # data-run-id attribute (anywhere in its opening tag) — capture the
+    # full block from opening tag to matching closing tag. Non-greedy body
+    # to avoid munching siblings.
+    # Escape the run_id for use inside a regex.
+    rid_esc = re.escape(run_id)
+    pattern = re.compile(
+        rf'<(div|p|ul|ol|table|pre|blockquote|h3|h4)\b[^>]*\bdata-run-id="{rid_esc}"[^>]*>.*?</\1>',
+        re.DOTALL | re.IGNORECASE
+    )
+    with get_db() as conn:
+        # Search each tab column of each day_document. Stop at first match.
+        rows = conn.execute(
+            "SELECT date, content, planning_content, analysis_content FROM day_documents"
+        ).fetchall()
+        for row in rows:
+            for tab_key, col_name in _TAB_COLUMN.items():
+                current = row[col_name] or ''
+                if not pattern.search(current):
+                    continue
+                new_content = pattern.sub(clean_block, current, count=1)
+                conn.execute(
+                    f"UPDATE day_documents SET {col_name}=?, updated=? WHERE date=?",
+                    (new_content, now, row["date"]))
+                conn.commit()
+                return {"replaced": True, "date": row["date"], "tab": tab_key}
+    return {"replaced": False}
 
 
 def _extract_blocks_for_llm(html: str) -> list[dict]:

@@ -46,10 +46,39 @@ COLLAPSE_THRESHOLD_SECONDS = 60
 # Time-chip regex: <span class="wf-time" ...>HH:MM</span>  content
 # The chip sits at the start of a block, followed by the block's content.
 # We extract time + everything up to the next chip or closing tag.
+# This is the LEGACY inline-chip format. Coexists with the newer
+# data-ts block attribute (see DATA_TS_BLOCK_RE) — both are parsed and
+# merged when producing the workflow-day timeline. Old docs with inline
+# chips continue to work; new docs use data-ts + CSS-::before gutter.
 TIME_CHIP_RE = re.compile(
     r'<span[^>]*class="wf-time"[^>]*>\s*([^<]+?)\s*</span>\s*(.*?)(?=<span[^>]*class="wf-time"|</(?:p|div)>|$)',
     re.DOTALL | re.IGNORECASE
 )
+
+# New gutter format: the timestamp is a data-ts="HH:MM" attribute on the
+# block element itself, and the block's content follows normally with no
+# inline chip element. Captures the block tag name (so we know which
+# closing tag to look for), the HH:MM, and the inner content of the
+# block. Non-greedy on the inner match to avoid munching sibling blocks.
+DATA_TS_BLOCK_RE = re.compile(
+    r'<(?P<tag>p|div|ul|ol|h3|h4|blockquote|pre)\b'
+    r'[^>]*\bdata-ts="([0-9]{1,2}:[0-9]{2})"'
+    r'[^>]*>(.*?)</(?P=tag)>',
+    re.DOTALL | re.IGNORECASE
+)
+
+# Cheap tag stripper for extracting plain-text content from an HTML
+# fragment. Not bulletproof (won't handle CDATA, comments, or malformed
+# markup) but adequate for the sanitised workflow doc HTML we control.
+_STRIP_TAG_RE = re.compile(r'<[^>]+>')
+_WS_RE = re.compile(r'\s+')
+
+
+def _plain_text(html: str) -> str:
+    """Strip HTML tags and collapse whitespace. Used to extract chip
+    content from either the inline-chip's trailing text or a data-ts
+    block's inner HTML."""
+    return _WS_RE.sub(' ', _STRIP_TAG_RE.sub('', html or '')).strip()
 
 # Valid event_types — extendable. Kept as a set so unknown types get rejected
 # at write time rather than silently accepted.
@@ -134,33 +163,69 @@ def _strip_html(s: str) -> str:
 
 
 def _parse_workflow_chips(day_iso: str, doc_html: str) -> List[dict]:
-    """Extract wf-time chips from a workflow day document.
+    """Extract time markers from a workflow day document.
 
-    Returns synthetic events in the same shape as stored ones so the read
-    endpoint can merge without special-casing. Chips whose time can't be
-    parsed are dropped."""
+    Handles both marker formats:
+      - Legacy inline chips: <span class="wf-time">HH:MM</span> content
+      - New gutter blocks:   <p data-ts="HH:MM">content</p>
+    Both produce synthetic events in the same shape as stored ones so
+    the read endpoint can merge without special-casing.
+
+    Returns synthetic events sorted by ts_iso implicit from later
+    dedupe/sort. Chips whose time can't be parsed are dropped."""
     events = []
+    seen_ts = set()   # dedup by ts if the same HH:MM appears in both formats
+
+    # Legacy inline chips
     for match in TIME_CHIP_RE.finditer(doc_html or ""):
         time_str, following = match.group(1), match.group(2)
         minutes = _hhmm_to_minutes(time_str)
         if minutes is None:
             continue
-        # Synthesise a full ISO timestamp on the day's date. Timezone-naive
-        # because the source chip is naive; downstream comparisons stay
-        # internally consistent.
         h, mm = divmod(minutes, 60)
         ts = f"{day_iso}T{h:02d}:{mm:02d}:00"
         events.append({
-            "id": None,  # synthetic
+            "id": None,
             "ts_iso": ts,
             "date_iso": day_iso,
             "event_type": "workflow_chip",
             "source_type": "workflow_day",
             "source_id": day_iso,
-            "content": _strip_html(following)[:500],  # truncate paranoia
+            "content": _strip_html(following)[:500],
             "group_name": None,
             "metadata_json": None,
         })
+        seen_ts.add(ts)
+
+    # New gutter data-ts blocks. Inner content is the block's HTML, so
+    # we plain-text it via _plain_text (strips tags + collapses
+    # whitespace). If the same HH:MM was already captured from the
+    # legacy path (shouldn't happen for a well-formed doc — a block has
+    # one format or the other, not both) we skip to avoid doubling.
+    for match in DATA_TS_BLOCK_RE.finditer(doc_html or ""):
+        time_str = match.group(2)
+        inner_html = match.group(3)
+        minutes = _hhmm_to_minutes(time_str)
+        if minutes is None:
+            continue
+        h, mm = divmod(minutes, 60)
+        ts = f"{day_iso}T{h:02d}:{mm:02d}:00"
+        if ts in seen_ts:
+            continue
+        content = _plain_text(inner_html)[:500]
+        events.append({
+            "id": None,
+            "ts_iso": ts,
+            "date_iso": day_iso,
+            "event_type": "workflow_chip",
+            "source_type": "workflow_day",
+            "source_id": day_iso,
+            "content": content,
+            "group_name": None,
+            "metadata_json": None,
+        })
+        seen_ts.add(ts)
+
     return events
 
 

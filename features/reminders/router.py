@@ -32,9 +32,19 @@ register_table("reminders", """CREATE TABLE IF NOT EXISTS reminders (
 
 def _migrate_reminders(conn):
     """Add priority + notes columns to existing reminders tables. Safe on first
-    run too — ensure_column is idempotent (checks PRAGMA table_info first)."""
+    run too — ensure_column is idempotent (checks PRAGMA table_info first).
+
+    Also adds columns for the daily-plan feature: reminders with kind='daily_plan'
+    and a plan_date live alongside regular reminders in this table. They surface
+    as a "Today's plan" section in the reminders view, are seeded from Planning-
+    tab lines starting with `[]`, and get rolled over from yesterday's incomplete
+    items on first-load-of-day."""
     ensure_column(conn, "reminders", "priority", "TEXT NOT NULL DEFAULT 'med'")
     ensure_column(conn, "reminders", "notes",    "TEXT DEFAULT NULL")
+    # Daily-plan columns
+    ensure_column(conn, "reminders", "kind",              "TEXT NOT NULL DEFAULT 'reminder'")
+    ensure_column(conn, "reminders", "plan_date",         "TEXT DEFAULT NULL")
+    ensure_column(conn, "reminders", "carried_over_from", "TEXT DEFAULT NULL")
 
 
 register_seed(_migrate_reminders)
@@ -59,14 +69,16 @@ router = APIRouter(prefix="/api", tags=["reminders"])
 @router.get("/reminders")
 def get_reminders(include_done: bool = False, group: str = None):
     with get_db() as conn:
-        clauses = []
+        # kind='reminder' — never include daily_plan items in the main
+        # reminders list. Those live in /api/daily-plan.
+        clauses = ["kind='reminder'"]
         params = []
         if not include_done:
             clauses.append("done=0")
         if group:
             clauses.append("group_name=?")
             params.append(group)
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        where = "WHERE " + " AND ".join(clauses)
         # Order: priority high→low, then due date asc (NULLs last), then created desc.
         # CASE expression maps text priorities to a sortable number.
         rows = conn.execute(
@@ -94,7 +106,8 @@ def get_reminders_due_today():
     with get_db() as conn:
         rows = conn.execute(
             """SELECT * FROM reminders
-               WHERE done = 0
+               WHERE kind = 'reminder'
+                 AND done = 0
                  AND due_date IS NOT NULL
                  AND due_date != ''
                  AND due_date <= ?
@@ -210,7 +223,17 @@ def update_reminder(reminder_id: int, body: dict):
         if r["done"] and not was_done:
             if r.get("pipeline_step_id"):
                 _mark_step_status(conn, r["pipeline_step_id"], "done")
-            if r.get("group_name"):
+            if r.get("kind") == "daily_plan":
+                # Ticking a daily-plan item logs it as a task-done block on
+                # the Workflow tab of the item's plan_date (which is "the
+                # day this got done" — rollover already moved incomplete
+                # items to today). Falls back to today's date if plan_date
+                # is somehow missing.
+                pd = r.get("plan_date") or date.today().isoformat()
+                _append_daily_plan_completion_to_workflow(
+                    conn, r["text"], pd, r.get("group_name"))
+                workflow_created = True
+            elif r.get("group_name"):
                 _create_workflow_entry(conn, r["text"], r["group_name"])
                 workflow_created = True
         elif not r["done"] and was_done:
@@ -343,3 +366,139 @@ def _create_workflow_entry(conn, text, group_name):
         conn.commit()
     except Exception:
         pass
+
+
+def _append_daily_plan_completion_to_workflow(conn, item_text, plan_date, group_name):
+    """When a daily-plan item is ticked done, append a wf-task-done block
+    to the Workflow tab (day_documents.content column) of that plan_date's
+    document. Creates the day_document row if it doesn't exist yet.
+
+    Uses the same block HTML shape that _build_block_from_entry in the
+    workflow router produces, so the workflow renderer + read-mode views
+    handle it identically to any other task-done block. Timestamp is
+    "now" (when the tick happens), not when the item was added — matches
+    the mental model 'I did this at 14:23'.
+
+    Deliberately no undo on untick — matches the workflow_entries pattern
+    (once inserted, task_done blocks are audit trail). User cleans up
+    manually if needed."""
+    import html as html_lib
+    now_iso = datetime.now().isoformat()
+    time_hhmm = datetime.now().strftime("%H:%M")
+    group_attr = ''
+    if group_name:
+        group_attr = f' data-groups="{html_lib.escape(group_name)}"'
+    # ✓ prefix so the entry reads as a completion even without the CSS
+    # class being applied (e.g. read-mode without full workflow styling).
+    block = (
+        f'<p class="wf-block wf-task-done"{group_attr}>'
+        f'<span class="wf-time" contenteditable="false">{html_lib.escape(time_hhmm)}</span> '
+        f'\u2713 {html_lib.escape(item_text or "")}'
+        f'</p>'
+    )
+    try:
+        row = conn.execute(
+            "SELECT content FROM day_documents WHERE date=?", (plan_date,)
+        ).fetchone()
+        if row:
+            new_content = (row["content"] or "") + "\n" + block
+            conn.execute(
+                "UPDATE day_documents SET content=?, updated=? WHERE date=?",
+                (new_content, now_iso, plan_date))
+        else:
+            conn.execute(
+                "INSERT INTO day_documents (date, content, updated) VALUES (?,?,?)",
+                (plan_date, block, now_iso))
+        # Mark date as migrated so the startup migration doesn't try to
+        # re-fill it from workflow_entries.
+        conn.execute(
+            "INSERT OR IGNORE INTO workflow_migration_log (date, migrated_at) VALUES (?,?)",
+            (plan_date, now_iso))
+        conn.commit()
+    except Exception:
+        # Best-effort; a failed workflow append shouldn't fail the reminder
+        # update. If the day_documents table doesn't exist (which would
+        # only happen if the workflow module failed to init), silently skip.
+        pass
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# DAILY PLAN
+# Reminders with kind='daily_plan' seeded from Planning-tab lines starting
+# with `[]`. Live in the same table as normal reminders but surface as a
+# separate "Today's plan" section in the reminders view. Incomplete items
+# roll over to the next day on first-load-of-day (see /rollover below).
+# ═════════════════════════════════════════════════════════════════════════════
+
+
+class DailyPlanCreate(BaseModel):
+    text:              str
+    plan_date:         str                                # ISO date the item is scheduled for
+    source:            Optional[str] = None               # e.g. "planning:2026-09-08"
+    priority:          Optional[str] = "med"
+
+
+@router.get("/daily-plan")
+def get_daily_plan(date: str):
+    """List all daily-plan items scheduled for a given date. Sorted by
+    priority then creation order — carried-over items are marked with
+    carried_over_from so the frontend can badge them."""
+    with get_db() as conn:
+        rows = conn.execute(
+            """SELECT * FROM reminders
+               WHERE kind='daily_plan' AND plan_date=?
+               ORDER BY
+                 done ASC,
+                 CASE priority WHEN 'high' THEN 0 WHEN 'med' THEN 1 WHEN 'low' THEN 2 ELSE 1 END ASC,
+                 created ASC""", (date,)).fetchall()
+        items = [dict(r) for r in rows]
+    return {"items": items}
+
+
+@router.post("/daily-plan")
+def create_daily_plan(body: DailyPlanCreate):
+    """Create a daily-plan item. Frontend calls this from the Planning-tab
+    save handler for each new `[]`-prefixed line, then stamps the returned
+    id back onto the line as data-plan-id so it isn't re-created next save."""
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(400, "text is required")
+    prio = body.priority if body.priority in VALID_PRIORITIES else "med"
+    now = datetime.utcnow().isoformat()
+    with get_db() as conn:
+        cur = conn.execute(
+            """INSERT INTO reminders
+               (text, done, kind, plan_date, source, priority, created)
+               VALUES (?, 0, 'daily_plan', ?, ?, ?, ?)""",
+            (text, body.plan_date, body.source, prio, now))
+        conn.commit()
+        row = conn.execute("SELECT * FROM reminders WHERE id=?", (cur.lastrowid,)).fetchone()
+    return dict(row)
+
+
+@router.post("/daily-plan/rollover")
+def rollover_daily_plan():
+    """Move incomplete daily-plan items from any past date to today.
+    Idempotent by construction — after the first call there are no
+    daily_plan rows with plan_date < today anymore, so subsequent
+    calls in the same day move zero rows.
+
+    Only items where done=0 get moved. Completed items stay on their
+    original date for the historical record. Rolled items get
+    carried_over_from set to their ORIGINAL plan_date (preserved
+    across multiple rollovers via COALESCE) so the frontend badge
+    shows the true starting date, not "yesterday" for every rollover."""
+    today = date.today().isoformat()
+    with get_db() as conn:
+        cur = conn.execute(
+            """UPDATE reminders
+               SET plan_date = ?,
+                   carried_over_from = COALESCE(carried_over_from, plan_date)
+               WHERE kind='daily_plan'
+                 AND done = 0
+                 AND plan_date IS NOT NULL
+                 AND plan_date < ?""",
+            (today, today))
+        n = cur.rowcount
+        conn.commit()
+    return {"rolled": n}
