@@ -22,7 +22,10 @@ var _dna = {
   filter: { project: '', kit_name: '', part_type: '' },
   selected: { primers: {}, plasmids: {}, gblocks: {}, kitParts: {}, parts: {} },
   boxView: null,        // currently viewed box id
-  boxAssignCell: null   // cell being assigned {row, col}
+  boxAssignCell: null,  // cell being assigned {row, col}
+  chips: { primers: {}, plasmids: {}, gblocks: {}, kitParts: {}, parts: {} },  // quick filters per tab
+  drawer: null,         // { mode: 'add'|'view', tab, id } while the side drawer is open
+  lastBox: null         // box last used in the add drawer (remembered for the session)
 };
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -125,6 +128,8 @@ function _dnaRenderTable() {
 // ══════════════════════════════════════════════════════════════════════════════
 
 async function renderDnaManager(el) {
+  if (!_dna._keepDrawer) _dna.drawer = null;
+  _dna._keepDrawer = false;
   /* Consume search-nav params from global search.
      dnaTable values come from the DB table names; we map them to the local
      tab-key convention (mostly identical except kit_parts → kitParts). */
@@ -158,6 +163,7 @@ async function renderDnaManager(el) {
   html += '<div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:1.2rem">';
   html += '<h2 style="margin:0;font-weight:600">DNA Manager</h2>';
   html += '<div style="display:flex;gap:.4rem">';
+  html += _dnaAddButton();
   html += '<button class="btn' + (_dna.groupByProject ? ' dna-btn-active' : '') + '" onclick="_dnaToggleGroup()" style="font-size:.85rem">\uD83D\uDCC1 Group by Project</button>';
   html += '<button class="btn" onclick="_dnaToggleSettings()" style="font-size:.85rem">\u2699 Settings</button>';
   html += '<button class="btn" onclick="_dnaShowImport()" style="font-size:.85rem">Import CSV / Excel</button>';
@@ -197,6 +203,7 @@ async function renderDnaManager(el) {
 
   // overlay (for modals)
   html += '<div id="dna-import-overlay" style="display:none"></div>';
+  html += _dnaDrawerHTML();
 
   // popover container
   if (!document.getElementById('dna-popover')) {
@@ -270,9 +277,11 @@ function _dnaSetTab(t) {
 }
 
 async function _dnaRefresh() {
-  await _dnaLoadAll();
+  /* renderDnaManager loads everything itself - loading here as well meant every
+     refresh fetched all the lists twice. _keepDrawer stops the re-render closing an
+     open drawer; a normal navigation into the view still starts with it closed. */
   var el = document.querySelector('.dna-manager');
-  if (el) renderDnaManager(el.parentElement || el);
+  if (el) { _dna._keepDrawer = true; await renderDnaManager(el.parentElement || el); }
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -344,6 +353,7 @@ function _dnaSearchBar(tab, totalCount, filteredCount) {
     html += '<span class="dna-search-clear" onclick="_dnaClearSearch(\x27' + tab + '\x27)">\u00d7</span>';
   }
   html += '</div></div></div>';
+  html += _dnaChipsRow(tab);
   return html;
 }
 
@@ -621,6 +631,7 @@ function _dnaActionCell(uiTable, item) {
     var cls = isPrivate ? 'dna-arch dna-arch-on' : 'dna-arch';
     html += '<span class="' + cls + '" onclick="_dnaToggleArchived(\x27' + backendTable + '\x27,' + item.id + ',' + (!isPrivate) + ')" title="' + title + '">' + icon + '</span> ';
   }
+  html += '<span class="dna-info" onclick="_dnaDrawerOpen(\x27view\x27,\x27' + uiTable + '\x27,' + item.id + ')" title="Details">\u24D8</span>';
   html += '<span class="dna-del" onclick="_dnaDeleteItem(\x27' + uiTable + '\x27,' + item.id + ')" title="Delete">\u00d7</span>';
   html += '</td>';
   return html;
@@ -684,6 +695,7 @@ async function _dnaStockCycle(endpoint, id, field, current) {
       }
     }
     _dnaRenderTable();
+    _dnaDrawerRender(false);
   } catch(e) { toast('Error updating stock status', true); }
 }
 
@@ -700,7 +712,7 @@ function _dnaStockEditRow(item, fields) {
     html += '<option value="blue"' + (val === 'blue' ? ' selected' : '') + '>\uD83D\uDD35 Not made</option>';
     html += '<option value="green"' + (val === 'green' ? ' selected' : '') + '>\uD83D\uDFE2 Have</option>';
     html += '<option value="amber"' + (val === 'amber' ? ' selected' : '') + '>\uD83D\uDFE1 Low</option>';
-    html += '<option value="red"' + (val === 'red' ? ' selected' : '') + '>\uD534 Out</option>';
+    html += '<option value="red"' + (val === 'red' ? ' selected' : '') + '>\uD83D\uDD34 Out</option>';
     html += '</select></label>';
   });
   html += '</div>';
@@ -739,7 +751,7 @@ function _dnaPrimerTable() {
   var allItems = _dna.primers;
   var projFiltered = _dnaFilterByProject(allItems);
   var searchFields = ['name', 'sequence', 'use', 'box_number', 'project'];
-  var filtered = _dnaFilterItems(projFiltered, _dna.search.primers, searchFields);
+  var filtered = _dnaApplyChips('primers', _dnaFilterItems(projFiltered, _dna.search.primers, searchFields));
   var s = _dna.sort.primers;
   var items = _dnaSortItems(filtered, s.col, s.dir);
 
@@ -747,7 +759,7 @@ function _dnaPrimerTable() {
   html += _dnaSearchBar('primers', allItems.length, filtered.length);
 
   if (!allItems.length) {
-    html += '<div class="dna-empty">No primers yet \u2014 add one below or import from a file.</div>';
+    html += '<div class="dna-empty">No primers yet \u2014 use <b>+ Add</b> or import from a file.</div>';
   } else if (!items.length) {
     html += '<div class="dna-empty">No primers match your search.</div>';
   } else {
@@ -783,7 +795,6 @@ function _dnaPrimerTable() {
     html += '</tbody></table></div>';
   }
 
-  html += _dnaAddPrimerRow();
   return html;
 }
 
@@ -914,7 +925,7 @@ function _dnaPlasmidTable() {
   var allItems = _dna.plasmids;
   var projFiltered = _dnaFilterByProject(allItems);
   var searchFields = ['name', 'use', 'box_location', 'glycerol_location', 'project', 'antibiotic_resistance'];
-  var filtered = _dnaFilterItems(projFiltered, _dna.search.plasmids, searchFields);
+  var filtered = _dnaApplyChips('plasmids', _dnaFilterItems(projFiltered, _dna.search.plasmids, searchFields));
   var s = _dna.sort.plasmids;
   var items = _dnaSortItems(filtered, s.col, s.dir);
   var anyGb = allItems.some(function(p) { return p.gb_file; });
@@ -923,7 +934,7 @@ function _dnaPlasmidTable() {
   html += _dnaSearchBar('plasmids', allItems.length, filtered.length);
 
   if (!allItems.length) {
-    html += '<div class="dna-empty">No plasmids yet \u2014 add one below or import from a file.</div>';
+    html += '<div class="dna-empty">No plasmids yet \u2014 use <b>+ Add</b> or import from a file.</div>';
   } else if (!items.length) {
     html += '<div class="dna-empty">No plasmids match your search.</div>';
   } else {
@@ -965,15 +976,6 @@ function _dnaPlasmidTable() {
     }
   }
 
-  html += '<div class="dna-add-row">';
-  html += '<input id="dna-pl-name" placeholder="Plasmid name" class="dna-input" style="flex:2">';
-  html += '<input id="dna-pl-use" placeholder="Use" class="dna-input" style="flex:2">';
-  html += '<input id="dna-pl-project" placeholder="Project" class="dna-input" style="flex:1" list="global-projects">';
-  html += '<input id="dna-pl-box" placeholder="Box location" class="dna-input" style="flex:1">';
-  html += '<input id="dna-pl-gly" placeholder="Glycerol" class="dna-input" style="flex:1">';
-  html += '<button class="btn btn-sm" onclick="_dnaAddPlasmid()">Add</button>';
-  html += '</div>';
-  html += _dnaProjectDatalist();
   return html;
 }
 
@@ -1023,7 +1025,7 @@ function _dnaGblockTable() {
   var allItems = _dna.gblocks;
   var projFiltered = _dnaFilterByProject(allItems);
   var searchFields = ['name', 'sequence', 'use', 'project', 'supplier', 'order_id', 'box_number', 'notes'];
-  var filtered = _dnaFilterItems(projFiltered, _dna.search.gblocks, searchFields);
+  var filtered = _dnaApplyChips('gblocks', _dnaFilterItems(projFiltered, _dna.search.gblocks, searchFields));
   var s = _dna.sort.gblocks;
   var items = _dnaSortItems(filtered, s.col, s.dir);
 
@@ -1031,7 +1033,7 @@ function _dnaGblockTable() {
   html += _dnaSearchBar('gblocks', allItems.length, filtered.length);
 
   if (!allItems.length) {
-    html += '<div class="dna-empty">No gBlocks yet \u2014 add one below or import from a file.</div>';
+    html += '<div class="dna-empty">No gBlocks yet \u2014 use <b>+ Add</b> or import from a file.</div>';
   } else if (!items.length) {
     html += '<div class="dna-empty">No gBlocks match your search.</div>';
   } else {
@@ -1071,7 +1073,6 @@ function _dnaGblockTable() {
     html += '</tbody></table></div>';
   }
 
-  html += '<div style="margin-top:.6rem"><button class="btn btn-sm" onclick="_dnaShowGblockForm()">\u002B Add gBlock</button></div>';
   return html;
 }
 
@@ -1161,7 +1162,7 @@ function _dnaKitPartTable() {
   }
 
   var searchFields = ['name', 'kit_name', 'part_type', 'description', 'project', 'resistance', 'notes'];
-  var filtered = _dnaFilterItems(afterKit, _dna.search.kitParts, searchFields);
+  var filtered = _dnaApplyChips('kitParts', _dnaFilterItems(afterKit, _dna.search.kitParts, searchFields));
   var s = _dna.sort.kitParts;
   var items = _dnaSortItems(filtered, s.col, s.dir);
 
@@ -1193,7 +1194,7 @@ function _dnaKitPartTable() {
   html += _dnaSearchBar('kitParts', allItems.length, filtered.length);
 
   if (!allItems.length) {
-    html += '<div class="dna-empty">No kit parts yet \u2014 add one below or import from a file.</div>';
+    html += '<div class="dna-empty">No kit parts yet \u2014 use <b>+ Add</b> or import from a file.</div>';
   } else if (!items.length) {
     html += '<div class="dna-empty">No kit parts match your filters.</div>';
   } else {
@@ -1233,7 +1234,6 @@ function _dnaKitPartTable() {
     html += '</tbody></table></div>';
   }
 
-  html += '<div style="margin-top:.6rem"><button class="btn btn-sm" onclick="_dnaShowKitPartForm()">\u002B Add Kit Part</button></div>';
   return html;
 }
 
@@ -1325,7 +1325,7 @@ function _dnaPartsTable() {
   var allItems = _dna.parts;
   var projFiltered = _dnaFilterByProject(allItems);
   var searchFields = ['name', 'description', 'sequence', 'project', 'subcategory', 'part_type', 'source_feature', 'notes'];
-  var filtered = _dnaFilterItems(projFiltered, _dna.search.parts, searchFields);
+  var filtered = _dnaApplyChips('parts', _dnaFilterItems(projFiltered, _dna.search.parts, searchFields));
   var s = _dna.sort.parts;
   var items = _dnaSortItems(filtered, s.col, s.dir);
 
@@ -1333,7 +1333,7 @@ function _dnaPartsTable() {
   html += _dnaSearchBar('parts', allItems.length, filtered.length);
 
   if (!allItems.length) {
-    html += '<div class="dna-empty">No parts yet \u2014 add one below or build from the Circuit Builder.</div>';
+    html += '<div class="dna-empty">No parts yet \u2014 use <b>+ Add</b> or build from the Circuit Builder.</div>';
   } else if (!items.length) {
     html += '<div class="dna-empty">No parts match your search.</div>';
   } else {
@@ -1371,7 +1371,6 @@ function _dnaPartsTable() {
     html += '</tbody></table></div>';
   }
 
-  html += '<div style="margin-top:.6rem"><button class="btn btn-sm" onclick="_dnaShowPartForm()">\u002B Add Part</button></div>';
   return html;
 }
 
@@ -3077,6 +3076,406 @@ function _dnaGoToManager(type) {
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
+//  SIDE DRAWER — one add form for all five DNA types + a detail view
+//  Mounted inside .dna-manager but outside #dna-table-area, so searching,
+//  sorting and stock-dot clicks (which only re-render the table) never touch it.
+// ══════════════════════════════════════════════════════════════════════════════
+
+var _DNA_TYPES = {
+  primers:  { label: 'Primer',   endpoint: 'primers',   boxType: 'primer',   gbType: 'primer',   boxText: 'box_number',   stock: ['stock_dna'], editFn: '_dnaEditPrimer',  unit: 'nt' },
+  plasmids: { label: 'Plasmid',  endpoint: 'plasmids',  boxType: 'plasmid',  gbType: 'plasmid',  boxText: 'box_location', stock: ['stock_dna', 'stock_glycerol', 'stock_verified'], editFn: '_dnaEditPlasmid', unit: 'bp' },
+  gblocks:  { label: 'gBlock',   endpoint: 'gblocks',   boxType: 'gblock',   gbType: 'gblock',   boxText: 'box_number',   stock: ['stock_dna'], editFn: '_dnaEditGblock',  unit: 'bp' },
+  kitParts: { label: 'Kit part', endpoint: 'kit-parts', boxType: 'kit_part', gbType: 'kit-part', gbPrefix: 'kitpart', boxText: 'box_location', stock: ['stock_dna', 'stock_glycerol', 'stock_verified'], editFn: '_dnaEditKitPart', unit: 'bp' },
+  parts:    { label: 'Part',     endpoint: 'parts',     boxType: 'part',     gbType: 'part',     boxText: 'box_location', stock: ['stock_dna', 'stock_glycerol', 'stock_verified'], editFn: '_dnaEditPart',    unit: 'bp' }
+};
+var _DNA_TAB_ORDER = ['primers', 'plasmids', 'gblocks', 'kitParts', 'parts'];
+
+var _DNA_ADD_FIELDS = {
+  primers: [
+    [{ k: 'name', label: 'Name', req: true, ph: 'e.g. MR0123_fwd' }],
+    [{ k: 'sequence', label: 'Sequence 5\u2032\u21923\u2032', kind: 'seq', ph: 'ATGC\u2026' }],
+    [{ k: 'use', label: 'Use' }],
+    [{ k: 'project', label: 'Project', list: 'global-projects' }, { k: 'subcategory', label: 'Subcategory', list: 'dna-sub-list' }],
+    [{ k: 'box_number', label: 'Box label (text)' }]
+  ],
+  plasmids: [
+    [{ k: 'name', label: 'Name', req: true, ph: 'e.g. pMR045' }],
+    [{ k: 'use', label: 'Use' }],
+    [{ k: 'project', label: 'Project', list: 'global-projects' }, { k: 'subcategory', label: 'Subcategory', list: 'dna-sub-list' }],
+    [{ k: 'box_location', label: 'Box location (text)' }, { k: 'glycerol_location', label: 'Glycerol location' }]
+  ],
+  gblocks: [
+    [{ k: 'name', label: 'Name', req: true, ph: 'e.g. gBlock_GFP_spacer_RFP' }],
+    [{ k: 'sequence', label: 'Sequence', kind: 'seq', ph: 'Paste DNA sequence\u2026' }],
+    [{ k: 'use', label: 'Use' }],
+    [{ k: 'project', label: 'Project', list: 'global-projects' }, { k: 'subcategory', label: 'Subcategory', list: 'dna-sub-list' }],
+    [{ k: 'supplier', label: 'Supplier', def: 'IDT' }, { k: 'order_id', label: 'Order ID' }],
+    [{ k: 'box_number', label: 'Box label (text)' }],
+    [{ k: 'notes', label: 'Notes', kind: 'area' }]
+  ],
+  kitParts: [
+    [{ k: 'name', label: 'Name', req: true, ph: 'e.g. pGT400, J23100' }],
+    [{ k: 'kit_name', label: 'Kit', kind: 'select', opts: 'kits' }, { k: 'part_type', label: 'Part type', kind: 'select', opts: 'types' }],
+    [{ k: 'description', label: 'Description' }],
+    [{ k: 'project', label: 'Project', list: 'global-projects' }, { k: 'subcategory', label: 'Subcategory', list: 'dna-sub-list' }],
+    [{ k: 'resistance', label: 'Resistance', ph: 'e.g. Amp' }],
+    [{ k: 'box_location', label: 'Box location (text)' }, { k: 'glycerol_location', label: 'Glycerol location' }],
+    [{ k: 'source_url', label: 'Source URL', ph: 'e.g. Addgene link' }],
+    [{ k: 'notes', label: 'Notes', kind: 'area' }]
+  ],
+  parts: [
+    [{ k: 'name', label: 'Name', req: true }],
+    [{ k: 'part_type', label: 'Part type', kind: 'select', opts: 'partTypes' }, { k: 'source_feature', label: 'Source', ph: 'e.g. Circuit Builder' }],
+    [{ k: 'description', label: 'Description' }],
+    [{ k: 'sequence', label: 'Sequence', kind: 'seq', ph: 'Paste DNA sequence\u2026' }],
+    [{ k: 'project', label: 'Project', list: 'global-projects' }, { k: 'subcategory', label: 'Subcategory', list: 'dna-sub-list' }],
+    [{ k: 'box_location', label: 'Box location (text)' }, { k: 'glycerol_location', label: 'Glycerol location' }],
+    [{ k: 'notes', label: 'Notes', kind: 'area' }]
+  ]
+};
+
+var _DNA_VIEW_FIELDS = {
+  primers:  [['Use', 'use'], ['Project', 'project'], ['Subcategory', 'subcategory'], ['Box label', 'box_number'], ['Added', 'created']],
+  plasmids: [['Use', 'use'], ['Project', 'project'], ['Subcategory', 'subcategory'], ['Resistance', 'antibiotic_resistance'], ['Box location', 'box_location'], ['Glycerol', 'glycerol_location'], ['Added', 'created']],
+  gblocks:  [['Use', 'use'], ['Project', 'project'], ['Subcategory', 'subcategory'], ['Supplier', 'supplier'], ['Order ID', 'order_id'], ['Length', 'length'], ['Box label', 'box_number'], ['Notes', 'notes'], ['Added', 'created']],
+  kitParts: [['Kit', 'kit_name'], ['Part type', 'part_type'], ['Description', 'description'], ['Project', 'project'], ['Subcategory', 'subcategory'], ['Resistance', 'resistance'], ['Box location', 'box_location'], ['Glycerol', 'glycerol_location'], ['Source', 'source_url'], ['Notes', 'notes'], ['Added', 'created']],
+  parts:    [['Description', 'description'], ['Part type', 'part_type'], ['Source', 'source_feature'], ['Source ID', 'source_id'], ['Project', 'project'], ['Subcategory', 'subcategory'], ['Box location', 'box_location'], ['Glycerol', 'glycerol_location'], ['Notes', 'notes'], ['Added', 'created']]
+};
+
+function _dnaTabKey(k) { return ({ 'kit-parts': 'kitParts', 'kit_parts': 'kitParts' })[k] || k; }
+
+function _dnaAddButton() {
+  var cfg = _DNA_TYPES[_dna.tab];
+  if (!cfg) return '';   // Box View has its own "add box" flow
+  return '<button class="btn" id="dna-add-btn" onclick="_dnaDrawerOpen(\x27add\x27)" style="font-size:.85rem;background:#5b7a5e;color:#fff;border-color:#5b7a5e">\uFF0B Add ' + esc(cfg.label.toLowerCase()) + '</button>';
+}
+
+function _dnaDrawerHTML() {
+  var d = _dna.drawer, inner = '';
+  if (d) {
+    inner = d.mode === 'add' ? _dnaDrawerAddInner() : _dnaDrawerViewInner();
+    if (!inner) _dna.drawer = null;   // viewed item no longer exists (deleted)
+  }
+  return '<div id="dna-drawer" class="dna-drawer' + (_dna.drawer ? ' open' : '') + '">' + inner + '</div>';
+}
+
+/* animate=true swaps in a fresh element (slide-in); false only updates the contents. */
+function _dnaDrawerRender(animate) {
+  var el = document.getElementById('dna-drawer');
+  if (!el) return;
+  if (animate) { el.outerHTML = _dnaDrawerHTML(); return; }
+  var open = !!_dna.drawer;
+  var inner = '';
+  if (open) {
+    inner = _dna.drawer.mode === 'add' ? _dnaDrawerAddInner() : _dnaDrawerViewInner();
+    if (!inner) { _dna.drawer = null; open = false; }
+  }
+  el.className = 'dna-drawer' + (open ? ' open' : '');
+  el.innerHTML = inner;
+}
+
+function _dnaDrawerOpen(mode, tab, id) {
+  var t = _dnaTabKey(tab || _dna.tab);
+  if (!_DNA_TYPES[t]) t = 'primers';
+  _dna.drawer = { mode: mode, tab: t, id: id || null, busy: false };
+  _dnaDrawerRender(true);
+  if (mode === 'add') { var n = document.getElementById('dna-dw-name'); if (n) n.focus(); }
+}
+
+function _dnaDrawerClose() { _dna.drawer = null; _dnaDrawerRender(false); }
+
+function _dnaDwKits() { return _dnaKitNames; }
+function _dnaDwTypes(which) {
+  if (which !== 'partTypes') return _dnaPartTypes;
+  var seen = {}, out = [];
+  _dnaPartTypes.concat((_dna.parts || []).map(function(p) { return p.part_type || ''; })).forEach(function(t) { if (t && !seen[t]) { seen[t] = 1; out.push(t); } });
+  return out;
+}
+
+function _dnaDwField(f) {
+  var id = 'dna-dw-' + f.k;
+  var h = '<div style="flex:1;min-width:0"><label class="dna-lbl" for="' + id + '">' + esc(f.label) + (f.req ? ' *' : '') + '</label>';
+  var w = 'style="width:100%;box-sizing:border-box"';
+  if (f.kind === 'seq') {
+    h += '<textarea id="' + id + '" class="dna-seq-textarea" rows="4" spellcheck="false" placeholder="' + esc(f.ph || '') + '"></textarea>';
+  } else if (f.kind === 'area') {
+    h += '<textarea id="' + id + '" class="dna-input" rows="2" style="width:100%;box-sizing:border-box;resize:vertical"></textarea>';
+  } else if (f.kind === 'select') {
+    var opts = f.opts === 'kits' ? _dnaDwKits() : _dnaDwTypes(f.opts);
+    h += '<select id="' + id + '" class="dna-input" ' + w + '><option value="">\u2014</option>';
+    opts.forEach(function(o) { h += '<option value="' + esc(o) + '">' + esc(o) + '</option>'; });
+    h += '</select>';
+  } else {
+    h += '<input id="' + id + '" class="dna-input" ' + w + ' value="' + esc(f.def || '') + '" placeholder="' + esc(f.ph || '') + '"' + (f.list ? ' list="' + f.list + '"' : '') + ' autocomplete="off">';
+  }
+  return h + '</div>';
+}
+
+function _dnaBoxFree(box) {
+  var total = (box.rows || 9) * (box.cols || 9);
+  return Math.max(0, total - Object.keys(box.layout || {}).length);
+}
+
+function _dnaBoxPickerHTML(selId, qtyId, preselect) {
+  if (!_dna.boxes.length) return '<div class="muted" style="font-size:.8rem">No storage boxes yet \u2014 create one in Box View to auto-assign slots.</div>';
+  var h = '<div style="display:flex;gap:.5rem;align-items:flex-end">';
+  h += '<div style="flex:1;min-width:0"><label class="dna-lbl" for="' + selId + '">Store in box</label>';
+  h += '<select id="' + selId + '" class="dna-input" style="width:100%"><option value="">\u2014 none \u2014</option>';
+  _dna.boxes.forEach(function(b) {
+    var free = _dnaBoxFree(b);
+    h += '<option value="' + b.id + '"' + (free ? '' : ' disabled') + (String(b.id) === String(preselect) ? ' selected' : '') + '>' + esc(b.name) + ' (' + free + ' free)</option>';
+  });
+  h += '</select></div>';
+  h += '<div style="width:4.4rem"><label class="dna-lbl" for="' + qtyId + '">Qty</label><input id="' + qtyId + '" class="dna-input" type="number" min="1" value="1" style="width:100%;box-sizing:border-box"></div></div>';
+  h += '<div class="muted" style="font-size:.74rem;margin-top:.25rem">Takes the next free slot(s) in order: A1, A2 \u2026 B1 \u2026</div>';
+  return h;
+}
+
+function _dnaDrawerAddInner() {
+  var d = _dna.drawer, cfg = _DNA_TYPES[d.tab];
+  var h = '<div class="dna-drawer-hd"><div><div class="dna-lbl" style="margin:0">Add to DNA Manager</div>';
+  h += '<h3 style="margin:.1rem 0 0;font-weight:600">New ' + esc(cfg.label.toLowerCase()) + '</h3></div>';
+  h += '<span class="dna-del" onclick="_dnaDrawerClose()" style="font-size:1.5rem" title="Close (Esc)">\u00d7</span></div>';
+  h += '<div class="dna-drawer-bd">';
+  h += '<div class="dna-seg">';
+  _DNA_TAB_ORDER.forEach(function(t) {
+    h += '<span class="' + (t === d.tab ? 'on' : '') + '" onclick="_dnaDrawerSetType(\x27' + t + '\x27)">' + esc(_DNA_TYPES[t].label) + '</span>';
+  });
+  h += '</div>';
+  _DNA_ADD_FIELDS[d.tab].forEach(function(row) {
+    h += '<div style="display:flex;gap:.5rem">' + row.map(_dnaDwField).join('') + '</div>';
+  });
+  h += '<div><label class="dna-lbl" for="dna-dw-file">.gb file (optional)</label><input type="file" id="dna-dw-file" accept=".gb,.gbk,.gen,.genbank" style="font-size:.8rem"></div>';
+  var pre = _dna.lastBox;
+  var lb = null; _dna.boxes.forEach(function(b) { if (b.id === pre) lb = b; });
+  h += '<div class="dna-dw-sec">' + _dnaBoxPickerHTML('dna-dw-box', 'dna-dw-qty', (lb && _dnaBoxFree(lb)) ? pre : '') + '</div>';
+  h += _dnaProjectDatalist();
+  h += '</div>';
+  h += '<div class="dna-drawer-ft"><button class="btn" id="dna-dw-submit" style="background:#5b7a5e;color:#fff;border-color:#5b7a5e" onclick="_dnaDrawerSubmit()">Add ' + esc(cfg.label.toLowerCase()) + '</button>';
+  h += '<button class="btn" onclick="_dnaDrawerClose()">Cancel</button><span class="muted" style="margin-left:auto;font-size:.72rem">Enter \u21b5 to add</span></div>';
+  return h;
+}
+
+function _dnaDrawerSetType(t) {
+  var d = _dna.drawer;
+  if (!d || d.mode !== 'add' || !_DNA_TYPES[t] || t === d.tab) return;
+  var keep = {};   // carry over anything already typed into fields the new type shares
+  document.querySelectorAll('#dna-drawer [id^="dna-dw-"]').forEach(function(el) { keep[el.id] = el.value; });
+  d.tab = t;
+  _dnaDrawerRender(false);
+  Object.keys(keep).forEach(function(id) {
+    var el = document.getElementById(id);
+    if (el && keep[id] && (el.tagName !== 'INPUT' || el.type !== 'file') && el.tagName !== 'SELECT') el.value = keep[id];
+  });
+  var n = document.getElementById('dna-dw-name'); if (n) n.focus();
+}
+
+async function _dnaDrawerSubmit() {
+  var d = _dna.drawer;
+  if (!d || d.mode !== 'add' || d.busy) return;
+  var cfg = _DNA_TYPES[d.tab], body = {};
+  _DNA_ADD_FIELDS[d.tab].forEach(function(row) {
+    row.forEach(function(f) { var el = document.getElementById('dna-dw-' + f.k); body[f.k] = el ? el.value.trim() : ''; });
+  });
+  if (!body.name) { toast('Name is required.'); var n = document.getElementById('dna-dw-name'); if (n) n.focus(); return; }
+  var boxSel = document.getElementById('dna-dw-box');
+  var boxId = boxSel && boxSel.value ? parseInt(boxSel.value, 10) : null;
+  var qty = Math.max(1, parseInt((document.getElementById('dna-dw-qty') || {}).value, 10) || 1);
+  var btn = document.getElementById('dna-dw-submit');
+  d.busy = true; if (btn) btn.disabled = true;
+  var item;
+  try { item = await api('POST', '/api/' + cfg.endpoint, body); }
+  catch (e) { d.busy = false; if (btn) btn.disabled = false; toast('Error: ' + e.message); return; }
+  var notes = [];
+  var fileInput = document.getElementById('dna-dw-file');
+  if (fileInput && fileInput.files && fileInput.files.length && item && item.id) await _dnaUploadGbForNew(cfg.endpoint, item.id, fileInput);
+  if (boxId && item && item.id) {
+    try {
+      var r = await api('POST', '/api/boxes/' + boxId + '/assign-next', { item_type: cfg.boxType, item_id: item.id, qty: qty });
+      notes.push('stored in ' + r.box_name + ' ' + r.cells.join(', '));
+      _dna.lastBox = boxId;
+    } catch (e) { notes.push('NOT stored in a box: ' + e.message); }
+  }
+  toast(cfg.label + ' added' + (notes.length ? ' \u2014 ' + notes.join('; ') : '') + '.');
+  _dna.drawer = null;
+  _dna.tab = d.tab;
+  await _dnaRefresh();
+  _dnaFlashRow(body.name);
+}
+
+function _dnaFlashRow(name) {
+  var want = String(name || '').trim().toLowerCase(), hit = null;
+  var rows = document.querySelectorAll('#dna-table-area tbody tr');
+  for (var i = 0; i < rows.length && !hit; i++) {
+    var cells = rows[i].querySelectorAll('td');
+    for (var j = 0; j < cells.length; j++) { if (cells[j].textContent.trim().toLowerCase() === want) { hit = rows[i]; break; } }
+  }
+  if (!hit) return;
+  if (hit.scrollIntoView) hit.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  hit.style.transition = 'background-color 1.2s';
+  var orig = hit.style.backgroundColor;
+  hit.style.backgroundColor = '#fff4d6';
+  setTimeout(function() { hit.style.backgroundColor = orig; }, 1800);
+}
+
+/* ── detail view ─────────────────────────────────────────────────────────── */
+function _dnaDrawerItem() {
+  var d = _dna.drawer, found = null;
+  (_dna[d.tab] || []).forEach(function(x) { if (x.id === d.id) found = x; });
+  return found;
+}
+
+function _dnaDrawerViewInner() {
+  var d = _dna.drawer, cfg = _DNA_TYPES[d.tab], item = _dnaDrawerItem();
+  if (!item) return '';
+  var h = '<div class="dna-drawer-hd"><div><div class="dna-lbl" style="margin:0">' + esc(cfg.label) + (item.private ? ' \u00b7 archived' : '') + '</div>';
+  h += '<h3 style="margin:.1rem 0 0;font-weight:600;word-break:break-word">' + esc(item.name || '') + '</h3></div>';
+  h += '<span class="dna-del" onclick="_dnaDrawerClose()" style="font-size:1.5rem" title="Close (Esc)">\u00d7</span></div>';
+  h += '<div class="dna-drawer-bd">';
+
+  var kv = '';
+  _DNA_VIEW_FIELDS[d.tab].forEach(function(f) {
+    var v = item[f[1]];
+    if (v === undefined || v === null || String(v).trim() === '') return;
+    var shown = esc(String(v));
+    if (f[1] === 'created') shown = esc(String(v).slice(0, 10));
+    else if (f[1] === 'source_url' && /^https?:\/\//i.test(String(v))) shown = '<a href="' + esc(String(v)) + '" target="_blank" rel="noopener">' + esc(String(v)) + '</a>';
+    else if (f[1] === 'length') shown = esc(String(v)) + ' bp';
+    kv += '<dt>' + esc(f[0]) + '</dt><dd>' + shown + '</dd>';
+  });
+  if (kv) h += '<dl class="dna-kv">' + kv + '</dl>';
+
+  var seq = String(item.sequence || '').replace(/\s+/g, '');
+  if (seq) {
+    var meta = seq.length + ' ' + cfg.unit + ' \u00b7 GC ' + _dnaCalcGC(seq) + '%';
+    if (item.tm) meta += ' \u00b7 Tm ' + Number(item.tm).toFixed(1) + '\u00b0C';
+    h += '<div class="dna-dw-sec"><div style="display:flex;justify-content:space-between;align-items:baseline"><label class="dna-lbl" style="margin:0">Sequence</label>';
+    h += '<span class="muted" style="font-size:.74rem">' + esc(meta) + ' \u00b7 <a href="javascript:void(0)" onclick="_dnaCopySeq()">copy</a></span></div>';
+    h += '<div class="dna-seqbox">' + esc(seq) + '</div></div>';
+  }
+
+  h += '<div class="dna-dw-sec"><label class="dna-lbl">Stock</label><div style="display:flex;gap:1.1rem;flex-wrap:wrap;font-size:.82rem">';
+  cfg.stock.forEach(function(f) {
+    h += '<span>' + esc(_dnaStockLabels[f] || f) + ' ' + _dnaStockDot(cfg.endpoint, item.id, f, item[f] || '') + '</span>';
+  });
+  h += '</div></div>';
+
+  var pos = _dnaFindAllBoxPositions(cfg.boxType, item.id);
+  h += '<div class="dna-dw-sec"><label class="dna-lbl">Storage</label>';
+  if (pos.length) {
+    h += '<div style="font-size:.84rem;margin-bottom:.5rem">' + pos.map(function(p) { return esc(p.box_name) + ' \u00b7 <b>' + esc(p.cell) + '</b>'; }).join('<br>') + '</div>';
+  } else {
+    h += '<div class="muted" style="font-size:.82rem;margin-bottom:.5rem">Not in any box slot yet.</div>';
+  }
+  h += _dnaBoxPickerHTML('dna-dv-box', 'dna-dv-qty', _dna.lastBox);
+  if (_dna.boxes.length) h += '<button class="btn btn-sm" style="margin-top:.4rem" onclick="_dnaDrawerStore()">Store</button>';
+  h += '</div>';
+
+  h += '<div class="dna-dw-sec" style="display:flex;gap:1rem;align-items:center;flex-wrap:wrap"><span><span class="dna-lbl" style="display:inline;margin-right:.3rem">.gb</span>' + _dnaGbCell(cfg.gbType, item, cfg.gbPrefix) + '</span>' + _dnaCrossLinks(cfg.boxType, item) + '</div>';
+  h += '</div>';
+  h += '<div class="dna-drawer-ft"><button class="btn" onclick="' + cfg.editFn + '(' + item.id + ')">Edit</button>';
+  h += '<button class="btn" onclick="_dnaDeleteItem(\x27' + cfg.endpoint + '\x27,' + item.id + ')" style="color:#c0392b">Delete</button>';
+  h += '<button class="btn" style="margin-left:auto" onclick="_dnaDrawerClose()">Close</button></div>';
+  return h;
+}
+
+function _dnaCopySeq() {
+  var d = _dna.drawer, item = d && _dnaDrawerItem();
+  if (!item) return;
+  var seq = String(item.sequence || '').replace(/\s+/g, '');
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(seq).then(function() { toast('Sequence copied.'); });
+  else toast('Copy not available in this browser.', true);
+}
+
+async function _dnaDrawerStore() {
+  var d = _dna.drawer, item = d && d.mode === 'view' ? _dnaDrawerItem() : null;
+  if (!item) return;
+  var cfg = _DNA_TYPES[d.tab];
+  var sel = document.getElementById('dna-dv-box');
+  var boxId = sel && sel.value ? parseInt(sel.value, 10) : null;
+  if (!boxId) { toast('Pick a box first.'); return; }
+  var qty = Math.max(1, parseInt((document.getElementById('dna-dv-qty') || {}).value, 10) || 1);
+  try {
+    var r = await api('POST', '/api/boxes/' + boxId + '/assign-next', { item_type: cfg.boxType, item_id: item.id, qty: qty });
+    _dna.lastBox = boxId;
+    toast('Stored in ' + r.box_name + ' ' + r.cells.join(', ') + '.');
+    await _dnaRefresh();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+/* Escape closes the drawer (unless a modal is open - the modal's own Esc handler wins);
+   Enter in a single-line field submits the add form. Capture phase so we see the
+   overlay's state before its own handler hides it. */
+document.addEventListener('keydown', function(e) {
+  if (!_dna.drawer) return;
+  var ov = document.getElementById('dna-import-overlay');
+  var modalOpen = ov && ov.style.display !== 'none';
+  if (e.key === 'Escape') { if (!modalOpen) _dnaDrawerClose(); return; }
+  if (e.key === 'Enter' && _dna.drawer.mode === 'add' && !modalOpen && e.target && e.target.closest && e.target.closest('#dna-drawer') &&
+      e.target.tagName === 'INPUT' && e.target.type !== 'file') { e.preventDefault(); _dnaDrawerSubmit(); }
+}, true);
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  QUICK FILTER CHIPS (under the search bar)
+// ══════════════════════════════════════════════════════════════════════════════
+
+var _DNA_CHIPS = [
+  { key: 'noBox',   label: 'No box' },
+  { key: 'noGb',    label: 'No .gb', skip: 'primers' },
+  { key: 'low',     label: 'Low / out' },
+  { key: 'onOrder', label: 'Not made / on order' }
+];
+
+/* ids of this tab's items that sit in a Box View slot (computed once per render) */
+function _dnaBoxedIds(tab) {
+  var type = _DNA_TYPES[tab].boxType, ids = {};
+  _dna.boxes.forEach(function(b) {
+    var lay = b.layout || {};
+    Object.keys(lay).forEach(function(k) { if (lay[k] && lay[k].type === type) ids[lay[k].id] = true; });
+  });
+  return ids;
+}
+
+function _dnaChipTest(tab, key, item, boxed) {
+  var cfg = _DNA_TYPES[tab];
+  if (key === 'noBox') return !boxed[item.id] && !String(item[cfg.boxText] || '').trim();
+  if (key === 'noGb') return !item.gb_file;
+  var states = cfg.stock.map(function(f) { return item[f] || ''; });
+  if (key === 'low') return states.some(function(x) { return x === 'amber' || x === 'red'; });
+  if (key === 'onOrder') return states.some(function(x) { return x === 'blue'; });
+  return true;
+}
+
+function _dnaApplyChips(tab, items) {
+  var on = _dna.chips[tab] || {};
+  var keys = Object.keys(on).filter(function(k) { return on[k]; });
+  if (!keys.length) return items;
+  var boxed = _dnaBoxedIds(tab);
+  return items.filter(function(it) { return keys.every(function(k) { return _dnaChipTest(tab, k, it, boxed); }); });
+}
+
+function _dnaChipsRow(tab) {
+  if (!_DNA_TYPES[tab]) return '';
+  var on = _dna.chips[tab] || {}, all = _dna[tab] || [], boxed = _dnaBoxedIds(tab), any = false;
+  var h = '<div class="dna-chips">';
+  _DNA_CHIPS.forEach(function(c) {
+    if (c.skip === tab) return;
+    var n = all.filter(function(it) { return _dnaChipTest(tab, c.key, it, boxed); }).length;
+    var isOn = !!on[c.key]; if (isOn) any = true;
+    h += '<span class="dna-chip' + (isOn ? ' on' : '') + '" onclick="_dnaToggleChip(\x27' + tab + '\x27,\x27' + c.key + '\x27)">' + esc(c.label) + '<small>' + n + '</small></span>';
+  });
+  if (any) h += '<span class="dna-chip" onclick="_dnaClearChips(\x27' + tab + '\x27)">\u00d7 Clear</span>';
+  return h + '</div>';
+}
+
+function _dnaToggleChip(tab, key) {
+  if (!_dna.chips[tab]) _dna.chips[tab] = {};
+  _dna.chips[tab][key] = !_dna.chips[tab][key];
+  _dnaRenderTable();
+}
+function _dnaClearChips(tab) { _dna.chips[tab] = {}; _dnaRenderTable(); }
+
+// ══════════════════════════════════════════════════════════════════════════════
 //  STYLES
 // ══════════════════════════════════════════════════════════════════════════════
 
@@ -3188,6 +3587,31 @@ function _dnaStyles() {
     /* sequence editor */
     '.dna-seq-textarea { width:100%; min-height:80px; font-family:"SF Mono",Monaco,Consolas,monospace; font-size:.88rem; padding:.5rem; border:1px solid #d5cec0; border-radius:4px; background:#faf8f4; color:#4a4139; resize:vertical; letter-spacing:.05em; line-height:1.5; }' +
     '.dna-seq-textarea:focus { outline:none; border-color:#8a7f72; }' +
+
+    /* side drawer, chips, detail view */
+    '.dna-drawer { position:fixed; top:0; right:0; bottom:0; width:min(430px,94vw); background:#faf8f4; border-left:1px solid #d5cec0; box-shadow:-8px 0 28px rgba(60,52,42,.16); z-index:900; display:none; flex-direction:column; }' +
+    '.dna-drawer.open { display:flex; animation:dna-drawer-in .16s ease-out; }' +
+    '@keyframes dna-drawer-in { from { transform:translateX(24px); opacity:.4; } to { transform:none; opacity:1; } }' +
+    '.dna-drawer-hd { display:flex; align-items:center; justify-content:space-between; padding:.9rem 1.1rem .6rem; border-bottom:1px solid #e8e2d8; }' +
+    '.dna-drawer-bd { flex:1; overflow-y:auto; padding:.9rem 1.1rem; display:flex; flex-direction:column; gap:.7rem; }' +
+    '.dna-drawer-ft { padding:.7rem 1.1rem; border-top:1px solid #e8e2d8; display:flex; gap:.5rem; align-items:center; }' +
+    '.dna-seg { display:flex; border:1px solid #d5cec0; border-radius:6px; overflow:hidden; }' +
+    '.dna-seg span { flex:1; text-align:center; padding:.32rem .15rem; font-size:.74rem; cursor:pointer; background:#faf8f4; color:#4a4139; border-right:1px solid #e8e2d8; white-space:nowrap; }' +
+    '.dna-seg span:last-child { border-right:none; }' +
+    '.dna-seg span.on { background:#5b7a5e; color:#fff; }' +
+    '.dna-lbl { display:block; font-size:.66rem; letter-spacing:.1em; text-transform:uppercase; color:#8a7f72; font-weight:600; margin-bottom:.2rem; }' +
+    '.dna-chips { display:flex; gap:.4rem; flex-wrap:wrap; margin:.5rem 0 .2rem; }' +
+    '.dna-chip { font-size:.74rem; padding:.18rem .65rem; border:1px solid #d5cec0; border-radius:999px; background:#faf8f4; color:#4a4139; cursor:pointer; user-select:none; }' +
+    '.dna-chip:hover { border-color:#8a7f72; }' +
+    '.dna-chip.on { background:#5b7a5e; border-color:#5b7a5e; color:#fff; }' +
+    '.dna-chip small { opacity:.65; margin-left:.35rem; }' +
+    '.dna-info { cursor:pointer; color:#8a7f72; margin-right:.45rem; }' +
+    '.dna-info:hover { color:#5b7a5e; }' +
+    '.dna-kv { display:grid; grid-template-columns:7.5rem 1fr; gap:.3rem .7rem; font-size:.84rem; margin:0; }' +
+    '.dna-kv dt { color:#8a7f72; }' +
+    '.dna-kv dd { margin:0; color:#4a4139; word-break:break-word; }' +
+    '.dna-seqbox { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:.74rem; line-height:1.5; background:#fff; border:1px solid #e8e2d8; border-radius:5px; padding:.5rem .6rem; word-break:break-all; max-height:9rem; overflow-y:auto; }' +
+    '.dna-dw-sec { border-top:1px solid #e8e2d8; padding-top:.7rem; }' +
 
     /* overlay + modal */
     '#dna-import-overlay { position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(60,52,42,.35); display:flex; align-items:center; justify-content:center; z-index:999; }' +

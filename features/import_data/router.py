@@ -1475,6 +1475,59 @@ def get_box_positions(item_type: str, item_id: int):
     return {"positions": positions}
 
 
+class AssignNext(BaseModel):
+    item_type: str
+    item_id: int
+    qty: int = 1
+
+
+_BOX_ITEM_TABLES = {"primer": "primers", "plasmid": "plasmids", "gblock": "gblocks",
+                    "kit_part": "kit_parts", "part": "parts"}
+
+
+@router.post("/boxes/{box_id}/assign-next")
+def assign_next_free(box_id: int, body: AssignNext):
+    """Put an item into the next free slot(s) of a box, row-major (A1, A2 ... B1 ...).
+
+    The free-slot search and the write share one IMMEDIATE transaction, so two
+    clients adding at the same moment can never be handed the same cell. It is
+    all-or-nothing: if the box has fewer than `qty` free slots, nothing is written."""
+    table = _BOX_ITEM_TABLES.get(body.item_type)
+    if not table:
+        raise HTTPException(400, "Unknown item_type")
+    qty = max(1, min(int(body.qty or 1), 500))
+    now = datetime.utcnow().isoformat()
+    with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        box = conn.execute("SELECT * FROM storage_boxes WHERE id=?", (box_id,)).fetchone()
+        if not box:
+            raise HTTPException(404, "Box not found")
+        if not conn.execute(f"SELECT 1 FROM {table} WHERE id=?", (body.item_id,)).fetchone():
+            raise HTTPException(404, "Item not found")
+        try:
+            layout = json.loads(box["layout"] or "{}")
+        except Exception:
+            layout = {}
+        picked = []
+        for r in range(box["rows"] or 9):
+            for c in range(1, (box["cols"] or 9) + 1):
+                key = f"{chr(65 + r)}{c}"
+                if key not in layout:
+                    picked.append(key)
+                    if len(picked) == qty:
+                        break
+            if len(picked) == qty:
+                break
+        if len(picked) < qty:
+            raise HTTPException(409, f"Only {len(picked)} free slot(s) in this box")
+        for key in picked:
+            layout[key] = {"type": body.item_type, "id": body.item_id}
+        conn.execute("UPDATE storage_boxes SET layout=?, updated=? WHERE id=?",
+                     (json.dumps(layout), now, box_id))
+        conn.commit()
+    return {"ok": True, "cells": picked, "box_name": box["name"], "layout": layout}
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  REINDEX (close gaps in naming)
 # ══════════════════════════════════════════════════════════════════════════════

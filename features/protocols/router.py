@@ -1114,8 +1114,12 @@ def list_metadata_presets():
 # named table), steps (numbered). Uses reportlab's Platypus flowables
 # so wrapping and page-breaks are handled by the layout engine.
 
-def _build_protocol_pdf(protocol: dict) -> bytes:
-    """Render a protocol as a printable PDF. Returns the bytes."""
+def _build_protocol_pdf(protocol: dict, include_metadata: bool = False) -> bytes:
+    """Render a protocol as a printable PDF. Returns the bytes.
+
+    The metadata schema (per-run fields + blank grids to fill in) describes a
+    *run*, not the protocol, so it is left out by default. Pass
+    include_metadata=True (endpoint: ?metadata=1) for a bench sheet that has them."""
     # Local imports so a missing reportlab install doesn't crash module
     # load for the rest of the protocols endpoints.
     from io import BytesIO
@@ -1214,7 +1218,7 @@ def _build_protocol_pdf(protocol: dict) -> bytes:
         schema = json.loads(protocol.get("metadata_schema") or "null")
     except Exception:
         schema = None
-    if schema and schema.get("fields"):
+    if include_metadata and schema and schema.get("fields"):
         story.append(Paragraph("Metadata to fill in", styles["h2"]))
         scalar_rows = []
         table_fields = []
@@ -1318,7 +1322,7 @@ def _build_protocol_pdf(protocol: dict) -> bytes:
 
 
 @router.get("/protocols/{protocol_id}/pdf")
-def download_protocol_pdf(protocol_id: int):
+def download_protocol_pdf(protocol_id: int, metadata: bool = False):
     from fastapi.responses import Response
     with get_db() as conn:
         row = conn.execute("SELECT * FROM protocols WHERE id=?", (protocol_id,)).fetchone()
@@ -1326,7 +1330,7 @@ def download_protocol_pdf(protocol_id: int):
         raise HTTPException(404, "Protocol not found")
     protocol = dict(row)
     try:
-        pdf_bytes = _build_protocol_pdf(protocol)
+        pdf_bytes = _build_protocol_pdf(protocol, include_metadata=metadata)
     except ImportError:
         raise HTTPException(
             500,

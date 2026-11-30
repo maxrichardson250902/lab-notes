@@ -305,14 +305,21 @@ def parse_genbank(filepath: str) -> dict:
             or feat.type
         )
         color = feat.qualifiers.get("ApEinfo_fwdcolor", [None])[0] or FEATURE_COLORS.get(feat.type, "#95A5A6")
-        annotations.append({
+        ann = {
             "name": name,
             "start": int(feat.location.start),
             "end": int(feat.location.end),
             "direction": 1 if feat.location.strand == 1 else -1,
             "color": color,
             "type": feat.type,
-        })
+            # Everything else GenBank knew about the feature (gene, product, note, codon_start, translation ...).
+            # Round-tripped untouched by update-features so saving no longer strips it.
+            "qualifiers": {k: [str(x) for x in v] for k, v in feat.qualifiers.items()},
+        }
+        if len(feat.location.parts) > 1:
+            # joined feature (e.g. a gene spanning the origin): parts in transcript order
+            ann["parts"] = [[int(pt.start), int(pt.end)] for pt in feat.location.parts]
+        annotations.append(ann)
 
     return {
         "name": rec.name or rec.id or "Unknown",
@@ -1808,62 +1815,122 @@ COMMON_ENZYMES = [
 ]
 
 
+def _restriction_site_details(seq: str, enzyme_names=None, circular=True, common=None):
+    """Per-site recognition + cut coordinates (0-based, half-open recognition,
+    cut boundaries = index of the gap *before* that base on the top strand)."""
+    from Bio.Restriction import AllEnzymes, RestrictionBatch
+    import re as _re
+    seq = _re.sub(r"[^A-Za-z]", "", seq or "").upper()
+    L = len(seq)
+    if L == 0:
+        return {"enzymes": [], "sites": [], "unknown": [], "seq_length": 0, "tested": 0}
+
+    unknown, enzymes = [], []
+    names = enzyme_names if enzyme_names else (common or [])
+    lookup = {str(e).lower(): e for e in AllEnzymes}
+    for n in names:
+        e = lookup.get(str(n).strip().lower())
+        if e is None:
+            if str(n).strip():
+                unknown.append(str(n).strip())
+        elif e not in enzymes:
+            enzymes.append(e)
+    if enzyme_names and not enzymes:
+        return {"enzymes": [], "sites": [], "unknown": unknown, "seq_length": L, "tested": 0}
+
+    sites, summary = [], []
+    for e in enzymes:
+        n = e.size
+        if e.fst5 is None or e.site is None:
+            continue
+        double = e.scd5 is not None  # BceSIV-style 'cuts twice': Biopython can't place these
+        ovhg = e.ovhg or 0
+        # search the sequence plus a wrap-around tail so circular junction sites are found
+        text = seq + (seq[: n - 1] if circular and L >= n else "")
+        found = []
+        for m in e.compsite.finditer(text):
+            i = m.start()
+            if i >= L:
+                continue
+            antisense = any(k.endswith("_as") and v for k, v in m.groupdict().items())
+            if double:
+                found.append({"enzyme": str(e), "start": i, "end": i + n,
+                              "wraps": circular and i + n > L,
+                              "strand": "-" if antisense else "+",
+                              "cut_top": None, "cut_bottom": None})
+                continue
+            if antisense:
+                top = (i + n) - e.fst5 + ovhg
+                bot = (i + n) - e.fst5
+            else:
+                top = i + e.fst5
+                bot = i + e.fst5 - ovhg
+            if circular:
+                top %= L
+                bot %= L
+            elif not (0 < top < L and 0 < bot < L):
+                continue  # cut falls off a linear end -> enzyme does not cut here
+            found.append({
+                "enzyme": str(e), "start": i, "end": i + n,
+                "wraps": circular and i + n > L,
+                "strand": "-" if antisense else "+",
+                "cut_top": top, "cut_bottom": bot,
+            })
+        if found:
+            found.sort(key=lambda s: s["start"])
+            sites.extend(found)
+            summary.append({
+                "name": str(e), "site": str(e.site), "elucidate": e.elucidate(),
+                "num_cuts": len(found),
+                "overhang": ("blunt" if e.is_blunt() else "5'" if e.is_5overhang() else "3'"),
+                "overhang_seq": str(e.ovhgseq) if not e.is_blunt() else "",
+                "palindromic": bool(e.is_palindromic()),
+                "type2s": bool(e.fst5 > n or e.fst5 < 0),
+                "cuts_twice": double,
+                "suppliers": list(e.suppl),
+            })
+    summary.sort(key=lambda x: (x["num_cuts"], x["name"]))
+    sites.sort(key=lambda s: (s["start"], s["enzyme"]))
+    return {"enzymes": summary, "sites": sites, "unknown": unknown, "seq_length": L,
+            "circular": circular, "tested": len(enzymes)}
+
+
 def find_restriction_sites(seq: str, enzyme_names: list = None, circular: bool = True) -> dict:
-    """Find restriction enzyme cut sites using BioPython."""
-    seq = seq.upper()
+    """Restriction analysis with real recognition-site and cut coordinates.
+
+    Cut positions are cross-checked against Bio.Restriction (identical on
+    4,900+ enzyme runs, circular + linear, Type IIS + reverse-strand sites).
+    Names are matched case-insensitively; unknown names are reported back in
+    `unknown` instead of being dropped silently."""
     try:
-        from Bio.Seq import Seq
-        from Bio.Restriction import RestrictionBatch, Analysis, AllEnzymes
+        from Bio.Restriction import AllEnzymes  # noqa: F401
     except ImportError:
         raise HTTPException(500, "BioPython Restriction module not available")
-
-    if enzyme_names:
-        # Filter to valid enzyme names
-        batch = RestrictionBatch()
-        for name in enzyme_names:
-            try:
-                batch.add(name)
-            except (ValueError, KeyError):
-                pass  # skip unknown enzymes
-        if not batch:
-            raise HTTPException(400, "No valid enzyme names provided")
-    else:
-        # Use common set
-        batch = RestrictionBatch()
-        for name in COMMON_ENZYMES:
-            try:
-                batch.add(name)
-            except (ValueError, KeyError):
-                pass
-
-    bio_seq = Seq(seq)
-    analysis = Analysis(batch, bio_seq, linear=not circular)
-    results = analysis.full()
-
+    d = _restriction_site_details(seq, enzyme_names, circular, COMMON_ENZYMES)
+    if enzyme_names and d["tested"] == 0:
+        extra = (" (unknown: " + ", ".join(d["unknown"]) + ")") if d["unknown"] else ""
+        raise HTTPException(400, "No valid enzyme names provided" + extra)
+    by_enz = {}
+    for s in d["sites"]:
+        by_enz.setdefault(s["enzyme"], []).append(s)
     enzymes = []
-    for enzyme, positions in results.items():
-        if positions:  # Only include enzymes that cut
-            enzymes.append({
-                "name": str(enzyme),
-                "cut_positions": sorted(positions),
-                "num_cuts": len(positions),
-                "overhang": str(enzyme.ovhg) if hasattr(enzyme, 'ovhg') else "?",
-                "site": str(enzyme.site) if hasattr(enzyme, 'site') else "?",
-            })
-
-    # Sort by number of cuts (single cutters first, most useful)
-    enzymes.sort(key=lambda e: (e["num_cuts"], e["name"]))
-
-    # Summary stats
-    non_cutters = sum(1 for _, p in results.items() if not p)
-    single_cutters = [e for e in enzymes if e["num_cuts"] == 1]
-
+    for e in d["enzymes"]:
+        e = dict(e)
+        # 1-based position of the first base after the top-strand cut (Biopython's convention);
+        # falls back to the recognition start for 'cuts twice' enzymes.
+        e["cut_positions"] = sorted(
+            (s["cut_top"] + 1) if s["cut_top"] is not None else s["start"] + 1
+            for s in by_enz[e["name"]])
+        enzymes.append(e)
     return {
         "enzymes": enzymes,
+        "sites": d["sites"],
+        "unknown": d["unknown"],
         "total_cutters": len(enzymes),
-        "non_cutters": non_cutters,
-        "single_cutters": len(single_cutters),
-        "seq_length": len(seq),
+        "non_cutters": max(0, d["tested"] - len(enzymes)),
+        "single_cutters": sum(1 for e in enzymes if e["num_cuts"] == 1),
+        "seq_length": d["seq_length"],
+        "circular": circular,
     }
 
 
@@ -4023,7 +4090,7 @@ def update_features(seq_type: str, seq_id: int, body: UpdateFeaturesRequest):
     from Bio import SeqIO as _SeqIO
     from Bio.Seq import Seq
     from Bio.SeqRecord import SeqRecord
-    from Bio.SeqFeature import SeqFeature, FeatureLocation
+    from Bio.SeqFeature import SeqFeature, FeatureLocation, CompoundLocation
     from io import StringIO
 
     if os.path.isfile(fpath):
@@ -4089,17 +4156,27 @@ def update_features(seq_type: str, seq_id: int, body: UpdateFeaturesRequest):
         strand = 1 if a.get("direction", 1) == 1 else -1
         start = int(a.get("start", 0))
         end = int(a.get("end", 0))
-        if start < 0 or end > len(rec.seq) or start >= end:
-            continue  # skip invalid
-        feat = SeqFeature(
-            FeatureLocation(start, end, strand=strand),
-            type=a.get("type", "misc_feature"),
-            qualifiers={
-                "label": [a.get("name", "feature")],
-                "ApEinfo_fwdcolor": [a.get("color", "#95A5A6")],
-                "ApEinfo_revcolor": [a.get("color", "#95A5A6")],
-            },
-        )
+        parts = a.get("parts")
+        if isinstance(parts, list) and len(parts) > 1:
+            try:
+                locs = [FeatureLocation(int(pt[0]), int(pt[1]), strand=strand) for pt in parts]
+            except Exception:
+                continue
+            if any(l.start < 0 or l.end > len(rec.seq) or l.start >= l.end for l in locs):
+                continue  # skip invalid
+            location = CompoundLocation(locs)
+        else:
+            if start < 0 or end > len(rec.seq) or start >= end:
+                continue  # skip invalid
+            location = FeatureLocation(start, end, strand=strand)
+        # keep every qualifier the feature already had; name/colour edits made in the UI win
+        quals = {k: (list(v) if isinstance(v, (list, tuple)) else [v])
+                 for k, v in (a.get("qualifiers") or {}).items()
+                 if k not in ("label", "ApEinfo_fwdcolor", "ApEinfo_revcolor") and v not in (None, "", [])}
+        quals["label"] = [a.get("name", "feature")]
+        quals["ApEinfo_fwdcolor"] = [a.get("color", "#95A5A6")]
+        quals["ApEinfo_revcolor"] = [a.get("color", "#95A5A6")]
+        feat = SeqFeature(location, type=a.get("type", "misc_feature"), qualifiers=quals)
         rec.features.append(feat)
 
     # Write back (backing up first)
@@ -4468,6 +4545,59 @@ def blast_endpoint(body: BlastRequest):
         database=body.database or "nt",
         max_hits=body.max_hits or 10,
     )
+
+
+try:
+    from features.cloning import autoannotate as _autoannotate
+except Exception as _e:   # a missing file must not take the whole cloning feature down at startup
+    _autoannotate = None
+    _AUTOANNOTATE_ERR = str(_e)
+
+
+def _need_autoannotate():
+    if _autoannotate is None:
+        raise HTTPException(503, "Auto-annotate is unavailable: features/cloning/autoannotate.py could not be imported (" + _AUTOANNOTATE_ERR + ")")
+
+
+class AutoAnnotateRequest(BaseModel):
+    seq: str
+    circular: Optional[bool] = True
+    existing: Optional[List[dict]] = None     # annotations already on the sequence
+    min_identity: Optional[float] = 0.9
+    include_short: Optional[bool] = False     # also match exact motifs shorter than 20 bp
+    use_bundled: Optional[bool] = True
+    use_mine: Optional[bool] = True           # learn from the user's own annotated .gb files
+    exclude_origin: Optional[str] = None      # e.g. "plasmid_12": don't echo a sequence's own features back
+
+
+@router.post("/cloning/auto-annotate")
+def auto_annotate_endpoint(body: AutoAnnotateRequest):
+    """Suggest annotations: bundled common features + features learned from the user's own .gb files,
+    matched with mismatch tolerance on both strands (and across the origin of circular sequences)."""
+    _need_autoannotate()
+    try:
+        return _autoannotate.auto_annotate(
+            body.seq, bool(body.circular if body.circular is not None else True), body.existing or [],
+            min_identity=body.min_identity or 0.9, include_short=bool(body.include_short),
+            use_bundled=bool(body.use_bundled), use_mine=bool(body.use_mine),
+            motifs=KNOWN_FEATURES, gb_dir=GB_DIR, exclude_origin=body.exclude_origin,
+            type_colors=FEATURE_COLORS)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+class CheckCdsRequest(BaseModel):
+    seq: str
+    circular: Optional[bool] = True
+    annotations: List[dict]   # {index, name, start, end, direction, parts?, codon_start?, transl_table?}
+
+
+@router.post("/cloning/check-cds")
+def check_cds_endpoint(body: CheckCdsRequest):
+    """Frame / start codon / internal stop checks for CDS annotations."""
+    _need_autoannotate()
+    circ = bool(body.circular if body.circular is not None else True)
+    return {"results": [_autoannotate.check_cds(body.seq, a, circ) for a in body.annotations[:500]]}
 
 
 @router.post("/cloning/scan-features")

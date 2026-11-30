@@ -330,7 +330,46 @@ def _get_settings():
     return dict(row) if row else {}
 
 
-def _create_archive(label: str = ""):
+def _protocol_pdf_entries():
+    """Render every protocol to a PDF for the backup archive.
+
+    Returns (entries, errors). entries = [(arcname, bytes)], including an
+    index.csv mapping id/title -> file. One protocol that fails to render
+    never aborts the backup; it is reported in errors instead. lab.sql
+    remains the authoritative copy - the PDFs are the human-readable one."""
+    import re as _re, csv
+    try:
+        from features.protocols.router import _build_protocol_pdf
+    except Exception as e:
+        return [], [f"Protocol PDFs: PDF builder unavailable ({e})"]
+    try:
+        with get_db() as conn:
+            rows = [dict(r) for r in conn.execute("SELECT * FROM protocols ORDER BY id").fetchall()]
+    except Exception as e:
+        return [], [f"Protocol PDFs: could not read protocols ({e})"]
+
+    entries, errors, index = [], [], []
+    for pr in rows:
+        slug = _re.sub(r"[^a-z0-9]+", "-", (pr.get("title") or "protocol").lower()).strip("-")[:60] or "protocol"
+        arc = f"protocols/{int(pr['id']):04d}_{slug}.pdf"
+        try:
+            entries.append((arc, _build_protocol_pdf(pr)))
+            index.append((pr["id"], pr.get("title") or "", arc.split("/", 1)[1]))
+        except ImportError:
+            errors.append("Protocol PDFs: reportlab is not installed in the container")
+            break
+        except Exception as e:
+            errors.append(f"Protocol PDF '{pr.get('title')}' (id {pr.get('id')}): {e}")
+    if index:
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["id", "title", "file"])
+        w.writerows(index)
+        entries.append(("protocols/index.csv", buf.getvalue().encode("utf-8")))
+    return entries, errors
+
+
+def _create_archive(label: str = "", errors: Optional[list] = None):
     ts        = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
     suffix    = ("_" + label.replace(" ", "_")[:20]) if label else ""
     filename  = f"lab_backup_{ts}{suffix}.tar.gz"
@@ -351,6 +390,16 @@ def _create_archive(label: str = ""):
         # _run_backup_sync so this is the "also inside the bundle" copy.
         if os.path.isdir(PDF_DIR):
             tar.add(PDF_DIR, arcname="pdfs")
+        # One PDF per protocol under protocols/ (+ index.csv). Cheap: reportlab,
+        # no Chromium. Failures are appended to `errors` and never abort the backup.
+        pdf_entries, pdf_errs = _protocol_pdf_entries()
+        if errors is not None:
+            errors.extend(pdf_errs)
+        now = time.time()
+        for arc, data in pdf_entries:
+            ti = tarfile.TarInfo(name=arc)
+            ti.size, ti.mtime = len(data), now
+            tar.addfile(ti, io.BytesIO(data))
 
     return filepath, filename
 
@@ -428,7 +477,7 @@ def _run_backup_sync(destinations: List[str], label: str = "") -> dict:
     for e in pdf_errors:
         errors.append(f"PDF: {e}")
 
-    filepath, filename = _create_archive(label)
+    filepath, filename = _create_archive(label, errors)
     size     = os.path.getsize(filepath)
     settings = _get_settings()
 

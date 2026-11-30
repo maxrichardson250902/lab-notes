@@ -94,6 +94,10 @@ async function boot() {
     S.view = S.settings.default_view;
   }
   buildSidebarNav();
+  if (isMobileLayout()) {   // overlay sidebar: start with the content showing
+    S.sidebarOpen = false;
+    document.getElementById('sidebar').classList.add('collapsed');
+  }
   /* Populate the shared global-projects datalist before any view renders,
      so project-typing inputs across the app (Workflow, DNA, Circuits,
      Cloning, etc.) all autocomplete against the same unified list. */
@@ -517,6 +521,8 @@ function setView(v) {
     'import': 'Import from OneNote', timeline: 'Project Timelines',
     dilution: 'Dilution Calculator',
     DNAmanager: 'DNAmanager', settings: 'Settings',
+    pipeline: 'Pipeline', import_data: 'DNA Manager', hours: 'Work Log', gel_annotation: 'Gel Annotation',
+    cloning: 'Cloning', sanger: 'Sanger', papers: 'Papers', circuits: 'Circuits', tm_calc: 'Tm Calculator', backup: 'Backup',
   };
   document.getElementById('page-title').textContent = titles[v] || v;
 
@@ -534,6 +540,7 @@ function setView(v) {
     if (sb) sb.classList.remove('peek');
   }
 
+  if (isMobileLayout() && S.sidebarOpen) toggleSidebar();   // picked a view: get the menu out of the way
   loadView();
 }
 
@@ -584,10 +591,22 @@ function showAddForm() {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+/* Phones / pocket devices: the sidebar is an overlay, so it starts closed, closes after you pick a
+   view, and closes when you tap outside it. (Same breakpoint as the @media block in style.css.) */
+var _MOBILE_MQ = window.matchMedia ? window.matchMedia('(max-width: 640px)') : null;
+function isMobileLayout() { return !!(_MOBILE_MQ && _MOBILE_MQ.matches); }
+
 function toggleSidebar() {
   S.sidebarOpen = !S.sidebarOpen;
   document.getElementById('sidebar').classList.toggle('collapsed', !S.sidebarOpen);
+  document.body.classList.toggle('sb-open-mobile', S.sidebarOpen && isMobileLayout());
 }
+
+document.addEventListener('click', function(e) {
+  if (!document.body.classList.contains('sb-open-mobile')) return;
+  if (e.target.closest && (e.target.closest('#sidebar') || e.target.closest('.toggle-sb'))) return;
+  toggleSidebar();
+});
 
 // Local-timezone date helpers. Use these ANYWHERE the app needs
 // "today's date" or "this Date's calendar day" for storage keys /

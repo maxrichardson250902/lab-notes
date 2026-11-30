@@ -10,6 +10,8 @@ var _cl = {
   seqvizReady: false,
   ocUrl: '',
   viewerInstance: null,
+  hiddenTypes: {},       // feature types hidden on the map (view-only)
+  cds: { sig: '', loading: false, byIndex: {}, open: {} },   // CDS sanity-check results
   showCircular: true,
   showLinear: true,
   showTranslation: false,
@@ -70,7 +72,7 @@ var _cl = {
     // ORFs
     orfs: { minLen: 100, result: null, loading: false, showOnMap: true, expandedOrf: null, hiddenOrfs: {} },
     // Restriction enzymes
-    re: { enzymes: '', result: null, loading: false, showOnMap: true, filterCuts: 'all' },
+    re: { enzymes: '', result: null, loading: false, showOnMap: true, filterCuts: 'all', view: 'enzyme', selected: null, siteFilter: '' },
     // Seq tools
     tools: { input: '', result: null, lastOp: '' },
     // Digest simulator
@@ -79,6 +81,7 @@ var _cl = {
     blast: { seq: '', program: 'blastn', database: 'nt', maxHits: 10, result: null, loading: false, expandedHit: null },
     // Known features scan
     scan: { result: null, loading: false, showOnMap: true, filterCat: 'all' },
+    auto: { result: null, loading: false, showOnMap: true, minIdentity: 0.9, includeShort: false, useBundled: true, useMine: true, selected: {}, error: null },
 
   },
   // In Silico PCR
@@ -188,17 +191,34 @@ function _clSelectSequence(type, id, skipHistory) {
 }
 
 /* ── SeqViz renderer ───────────────────────────────────────── */
+/* The feature annotations drawn on the map: skips hidden types (view-only), draws each part of a
+   joined feature (e.g. a gene across the origin), and carries `type` so "Show translation" can
+   find the annotated CDSs (it looked for a.type but the old mapping never passed it on). */
+function _clBaseAnnotations() {
+  var out = [];
+  (_cl.parsed.annotations || []).forEach(function(a) {
+    var t = a.type || 'misc_feature';
+    if (_cl.hiddenTypes && _cl.hiddenTypes[t]) return;
+    var dir = a.direction || 1, col = a.color || '#95A5A6';
+    if (a.parts && a.parts.length > 1) {
+      a.parts.forEach(function(pt) { out.push({ name: a.name, start: pt[0], end: pt[1], direction: dir, color: col }); });
+    } else {
+      out.push({ name: a.name, type: t, start: a.start, end: a.end, direction: dir, color: col });
+    }
+  });
+  return out;
+}
+
 function _clRenderSeqViz() {
   if (!_cl.parsed || !_cl.seqvizReady) return;
   if (typeof window.seqviz === 'undefined') return;
 
   var el = document.getElementById('cl-seqviz-mount');
   if (!el) return;
+  if (typeof _clReTipHide === 'function') _clReTipHide();
   el.innerHTML = '';
 
-  var annotations = (_cl.parsed.annotations || []).map(function(a) {
-    return { name: a.name, start: a.start, end: a.end, direction: a.direction || 1, color: a.color || '#95A5A6' };
-  });
+  var annotations = _clBaseAnnotations();
 
   var seqLen = (_cl.parsed.seq || '').length;
   var pd = _cl.pd;
@@ -362,15 +382,33 @@ function _clRenderSeqViz() {
 
   // ── RE site annotations
   if (sa.re.showOnMap && sa.re.result && sa.re.result.enzymes) {
-    sa.re.result.enzymes.forEach(function(enz) {
-      enz.cut_positions.forEach(function(pos) {
-        annotations.push({
-          name: enz.name,
-          start: Math.max(0, pos - 2),
-          end: Math.min(seqLen, pos + 2),
-          direction: 1,
-          color: enz.num_cuts === 1 ? '#e74c3c' : '#f39c12',
-        });
+    // Real recognition sites (not a fake +/-2 window around the cut). Blue = the site selected in the RE tab.
+    var _reCuts = {};
+    sa.re.result.enzymes.forEach(function(e) { _reCuts[e.name] = e.num_cuts; });
+    (sa.re.result.sites || []).forEach(function(st, si) {
+      var nc = _reCuts[st.enzyme] || 0;
+      // same filters as the RE list, so the map and the list always agree
+      if (sa.re.siteFilter && st.enzyme !== sa.re.siteFilter) return;
+      if (sa.re.filterCuts === '1' && nc !== 1) return;
+      if (sa.re.filterCuts === '2+' && nc < 2) return;
+      var col = si === sa.re.selected ? '#2c7be5' : (nc === 1 ? '#e74c3c' : nc === 2 ? '#f39c12' : '#8a7f72');
+      var dir = st.strand === '-' ? -1 : 1;
+      var nm = st.enzyme + (st.strand === '-' ? ' (\u2190)' : '');
+      if (st.end <= seqLen) {
+        annotations.push({ name: nm, start: st.start, end: st.end, direction: dir, color: col, id: 're-site-' + si });
+      } else {  // site wraps the origin of a circular sequence
+        annotations.push({ name: nm, start: st.start, end: seqLen, direction: dir, color: col, id: 're-site-' + si });
+        annotations.push({ name: nm, start: 0, end: st.end - seqLen, direction: dir, color: col, id: 're-site-' + si });
+      }
+    });
+  }
+
+  // ── Auto-annotate suggestions currently ticked (preview)
+  if (sa.auto.showOnMap && sa.auto.result && sa.auto.result.features) {
+    sa.auto.result.features.forEach(function(f, i) {
+      if (!sa.auto.selected[i] || f._added) return;
+      (f.parts && f.parts.length > 1 ? f.parts : [[f.start, f.end]]).forEach(function(pt) {
+        annotations.push({ name: '\u2728 ' + f.name, start: pt[0], end: pt[1], direction: f.direction, color: '#9b59b6' });
       });
     });
   }
@@ -430,7 +468,8 @@ function _clRenderSeqViz() {
         var aType = (a.type || '').toLowerCase();
         var aName = (a.name || '').toLowerCase();
         if (aType === 'cds' || aType === 'gene' || aName.indexOf('orf') === 0) {
-          translations.push({ start: a.start, end: a.end, direction: a.direction || 1 });
+          var tkey = a.start + ':' + a.end + ':' + (a.direction || 1);   // a gene and its CDS usually share coordinates
+          if (!translations.some(function(t0) { return t0._k === tkey; })) translations.push({ start: a.start, end: a.end, direction: a.direction || 1, _k: tkey });
         }
       });
       // If no CDS annotations found, show from ORF finder results
@@ -748,11 +787,12 @@ function _clFreshSlot(type, id, parsed) {
     sa: {
       expanded: false, mode: 'orfs',
       orfs: { minLen: 100, result: null, loading: false, showOnMap: true, expandedOrf: null, hiddenOrfs: {} },
-      re: { enzymes: '', result: null, loading: false, showOnMap: true, filterCuts: 'all' },
+      re: { enzymes: '', result: null, loading: false, showOnMap: true, filterCuts: 'all', view: 'enzyme', selected: null, siteFilter: '' },
       tools: { input: '', result: null, lastOp: '' },
       digest: { enzymes: '', result: null, loading: false },
       blast: { seq: '', program: 'blastn', database: 'nt', maxHits: 10, result: null, loading: false, expandedHit: null },
       scan: { result: null, loading: false, showOnMap: true, filterCat: 'all' },
+    auto: { result: null, loading: false, showOnMap: true, minIdentity: 0.9, includeShort: false, useBundled: true, useMine: true, selected: {}, error: null },
     },
     ipcr: { expanded: false, primer1: '', primer2: '', name1: 'Primer 1', name2: 'Primer 2', result: null, loading: false, maxMm: 2 },
     ad: {
@@ -978,8 +1018,10 @@ function _seqVizFP() {
   }
   // ORFs / RE sites on map
   if (_cl.sa.orfs.showOnMap && _cl.sa.orfs.result) parts.push('orfs');
-  if (_cl.sa.re.showOnMap && _cl.sa.re.result) parts.push('re');
+  if (_cl.sa.re.showOnMap && _cl.sa.re.result) parts.push('re:' + _cl.sa.re.selected + ':' + _cl.sa.re.siteFilter + ':' + _cl.sa.re.filterCuts + ':' + (_cl.sa.re.result.sites || []).length);
   if (_cl.sa.scan.showOnMap && _cl.sa.scan.result) parts.push('scan');
+  parts.push('ht:' + Object.keys(_cl.hiddenTypes || {}).filter(function(k) { return _cl.hiddenTypes[k]; }).sort().join(','));
+  if (_cl.sa.auto.showOnMap && _cl.sa.auto.result) parts.push('auto:' + Object.keys(_cl.sa.auto.selected).filter(function(k) { return _cl.sa.auto.selected[k]; }).join(','));
   // Search highlights
   if (_cl.search.results && _cl.search.results.length > 0) parts.push('srch:' + _cl.search.activeIdx);
   // Product preview
@@ -1214,6 +1256,7 @@ function _clRenderViewerTab() {
     }
     // ── Features / Annotations editor (collapsible)
     var anns = _cl.parsed.annotations || [];
+    _clCdsEnsure();
     h += '<div style="border-bottom:1px solid #e8e2d8;">';
     h += '<div onclick="_clToggleFeatures()" style="display:flex;align-items:center;justify-content:space-between;padding:.35rem .8rem;cursor:pointer;background:#faf8f4;user-select:none;" onmouseover="this.style.background=\x27#f0ebe3\x27" onmouseout="this.style.background=\x27#faf8f4\x27">';
     h += '<div style="display:flex;align-items:center;gap:.5rem;">';
@@ -1221,10 +1264,12 @@ function _clRenderViewerTab() {
     if (_cl.featuresDirty) {
       h += '<span style="font-size:.62rem;color:#c0392b;font-weight:600;">\u2022 unsaved</span>';
     }
+    h += _clCdsSummary();
     h += '</div>';
     h += '<span style="font-size:.7rem;color:#8a7f72;transition:transform .2s;display:inline-block;transform:rotate(' + (_cl.featuresOpen ? '180' : '0') + 'deg);">\u25bc</span>';
     h += '</div>';
     if (_cl.featuresOpen) {
+      h += _clFeatTypeBar(anns);
       h += '<div style="max-height:280px;overflow-y:auto;">';
       h += '<table style="width:100%;border-collapse:collapse;font-size:.76rem;"><thead><tr style="background:#faf8f4;">';
       h += '<th style="text-align:left;padding:.25rem .5rem;font-size:.64rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600;width:22px;"></th>';
@@ -1235,17 +1280,18 @@ function _clRenderViewerTab() {
       h += '<th style="text-align:center;padding:.25rem .3rem;font-size:.64rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600;width:50px;"></th>';
       h += '</tr></thead><tbody>';
       anns.forEach(function(a, i) {
-        h += '<tr style="border-bottom:1px solid #f0ebe3;" onmouseover="this.style.background=\x27#f5f1eb\x27" onmouseout="this.style.background=\x27transparent\x27">';
+        h += '<tr style="border-bottom:1px solid #f0ebe3;' + (_cl.hiddenTypes[a.type || 'misc_feature'] ? 'opacity:.45;' : '') + '" onmouseover="this.style.background=\x27#f5f1eb\x27" onmouseout="this.style.background=\x27transparent\x27">';
         h += '<td style="padding:.2rem .3rem;text-align:center;"><input type="color" value="' + esc(a.color || '#95A5A6') + '" onchange="_clFeatColor(' + i + ',this.value)" style="width:18px;height:18px;border:1px solid #d5cec0;border-radius:3px;padding:0;cursor:pointer;background:none;" title="Change color" /></td>';
-        h += '<td style="padding:.2rem .5rem;color:#4a4139;">' + esc(a.name) + '</td>';
+        h += '<td style="padding:.2rem .5rem;color:#4a4139;">' + esc(a.name) + (a.type === 'CDS' ? _clCdsBadge(i) : '') + '</td>';
         h += '<td style="padding:.2rem .5rem;color:#8a7f72;font-family:\'SF Mono\',Monaco,Consolas,monospace;font-size:.7rem;">' + esc(a.type) + '</td>';
-        h += '<td style="padding:.2rem .5rem;color:#8a7f72;font-family:\'SF Mono\',Monaco,Consolas,monospace;font-size:.7rem;">' + a.start + '..' + a.end + '</td>';
+        h += '<td style="padding:.2rem .5rem;color:#8a7f72;font-family:\'SF Mono\',Monaco,Consolas,monospace;font-size:.7rem;">' + _clFeatLoc(a) + '</td>';
         h += '<td style="padding:.2rem .5rem;color:#8a7f72;cursor:pointer;" onclick="_clFeatDir(' + i + ')" title="Toggle direction">' + (a.direction === 1 ? '\u2192' : '\u2190') + '</td>';
         h += '<td style="padding:.2rem .3rem;text-align:center;">';
         h += '<button onclick="_clFeatEdit(' + i + ')" style="padding:0 .3rem;font-size:.68rem;color:#4a4139;border:none;background:none;cursor:pointer;" title="Edit">\u270f\ufe0f</button>';
         h += '<button onclick="_clFeatRemove(' + i + ')" style="padding:0 .3rem;font-size:.68rem;color:#c0392b;border:none;background:none;cursor:pointer;" title="Remove">\u2715</button>';
         h += '</td>';
         h += '</tr>';
+        if (a.type === 'CDS') h += _clCdsDetailRow(i);
       });
       h += '</tbody></table></div>';
       // Action bar
@@ -2561,6 +2607,7 @@ function _clRenderSAPanel() {
     { key: 'restriction', label: 'RE Sites', icon: '\u2702\ufe0f' },
     { key: 'digest', label: 'Digest', icon: '\ud83e\uddea' },
     { key: 'scan', label: 'Scan', icon: '\ud83d\udd2c' },
+    { key: 'auto', label: 'Annotate', icon: '\u2728' },
     { key: 'blast', label: 'BLAST', icon: '\ud83c\udf10' },
     { key: 'tools', label: 'Tools', icon: '\ud83d\udd27' },
   ];
@@ -2575,6 +2622,7 @@ function _clRenderSAPanel() {
   else if (sa.mode === 'restriction') { h += _clRenderRETab(); }
   else if (sa.mode === 'digest') { h += _clRenderDigestTab(); }
   else if (sa.mode === 'scan') { h += _clRenderScanTab(); }
+  else if (sa.mode === 'auto') { h += _clRenderAutoTab(); }
   else if (sa.mode === 'blast') { h += _clRenderBlastTab(); }
   else if (sa.mode === 'tools') { h += _clRenderToolsTab(); }
   h += '</div>';
@@ -2659,7 +2707,7 @@ function _clRenderRETab() {
   h += '<div style="display:flex;gap:.5rem;align-items:center;margin-bottom:.7rem;flex-wrap:wrap;">';
   h += '<button onclick="_saReRun()" style="padding:.45rem 1rem;font-size:.82rem;font-weight:600;background:#5b7a5e;color:#fff;border:none;border-radius:5px;cursor:pointer;' + (re.loading ? 'opacity:.6;pointer-events:none;' : '') + '">' + (re.loading ? '\u23f3 Analyzing\u2026' : '\u2702\ufe0f Analyze') + '</button>';
   if (re.result) {
-    h += '<label style="display:flex;align-items:center;gap:.3rem;font-size:.75rem;color:#8a7f72;cursor:pointer;"><input type="checkbox" ' + (re.showOnMap ? 'checked' : '') + ' onchange="_saReToggleMap()" /> Show on map</label>';
+    h += '<label style="display:flex;align-items:center;gap:.3rem;font-size:.75rem;color:#8a7f72;cursor:pointer;"><input type="checkbox" ' + (re.showOnMap ? 'checked' : '') + ' onchange="_saReToggleMap()" /> Show on map <span style="color:#a89f8f">\u00b7 hover a site for its cut details</span></label>';
     // Filter
     h += '<div style="display:flex;border:1px solid #d5cec0;border-radius:4px;overflow:hidden;margin-left:auto;">';
     ['all', '1', '2+'].forEach(function(f) {
@@ -2675,12 +2723,24 @@ function _clRenderRETab() {
     var r = re.result;
     h += '<div style="font-size:.78rem;color:#8a7f72;margin-bottom:.5rem;">' + r.total_cutters + ' enzymes cut \u00b7 ' + r.single_cutters + ' single cutters \u00b7 ' + r.non_cutters + ' non-cutters</div>';
 
+    if (r.unknown && r.unknown.length) {
+      h += '<div style="font-size:.74rem;color:#7a4a10;background:#faf1de;border:1px solid #d5b070;border-radius:4px;padding:.3rem .5rem;margin-bottom:.5rem;">Not recognised (skipped): ' + r.unknown.map(esc).join(', ') + '</div>';
+    }
+    h += '<div style="display:flex;gap:.4rem;align-items:center;margin-bottom:.5rem;flex-wrap:wrap;">';
+    h += '<div style="display:flex;border:1px solid #d5cec0;border-radius:4px;overflow:hidden;">';
+    [['enzyme', 'By enzyme'], ['sites', 'All sites']].forEach(function(v) {
+      var act = re.view === v[0];
+      h += '<button onclick="_saReSetView(\x27' + v[0] + '\x27)" style="padding:.25rem .6rem;font-size:.7rem;border:none;cursor:pointer;' + (act ? 'background:#5b7a5e;color:#fff;' : 'background:#faf8f4;color:#4a4139;') + '">' + v[1] + '</button>';
+    });
+    h += '</div>';
+    if (re.siteFilter) h += '<span style="font-size:.72rem;background:#eef3ee;border:1px solid #c9d6c9;border-radius:10px;padding:.1rem .5rem;color:#4a4139;">' + esc(re.siteFilter) + ' <a href="javascript:void(0)" onclick="_saReFocusEnzyme(\x27\x27)" style="color:#8a7f72;text-decoration:none;">\u00d7</a></span>';
+    h += '</div>';
     var enzymes = r.enzymes || [];
     // Apply filter
     if (re.filterCuts === '1') enzymes = enzymes.filter(function(e) { return e.num_cuts === 1; });
     else if (re.filterCuts === '2+') enzymes = enzymes.filter(function(e) { return e.num_cuts >= 2; });
 
-    if (enzymes.length > 0) {
+    if (re.view !== 'sites' && enzymes.length > 0) {
       h += '<div style="max-height:280px;overflow-y:auto;border:1px solid #e8e2d8;border-radius:5px;">';
       h += '<table style="width:100%;border-collapse:collapse;font-size:.76rem;">';
       h += '<thead><tr style="background:#faf8f4;position:sticky;top:0;">';
@@ -2691,7 +2751,7 @@ function _clRenderRETab() {
       h += '</tr></thead><tbody>';
       enzymes.forEach(function(e) {
         var cutColor = e.num_cuts === 1 ? '#e74c3c' : e.num_cuts === 2 ? '#f39c12' : '#8a7f72';
-        h += '<tr style="border-bottom:1px solid #f0ebe3;">';
+        h += '<tr style="border-bottom:1px solid #f0ebe3;cursor:pointer;" title="Show this enzyme\'s sites" onclick="_saReFocusEnzyme(\x27' + esc(e.name) + '\x27)">';
         h += '<td style="padding:.25rem .5rem;font-weight:500;color:#4a4139;">' + esc(e.name) + '</td>';
         h += '<td style="padding:.25rem .5rem;font-family:\'SF Mono\',Monaco,Consolas,monospace;font-size:.7rem;color:#8a7f72;">' + esc(e.site) + '</td>';
         h += '<td style="padding:.25rem .5rem;text-align:center;font-weight:600;color:' + cutColor + ';">' + e.num_cuts + '</td>';
@@ -2700,9 +2760,388 @@ function _clRenderRETab() {
       });
       h += '</tbody></table></div>';
     }
+    if (re.view === 'sites') h += _clReSitesList(r, re);
   }
   return h;
 }
+
+/* All-sites list (sorted by position) + selected-site viewer. */
+function _clReSitesList(r, re) {
+  var enzByName = {}; (r.enzymes || []).forEach(function(e) { enzByName[e.name] = e; });
+  var L = r.seq_length || 0, h = '';
+  var rows = [];
+  (r.sites || []).forEach(function(st, gi) {
+    var e = enzByName[st.enzyme]; if (!e) return;
+    if (re.siteFilter && st.enzyme !== re.siteFilter) return;
+    if (re.filterCuts === '1' && e.num_cuts !== 1) return;
+    if (re.filterCuts === '2+' && e.num_cuts < 2) return;
+    rows.push({ st: st, e: e, gi: gi });
+  });
+  var th = 'text-align:left;padding:.3rem .5rem;font-size:.64rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600;';
+  var mono = 'font-family:\'SF Mono\',Monaco,Consolas,monospace;font-size:.7rem;';
+  function wrapPos(p) { return L ? ((p - 1) % L) + 1 : p; }
+  if (!rows.length) return '<div style="font-size:.78rem;color:#8a7f72;">No sites match.</div>';
+  h += '<div style="max-height:300px;overflow-y:auto;border:1px solid #e8e2d8;border-radius:5px;">';
+  h += '<table style="width:100%;border-collapse:collapse;font-size:.76rem;"><thead><tr style="background:#faf8f4;position:sticky;top:0;">';
+  h += '<th style="' + th + '">Enzyme</th><th style="' + th + '">Recognition</th><th style="' + th + '">Position</th><th style="' + th + '">Cuts after (top / bottom)</th><th style="' + th + '">Ends</th></tr></thead><tbody>';
+  rows.forEach(function(x) {
+    var st = x.st, e = x.e, sel = re.selected === x.gi;
+    var cc = e.num_cuts === 1 ? '#e74c3c' : e.num_cuts === 2 ? '#f39c12' : '#8a7f72';
+    var recSeq = (_cl.parsed && _cl.parsed.seq) ? (function() {
+      var s = _cl.parsed.seq.toUpperCase(), out = '';
+      for (var i = st.start; i < st.end; i++) out += s[((i % s.length) + s.length) % s.length];
+      return out; })() : e.site;
+    var top = st.cut_top === null ? '\u2014' : (st.cut_top === 0 && L ? L : st.cut_top);
+    var bot = st.cut_bottom === null ? '\u2014' : (st.cut_bottom === 0 && L ? L : st.cut_bottom);
+    var ends = e.cuts_twice ? 'cuts twice' : (e.overhang === 'blunt' ? 'blunt' : e.overhang + ' ' + (e.overhang_seq || ''));
+    h += '<tr onclick="_saReSelectSite(' + x.gi + ')" style="cursor:pointer;border-bottom:1px solid #f0ebe3;' + (sel ? 'background:#eaf2fd;' : '') + '">';
+    h += '<td style="padding:.25rem .5rem;font-weight:600;color:' + cc + ';">' + esc(st.enzyme) + '</td>';
+    h += '<td style="padding:.25rem .5rem;' + mono + 'color:#4a4139;">' + esc(recSeq) + ' <span style="color:#8a7f72;">' + (st.strand === '-' ? '\u2190' : '\u2192') + '</span></td>';
+    h += '<td style="padding:.25rem .5rem;' + mono + 'color:#8a7f72;">' + (st.start + 1) + '\u2013' + wrapPos(st.end) + (st.wraps ? ' \u21bb' : '') + '</td>';
+    h += '<td style="padding:.25rem .5rem;' + mono + 'color:#8a7f72;">' + top + ' / ' + bot + '</td>';
+    h += '<td style="padding:.25rem .5rem;font-size:.7rem;color:#8a7f72;">' + esc(ends) + '</td></tr>';
+  });
+  h += '</tbody></table></div>';
+  if (re.selected !== null && r.sites && r.sites[re.selected]) h += _clReSiteViewer(r.sites[re.selected], enzByName[r.sites[re.selected].enzyme]);
+  return h;
+}
+
+/* Two-strand view of one site: recognition shaded, red bar = where each strand is cut.
+   Shared by the click-to-select viewer in the RE tab and the hover tooltip on the map. */
+function _clReStrandsHTML(st, pad) {
+  if (!_cl.parsed || !_cl.parsed.seq) return '';
+  var seq = _cl.parsed.seq.toUpperCase(), L = seq.length;
+  var circ = (_cl.parsed.topology || '').toLowerCase() === 'circular';
+  var from = st.start - pad, to = st.end + pad;
+  var comp = { A: 'T', T: 'A', G: 'C', C: 'G' };
+  function base(i) { if (circ) return seq[((i % L) + L) % L]; return (i >= 0 && i < L) ? seq[i] : ''; }
+  function unwrap(c) {  // bring a 0..L boundary next to the window
+    if (c === null || c === undefined) return null;
+    if (!circ) return c;
+    var mid = (from + to) / 2;
+    return c + L * Math.round((mid - c) / L);
+  }
+  var ct = unwrap(st.cut_top), cb = unwrap(st.cut_bottom);
+  var cell = 'display:inline-block;width:1.05ch;text-align:center;';
+  var topH = '', botH = '';
+  for (var i = from; i < to; i++) {
+    var b = base(i); if (!b) continue;
+    var bg = (i >= st.start && i < st.end) ? 'background:#fde9b8;' : '';
+    topH += '<span style="' + cell + bg + (ct === i ? 'border-left:2px solid #e74c3c;margin-left:-2px;' : '') + '">' + b + '</span>';
+    botH += '<span style="' + cell + bg + (cb === i ? 'border-left:2px solid #e74c3c;margin-left:-2px;' : '') + '">' + (comp[b] || 'N') + '</span>';
+  }
+  var lab = 'color:#8a7f72;font-size:.7rem;';
+  return '<div style="overflow-x:auto;font-family:\'SF Mono\',Monaco,Consolas,monospace;font-size:.85rem;line-height:1.35;white-space:nowrap;">' +
+    '<div><span style="' + lab + '">5\u2032 </span>' + topH + '<span style="' + lab + '"> 3\u2032</span></div>' +
+    '<div><span style="' + lab + '">3\u2032 </span>' + botH + '<span style="' + lab + '"> 5\u2032</span></div></div>';
+}
+
+/* One-line summary: where the site is, where each strand is cut, what the ends look like. */
+function _clReCaption(st, enz) {
+  var L = (_cl.parsed && _cl.parsed.seq) ? _cl.parsed.seq.length : 0;
+  var topAfter = st.cut_top === null ? null : (st.cut_top === 0 ? L : st.cut_top);
+  var botAfter = st.cut_bottom === null ? null : (st.cut_bottom === 0 ? L : st.cut_bottom);
+  var h = 'Recognition <b>' + (st.start + 1) + '\u2013' + (L ? ((st.end - 1) % L) + 1 : st.end) + '</b> (' + (st.strand === '-' ? 'reverse strand' : 'forward strand') + ')';
+  if (topAfter !== null) h += ' \u00b7 cuts after <b>' + topAfter + '</b> (top) / <b>' + botAfter + '</b> (bottom)';
+  else h += ' \u00b7 cuts twice \u2014 exact positions not computed';
+  h += ' \u00b7 ' + (enz.overhang === 'blunt' ? 'blunt ends' : enz.overhang + ' overhang ' + esc(enz.overhang_seq || ''));
+  if (enz.type2s) h += ' \u00b7 cuts outside its recognition site (Type IIS)';
+  return h;
+}
+
+function _clReSiteViewer(st, enz) {
+  if (!_cl.parsed || !_cl.parsed.seq || !enz) return '';
+  var h = '<div style="margin-top:.7rem;border:1px solid #cfe0f7;background:#f7fafe;border-radius:6px;padding:.6rem .7rem;">';
+  h += '<div style="font-size:.8rem;font-weight:600;color:#2c3e50;margin-bottom:.35rem;">' + esc(enz.name) + ' <span style="font-weight:400;color:#8a7f72;">' + esc(enz.elucidate || enz.site) + '</span></div>';
+  h += _clReStrandsHTML(st, 14);
+  h += '<div style="font-size:.72rem;color:#8a7f72;margin-top:.4rem;line-height:1.5;">' + _clReCaption(st, enz) + '</div></div>';
+  return h;
+}
+
+/* ── Hover tooltip over an RE site on the map (Benchling-style) ────────────
+   Map annotations carry id="re-site-<index into result.sites>", so the hovered
+   SVG shape tells us exactly which site it is. One floating element, moved with
+   the cursor, never intercepts the mouse. */
+var _clReTipEl = null;
+function _clReTipShow(idx, ev) {
+  var r = _cl.sa.re.result;
+  if (!r || !r.sites || !r.sites[idx]) return;
+  var st = r.sites[idx], enz = null;
+  (r.enzymes || []).forEach(function(e) { if (e.name === st.enzyme) enz = e; });
+  if (!enz) return;
+  if (!_clReTipEl) {
+    _clReTipEl = document.createElement('div');
+    _clReTipEl.id = 'cl-re-tip';
+    _clReTipEl.style.cssText = 'position:fixed;z-index:3000;pointer-events:none;display:none;background:#fff;border:1px solid #cfd8e3;border-radius:7px;box-shadow:0 6px 22px rgba(40,50,60,.22);padding:.55rem .7rem;max-width:400px;';
+    document.body.appendChild(_clReTipEl);
+  }
+  var cuts = enz.num_cuts === 1 ? 'unique cutter' : enz.num_cuts + ' sites in this sequence';
+  _clReTipEl.innerHTML =
+    '<div style="display:flex;justify-content:space-between;gap:1rem;align-items:baseline;margin-bottom:.2rem;"><b style="font-size:.88rem;color:#2c3e50;">' + esc(enz.name) + '</b><span style="font-size:.7rem;color:#8a7f72;">' + esc(cuts) + '</span></div>' +
+    '<div style="font-size:.74rem;color:#4a4139;margin-bottom:.35rem;font-family:ui-monospace,Menlo,Consolas,monospace;">' + esc(enz.elucidate || enz.site) + '</div>' +
+    _clReStrandsHTML(st, 7) +
+    '<div style="font-size:.7rem;color:#8a7f72;margin-top:.35rem;line-height:1.5;">' + _clReCaption(st, enz) + '</div>';
+  _clReTipEl.style.display = 'block';
+  _clReTipMove(ev);
+}
+function _clReTipMove(ev) {
+  var el = _clReTipEl;
+  if (!el || el.style.display === 'none') return;
+  var gap = 14, w = el.offsetWidth, h = el.offsetHeight;
+  var x = ev.clientX + gap, y = ev.clientY + gap;
+  if (x + w > window.innerWidth - 8) x = Math.max(8, ev.clientX - w - gap);   // flip left of the cursor
+  if (y + h > window.innerHeight - 8) y = Math.max(8, ev.clientY - h - gap);  // flip above it
+  el.style.left = x + 'px'; el.style.top = y + 'px';
+}
+function _clReTipHide() { if (_clReTipEl) _clReTipEl.style.display = 'none'; }
+
+if (!window._clReTipWired) {
+  window._clReTipWired = true;
+  document.addEventListener('mouseover', function(e) {
+    var t = e.target && e.target.closest ? e.target.closest('#cl-seqviz-mount [id^="re-site-"]') : null;
+    if (!t) { _clReTipHide(); return; }
+    // SeqViz adds a plain <title> (just the enzyme name) - drop it so the browser's own tooltip doesn't fight ours
+    var mount = document.getElementById('cl-seqviz-mount');
+    if (mount) mount.querySelectorAll('title').forEach(function(ti) { if (ti.parentNode && ti.parentNode.id === t.id || ti.parentNode === t.parentNode) ti.textContent = ''; });
+    _clReTipShow(parseInt(t.id.slice(8), 10), e);
+  });
+  document.addEventListener('mousemove', function(e) { _clReTipMove(e); });
+  document.addEventListener('mouseleave', _clReTipHide);
+}
+/* ══════════════════════════════════════════════════════════════════════════
+   ANNOTATION TOOLS: hide/remove by type, CDS sanity checks, auto-annotate
+   ══════════════════════════════════════════════════════════════════════════ */
+
+function _clFeatLoc(a) {
+  if (a.parts && a.parts.length > 1) return 'join(' + a.parts.map(function(pt) { return pt[0] + '..' + pt[1]; }).join(', ') + ')';
+  return a.start + '..' + a.end;
+}
+
+/* ── hide (view-only) / remove (edit) by feature type ──────────────────── */
+function _clTypeLabel(t) { return t === 'primer_bind' ? 'primers' : t; }
+
+function _clFeatTypeBar(anns) {
+  var counts = {};
+  anns.forEach(function(a) { var t = a.type || 'misc_feature'; counts[t] = (counts[t] || 0) + 1; });
+  var types = Object.keys(counts).sort(function(x, y) { return counts[y] - counts[x]; });
+  _cl._typeList = types;
+  var anyHidden = types.some(function(t) { return _cl.hiddenTypes[t]; });
+  if (types.length < 2 && !anyHidden) return '';
+  var h = '<div style="display:flex;gap:.3rem;flex-wrap:wrap;align-items:center;padding:.4rem .6rem;border-top:1px solid #f0ebe3;background:#fff;">';
+  h += '<span style="font-size:.64rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600;margin-right:.2rem;">Show</span>';
+  types.forEach(function(t, i) {
+    var hid = !!_cl.hiddenTypes[t];
+    h += '<span onclick="_clToggleType(' + i + ')" title="' + esc(t) + (hid ? ' \u2014 hidden on the map, click to show' : ' \u2014 click to hide on the map') + '" ' +
+         'style="font-size:.7rem;padding:.12rem .55rem;border-radius:999px;cursor:pointer;user-select:none;border:1px solid ' + (hid ? '#d5cec0' : '#5b7a5e') + ';background:' + (hid ? '#faf8f4' : '#eef3ee') + ';color:' + (hid ? '#a89f8f' : '#3f5a42') + ';' + (hid ? 'text-decoration:line-through;' : '') + '">' +
+         esc(_clTypeLabel(t)) + ' <small style="opacity:.7">' + counts[t] + '</small></span>';
+  });
+  if (anyHidden) h += '<span onclick="_clShowAllTypes()" style="font-size:.68rem;color:#8a7f72;cursor:pointer;text-decoration:underline;">show all</span>';
+  h += '<select onchange="_clRemoveType(this.value);this.selectedIndex=0" title="Removes the features from the list; nothing is written until you press Save, and Revert undoes it" style="margin-left:auto;font-size:.7rem;padding:.12rem .3rem;border:1px solid #d5cec0;border-radius:4px;color:#c0392b;background:#fff;">';
+  h += '<option value="">Remove all of a type\u2026</option>';
+  types.forEach(function(t, i) { h += '<option value="' + i + '">' + esc(_clTypeLabel(t)) + ' (' + counts[t] + ')</option>'; });
+  h += '</select></div>';
+  return h;
+}
+
+function _clToggleType(i) {
+  var t = (_cl._typeList || [])[i];
+  if (t === undefined) return;
+  _cl.hiddenTypes[t] = !_cl.hiddenTypes[t];
+  _clRender();
+  setTimeout(function() { _clRenderSeqViz(); }, 50);
+}
+function _clShowAllTypes() { _cl.hiddenTypes = {}; _clRender(); setTimeout(function() { _clRenderSeqViz(); }, 50); }
+
+function _clRemoveType(i) {
+  if (i === '' || !_cl.parsed) return;
+  var t = (_cl._typeList || [])[parseInt(i, 10)];
+  if (t === undefined) return;
+  var n = (_cl.parsed.annotations || []).filter(function(a) { return (a.type || 'misc_feature') === t; }).length;
+  if (!n || !confirm('Remove all ' + n + ' "' + _clTypeLabel(t) + '" feature' + (n > 1 ? 's' : '') + ' from this sequence?\n\nNothing is written to the .gb file until you press Save, and Revert undoes this.')) return;
+  _cl.parsed.annotations = _cl.parsed.annotations.filter(function(a) { return (a.type || 'misc_feature') !== t; });
+  delete _cl.hiddenTypes[t];
+  _cl.featuresDirty = true;
+  toast('Removed ' + n + ' ' + _clTypeLabel(t) + ' feature' + (n > 1 ? 's' : '') + ' (unsaved)');
+  _clRender();
+  setTimeout(function() { _clRenderSeqViz(); }, 50);
+}
+
+/* ── CDS sanity checks (frame, start codon, internal stops) ─────────────── */
+function _clCdsSig() {
+  var a = (_cl.parsed && _cl.parsed.annotations) || [];
+  var parts = [(_cl.parsed.seq || '').length, _cl.parsed.topology];
+  a.forEach(function(x, i) {
+    if (x.type !== 'CDS') return;
+    var q = x.qualifiers || {};
+    parts.push(i + ':' + x.start + '-' + x.end + ':' + x.direction + ':' + (x.parts ? JSON.stringify(x.parts) : '') + ':' + (q.codon_start || '') + ':' + (q.transl_table || ''));
+  });
+  return parts.join('|');
+}
+
+function _clCdsEnsure() {
+  if (!_cl.parsed || !_cl.parsed.seq) return;
+  var sig = _clCdsSig();
+  if (_cl.cds.sig === sig || _cl.cds.loading) return;
+  _cl.cds.sig = sig;   // set first, so a failing request can't retry on every render
+  var cds = [];
+  (_cl.parsed.annotations || []).forEach(function(a, i) {
+    if (a.type !== 'CDS') return;
+    var q = a.qualifiers || {};
+    cds.push({ index: i, name: a.name, start: a.start, end: a.end, direction: a.direction, parts: a.parts || null,
+               codon_start: q.codon_start ? parseInt(q.codon_start[0], 10) : null, transl_table: q.transl_table ? parseInt(q.transl_table[0], 10) : null });
+  });
+  if (!cds.length) { _cl.cds.byIndex = {}; return; }
+  _cl.cds.loading = true;
+  api('POST', '/api/cloning/check-cds', { seq: _cl.parsed.seq, circular: (_cl.parsed.topology || '').toLowerCase() === 'circular', annotations: cds })
+    .then(function(d) {
+      var by = {};
+      (d.results || []).forEach(function(r) { by[r.index] = r; });
+      _cl.cds.byIndex = by; _cl.cds.loading = false; _clRender();
+    })
+    .catch(function() { _cl.cds.loading = false; _cl.cds.byIndex = {}; });
+}
+
+var _CDS_SYM = { ok: '\u2713', info: '\u2139', warn: '\u26A0', error: '\u2716' };
+var _CDS_COL = { ok: '#5b7a5e', info: '#8a7f72', warn: '#c58a00', error: '#c0392b' };
+
+function _clCdsBadge(i) {
+  var r = _cl.cds.byIndex[i];
+  if (!r) return '';
+  var tip = r.checks.map(function(c) { return c.message; }).join('\n') || ('In frame, ' + (r.protein_length || '?') + ' aa');
+  return ' <span onclick="_clCdsToggle(' + i + ')" title="' + esc(tip) + '" style="cursor:pointer;color:' + _CDS_COL[r.status] + ';font-weight:700;font-size:.72rem;">' + _CDS_SYM[r.status] + '</span>';
+}
+
+function _clCdsToggle(i) { _cl.cds.open[i] = !_cl.cds.open[i]; _clRender(); }
+
+function _clCdsDetailRow(i) {
+  var r = _cl.cds.byIndex[i];
+  if (!r || !_cl.cds.open[i]) return '';
+  var h = '<tr style="background:#fbfaf7;"><td></td><td colspan="5" style="padding:.3rem .5rem .5rem;font-size:.72rem;line-height:1.55;">';
+  h += '<div style="color:#8a7f72;">' + (r.protein_length ? r.protein_length + ' aa' + (r.status === 'error' ? ' in the annotated frame' : '') : 'not translated') + '</div>';
+  r.checks.forEach(function(c) { h += '<div style="color:' + _CDS_COL[c.level] + ';">' + _CDS_SYM[c.level] + ' ' + esc(c.message) + '</div>'; });
+  if (!r.checks.length) h += '<div style="color:' + _CDS_COL.ok + ';">' + _CDS_SYM.ok + ' In frame, starts with a start codon, no internal stops.</div>';
+  if (r.hint) h += '<div style="color:#4a4139;margin-top:.2rem;"><b>Hint:</b> ' + esc(r.hint) + '</div>';
+  return h + '</td></tr>';
+}
+
+function _clCdsSummary() {
+  var ks = Object.keys(_cl.cds.byIndex || {});
+  if (!ks.length) return '';
+  var bad = 0, warn = 0;
+  ks.forEach(function(k) { var st = _cl.cds.byIndex[k].status; if (st === 'error') bad++; else if (st === 'warn') warn++; });
+  var txt = bad ? '\u2716 ' + bad + ' CDS problem' + (bad > 1 ? 's' : '') : warn ? '\u26A0 ' + warn + ' CDS warning' + (warn > 1 ? 's' : '') : '\u2713 ' + ks.length + ' CDS OK';
+  return '<span title="Frame, start codon and internal-stop checks (expand Features to see which)" style="font-size:.62rem;font-weight:600;color:' + (bad ? '#c0392b' : warn ? '#b8860b' : '#5b7a5e') + ';">' + txt + '</span>';
+}
+
+/* ── AUTO-ANNOTATE TAB ───────────────────────────────────────────────────── */
+function _saAutoOpt(key, val) { _cl.sa.auto[key] = val; }
+
+function _saAutoRun() {
+  if (!_cl.parsed) { toast('Load a sequence first', true); return; }
+  var au = _cl.sa.auto;
+  au.loading = true; au.result = null; au.error = null; au.selected = {};
+  _clRender();
+  api('POST', '/api/cloning/auto-annotate', {
+    seq: _cl.parsed.seq,
+    circular: (_cl.parsed.topology || '').toLowerCase() === 'circular',
+    existing: (_cl.parsed.annotations || []).map(function(a) { return { name: a.name, type: a.type, start: a.start, end: a.end, direction: a.direction }; }),
+    min_identity: au.minIdentity, include_short: au.includeShort, use_bundled: au.useBundled, use_mine: au.useMine,
+    exclude_origin: _cl.selected ? (_cl.selected.type + '_' + _cl.selected.id) : null,
+  }).then(function(data) {
+    au.loading = false; au.result = data;
+    // pre-tick what is safe to add: new, complete, not a broken CDS, and not a short exact motif (weak evidence - visible but opt-in)
+    (data.features || []).forEach(function(f, i) { au.selected[i] = !f.overlaps_existing && !f.partial && f.cds_status !== 'error' && f.source !== 'motif'; });
+    _clRender();
+    setTimeout(function() { _clRenderSeqViz(); }, 80);
+  }).catch(function(err) { au.loading = false; au.error = err.message || String(err); _clRender(); });
+}
+
+function _saAutoToggle(i) { _cl.sa.auto.selected[i] = !_cl.sa.auto.selected[i]; _clRender(); setTimeout(function() { _clRenderSeqViz(); }, 50); }
+function _saAutoSelect(mode) {
+  var au = _cl.sa.auto;
+  ((au.result || {}).features || []).forEach(function(f, i) {
+    if (f._added) { au.selected[i] = false; return; }
+    au.selected[i] = mode === 'none' ? false : mode === 'all' ? true : !f.overlaps_existing;
+  });
+  _clRender(); setTimeout(function() { _clRenderSeqViz(); }, 50);
+}
+function _saAutoToggleMap() { _cl.sa.auto.showOnMap = !_cl.sa.auto.showOnMap; _clRender(); setTimeout(function() { _clRenderSeqViz(); }, 50); }
+
+function _saAutoAdd() {
+  var au = _cl.sa.auto, feats = (au.result || {}).features || [], n = 0;
+  if (!_cl.parsed) return;
+  if (!_cl.parsed.annotations) _cl.parsed.annotations = [];
+  feats.forEach(function(f, i) {
+    if (!au.selected[i] || f._added) return;
+    var a = { name: f.name, type: f.type, color: f.color, start: f.start, end: f.end, direction: f.direction,
+              qualifiers: { note: ['Auto-annotated: ' + (Math.round(f.identity * 1000) / 10) + '% identity' + (f.origin ? ' to ' + f.origin : '') + ' (' + f.source + ')'] } };
+    if (f.parts) a.parts = f.parts;
+    _cl.parsed.annotations.push(a);
+    f._added = true; au.selected[i] = false; n++;
+  });
+  if (!n) { toast('Nothing ticked to add'); return; }
+  _cl.featuresDirty = true; _cl.featuresOpen = true;
+  toast('Added ' + n + ' feature' + (n > 1 ? 's' : '') + ' \u2014 press \u201CSave to .gb\u201D to keep them (Revert undoes it)');
+  _clRender();
+  setTimeout(function() { _clRenderSeqViz(); }, 80);
+}
+
+var _AUTO_SRC = { mine: ['\uD83E\uDDEC', 'learned from your plasmids'], bundled: ['\uD83D\uDCDA', 'common feature'], motif: ['\uD83D\uDD0E', 'short motif'] };
+
+function _clRenderAutoTab() {
+  var au = _cl.sa.auto, h = '';
+  var ck = function(key, label, on) { return '<label style="display:flex;align-items:center;gap:.3rem;font-size:.74rem;color:#4a4139;cursor:pointer;"><input type="checkbox" ' + (on ? 'checked ' : '') + 'onchange="_saAutoOpt(\x27' + key + '\x27,this.checked)" /> ' + label + '</label>'; };
+  h += '<p style="font-size:.78rem;color:#8a7f72;margin:0 0 .6rem;">Finds known features in this sequence \u2014 <b>full-length</b> matches, mismatches allowed, on both strands and across the origin \u2014 using common features plus ones learned from your own annotated plasmids. Review the suggestions, then add the ones you want.</p>';
+  h += '<div style="display:flex;gap:.8rem;align-items:center;flex-wrap:wrap;margin-bottom:.6rem;">';
+  h += '<label style="font-size:.74rem;color:#4a4139;">Min. identity <select onchange="_saAutoOpt(\x27minIdentity\x27,parseFloat(this.value))" class="cl-input" style="font-size:.74rem;padding:.15rem .3rem;border:1px solid #d5cec0;border-radius:4px;">';
+  [1, 0.95, 0.9, 0.85, 0.8].forEach(function(v) { h += '<option value="' + v + '"' + (au.minIdentity === v ? ' selected' : '') + '>' + Math.round(v * 100) + '%</option>'; });
+  h += '</select></label>';
+  h += ck('useBundled', 'Common features', au.useBundled) + ck('useMine', 'From my plasmids', au.useMine) + ck('includeShort', 'Short motifs (&lt;20 bp)', au.includeShort);
+  h += '</div>';
+  h += '<div style="display:flex;gap:.5rem;align-items:center;margin-bottom:.7rem;flex-wrap:wrap;">';
+  h += '<button onclick="_saAutoRun()" style="padding:.45rem 1rem;font-size:.82rem;font-weight:600;background:#5b7a5e;color:#fff;border:none;border-radius:5px;cursor:pointer;' + (au.loading ? 'opacity:.6;pointer-events:none;' : '') + '">' + (au.loading ? '\u23f3 Annotating\u2026' : '\u2728 Auto-annotate') + '</button>';
+  if (au.result) h += '<label style="display:flex;align-items:center;gap:.3rem;font-size:.75rem;color:#8a7f72;cursor:pointer;"><input type="checkbox" ' + (au.showOnMap ? 'checked' : '') + ' onchange="_saAutoToggleMap()" /> Preview ticked on map</label>';
+  h += '</div>';
+  if (au.error) h += '<div style="font-size:.78rem;color:#c0392b;margin-bottom:.5rem;">' + esc(au.error) + '</div>';
+  if (!au.result) return h;
+
+  var r = au.result, feats = r.features || [], lib = r.library || {};
+  var nNew = feats.filter(function(f) { return !f.overlaps_existing && !f._added; }).length;
+  h += '<div style="font-size:.76rem;color:#8a7f72;margin-bottom:.5rem;"><strong style="color:#4a4139;">' + feats.length + '</strong> suggestion' + (feats.length !== 1 ? 's' : '') + ' (' + nNew + ' new) \u00b7 library: ' + (lib.bundled || 0) + ' common, ' + (lib.mine || 0) + ' from your plasmids, ' + (lib.motif || 0) + ' motifs \u00b7 ' + r.elapsed + 's' + (r.truncated ? ' \u00b7 <span style="color:#c0392b;">stopped early (time limit)</span>' : '') + '</div>';
+  if (!feats.length) { h += '<div style="font-size:.78rem;color:#8a7f72;">Nothing found at this identity. Try a lower threshold or add more plasmids with annotated .gb files.</div>'; return h; }
+
+  var nSel = Object.keys(au.selected).filter(function(k) { return au.selected[k]; }).length;
+  h += '<div style="display:flex;gap:.5rem;align-items:center;margin-bottom:.4rem;font-size:.72rem;color:#8a7f72;">Select: <a href="javascript:void(0)" onclick="_saAutoSelect(\x27new\x27)">new</a> \u00b7 <a href="javascript:void(0)" onclick="_saAutoSelect(\x27all\x27)">all</a> \u00b7 <a href="javascript:void(0)" onclick="_saAutoSelect(\x27none\x27)">none</a>';
+  h += '<button onclick="_saAutoAdd()" style="margin-left:auto;padding:.3rem .8rem;font-size:.76rem;font-weight:600;background:' + (nSel ? '#5b7a5e' : '#b9c4b9') + ';color:#fff;border:none;border-radius:4px;cursor:pointer;">Add ' + nSel + ' selected</button></div>';
+
+  var th = 'text-align:left;padding:.25rem .4rem;font-size:.62rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600;';
+  h += '<div style="max-height:360px;overflow-y:auto;border:1px solid #e8e2d8;border-radius:5px;"><table style="width:100%;border-collapse:collapse;font-size:.76rem;"><thead><tr style="background:#faf8f4;position:sticky;top:0;">';
+  h += '<th style="' + th + 'width:20px;"></th><th style="' + th + '">Feature</th><th style="' + th + '">Position</th><th style="' + th + '">Match</th></tr></thead><tbody>';
+  feats.forEach(function(f, i) {
+    var src = _AUTO_SRC[f.source] || ['', f.source];
+    var notes = [];
+    if (f._added) notes.push('<span style="color:#5b7a5e;">\u2713 added</span>');
+    if (f.overlaps_existing) notes.push('already annotated: ' + esc(f.overlaps_existing));
+    if (f.partial) notes.push('partial (' + Math.round(f.coverage * 100) + '% of the feature)');
+    if (f.wraps) notes.push('spans the origin');
+    if (f.alternatives && f.alternatives.length) notes.push('also: ' + f.alternatives.map(esc).join(', '));
+    if (f.source === 'mine' && f.seen_in > 1) notes.push('in ' + f.seen_in + ' of your plasmids');
+    var cds = '';
+    if (f.cds_status && f.cds_status !== 'ok') cds = ' <span title="' + esc((f.cds_messages || []).join('\n')) + '" style="color:' + _CDS_COL[f.cds_status] + ';font-weight:700;">' + _CDS_SYM[f.cds_status] + '</span>';
+    h += '<tr style="border-bottom:1px solid #f0ebe3;' + (f._added ? 'opacity:.5;' : '') + '">';
+    h += '<td style="padding:.25rem .4rem;"><input type="checkbox" ' + (au.selected[i] ? 'checked ' : '') + (f._added ? 'disabled ' : '') + 'onchange="_saAutoToggle(' + i + ')" /></td>';
+    h += '<td style="padding:.25rem .4rem;color:#4a4139;"><span style="display:inline-block;width:.6rem;height:.6rem;border-radius:2px;background:' + esc(f.color) + ';margin-right:.35rem;"></span><b>' + esc(f.name) + '</b>' + cds + ' <span title="' + esc(src[1]) + '">' + src[0] + '</span>';
+    h += '<div style="font-size:.66rem;color:#8a7f72;">' + esc(f.type) + (notes.length ? ' \u00b7 ' + notes.join(' \u00b7 ') : '') + '</div></td>';
+    h += '<td style="padding:.25rem .4rem;color:#8a7f72;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.7rem;white-space:nowrap;">' + (f.wraps ? (f.wrap_start + 1) + '\u2192' + f.wrap_end : (f.start + 1) + '..' + f.end) + ' ' + (f.direction === 1 ? '\u2192' : '\u2190') + '</td>';
+    h += '<td style="padding:.25rem .4rem;white-space:nowrap;color:' + (f.identity >= 0.999 ? '#5b7a5e' : '#8a7f72') + ';">' + (Math.round(f.identity * 1000) / 10) + '%' + (f.mismatches ? ' <span style="font-size:.66rem;">(' + f.mismatches + ' mm)</span>' : '') + '</td></tr>';
+  });
+  h += '</tbody></table></div>';
+  return h;
+}
+
+function _saReSetView(v) { _cl.sa.re.view = v; _clRender(); }
+function _saReFocusEnzyme(name) { var re = _cl.sa.re; re.siteFilter = name || ''; re.selected = null; if (name) re.view = 'sites'; _clRender(); setTimeout(function() { _clRenderSeqViz(); }, 50); }
+function _saReSelectSite(idx) { var re = _cl.sa.re; re.selected = (re.selected === idx) ? null : idx; _clRender(); setTimeout(function() { _clRenderSeqViz(); }, 50); }
 
 /* ── DIGEST SIMULATOR TAB ──────────────────────────────────── */
 function _clRenderDigestTab() {
@@ -3978,6 +4417,19 @@ function _clFeatModalSave() {
   if (start >= end) { toast('Start must be less than end', true); return; }
 
   var feat = { name: name, type: type, color: color, start: start, end: end, direction: direction };
+  if (_cl.editFeature !== 'new') {
+    // keep everything else the feature carries (qualifiers, joined parts); if it was moved, the old
+    // join and the stored translation no longer describe it
+    var old = _cl.parsed.annotations[_cl.editFeature];
+    if (old) {
+      var moved = old.start !== start || old.end !== end || old.direction !== direction;
+      feat = Object.assign({}, old, feat);
+      if (moved) {
+        delete feat.parts;
+        if (feat.qualifiers && feat.qualifiers.translation) { feat.qualifiers = Object.assign({}, feat.qualifiers); delete feat.qualifiers.translation; }
+      }
+    }
+  }
 
   if (_cl.editFeature === 'new') {
     if (!_cl.parsed.annotations) _cl.parsed.annotations = [];
