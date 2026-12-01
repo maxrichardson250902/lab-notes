@@ -345,6 +345,71 @@ body.auto-hide-sidebar .sidebar-peek-zone { position:fixed; top:0; left:0; width
 .cl-tab-close{flex-shrink:0;width:16px;height:16px;display:flex;align-items:center;justify-content:center;font-size:14px;border-radius:3px;color:#8a7f72;line-height:1}
 .cl-tab-close:hover{background:#d5cec0;color:#4a4139}
 
+/* ═══════════════════════════════════════════════════════════════════════════
+   Small screens (phones, pocket devices such as the DuoQin F22 Pro: ~320 CSS px wide
+   in portrait, ~480 in landscape). Everything here is inside the media query, so
+   desktop layouts are untouched.
+   ═══════════════════════════════════════════════════════════════════════════ */
+@media (max-width: 640px) {
+  /* sidebar: slides over the content instead of taking 220px of a 320px screen */
+  /* starts below the 49px header (8px padding + 32px buttons + 8px + 1px border) so the hamburger stays tappable */
+  .sidebar { position:fixed; left:0; top:49px; bottom:0; height:calc(100vh - 49px); height:calc(100dvh - 49px); width:min(260px,84vw); min-width:0; z-index:400; box-shadow:4px 0 24px rgba(0,0,0,.25) }
+  .sidebar.collapsed { width:0; min-width:0; box-shadow:none }
+  body.sb-open-mobile::before { content:''; position:fixed; inset:49px 0 0 0; background:rgba(40,34,28,.38); z-index:399 }
+  .nav-item { padding-top:10px; padding-bottom:10px }
+
+  /* header: icon-only Enrich, compact buttons, title can ellipsize but never pushes the page wide */
+  header { padding:8px 10px; gap:6px }
+  .page-title { font-size:16px; flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+  .header-right { margin-left:0; gap:6px; flex:0 0 auto }
+  #enrich-label { display:none }
+  #enrich-btn { padding:6px 9px !important }
+  #add-btn { padding:6px 10px }
+  .btn, .toggle-sb { min-height:32px }
+
+  .content { padding:12px; min-width:0 }
+
+  /* any inline-styled flex row wraps instead of running off the screen
+     (columns and rows that explicitly ask for nowrap are left alone) */
+  .content [style*="display:flex"]:not([style*="column"]):not([style*="nowrap"]) { flex-wrap:wrap }
+
+  /* day navigation (Workflow / Notebook): Prev | date | Next, then the action buttons */
+  .day-nav { flex-wrap:wrap; gap:6px }
+  .day-nav .day-label { flex:1 1 120px; min-width:0; text-align:center }
+  .day-nav .wf-date-btn { width:100%; white-space:normal }
+  .day-nav .btn { margin-left:0 !important; padding:5px 9px; font-size:11px; flex:1 1 auto }
+
+  /* Workflow day document: stack the editor above the side panel (the 240px panel squeezed
+     the editor to ~12px, which is why the placeholder wrapped one letter per line) */
+  .wf-doc-layout { flex-direction:column !important; gap:12px !important }
+  .wf-doc-main { width:100% !important; min-width:0 !important }
+  .wf-doc-side { width:auto !important; min-width:0 !important; max-width:100% !important; flex:0 0 auto !important; order:2 }
+  .wf-doc-tabs { overflow-x:auto; flex-wrap:nowrap }
+  .wf-doc-tab { flex:0 0 auto; white-space:nowrap; padding-left:10px !important; padding-right:10px !important; font-size:13px !important }
+
+  /* Work log */
+  .hrs-week-nav { margin-left:0; flex-wrap:wrap }
+  .hrs-week-row { flex-direction:column !important }
+  .hrs-week { grid-template-columns:44px repeat(7,minmax(0,1fr)) !important }
+  .hrs-week-tally { flex:0 0 auto !important; width:100% !important; box-sizing:border-box }
+
+  /* Backup tabs, Dilution table */
+  .bk-tabs { flex-wrap:wrap }
+  .bk-tab { padding:8px 10px !important }
+  .dil-seq-table { display:block; max-width:100%; overflow-x:auto }
+
+  /* Cloning: library list above the viewer instead of beside it (the 280px column left the viewer 73px) */
+  .content div[style*="grid-template-columns:280px"] { grid-template-columns:minmax(0,1fr) !important; min-height:0 !important }
+
+  /* modals / popups never wider than the screen */
+  .dna-modal, [class*="modal"] { max-width:96vw !important; box-sizing:border-box }
+}
+
+/* Landscape on a pocket device (~320px tall): don't spend 15% of the height on a sticky header */
+@media (max-width: 640px) and (max-height: 420px) {
+  header { position:static }
+}
+
 </style>
 </head>
 <body>
@@ -550,6 +615,10 @@ async function boot() {
     S.view = S.settings.default_view;
   }
   buildSidebarNav();
+  if (isMobileLayout()) {   // overlay sidebar: start with the content showing
+    S.sidebarOpen = false;
+    document.getElementById('sidebar').classList.add('collapsed');
+  }
   /* Populate the shared global-projects datalist before any view renders,
      so project-typing inputs across the app (Workflow, DNA, Circuits,
      Cloning, etc.) all autocomplete against the same unified list. */
@@ -973,6 +1042,8 @@ function setView(v) {
     'import': 'Import from OneNote', timeline: 'Project Timelines',
     dilution: 'Dilution Calculator',
     DNAmanager: 'DNAmanager', settings: 'Settings',
+    pipeline: 'Pipeline', import_data: 'DNA Manager', hours: 'Work Log', gel_annotation: 'Gel Annotation',
+    cloning: 'Cloning', sanger: 'Sanger', papers: 'Papers', circuits: 'Circuits', tm_calc: 'Tm Calculator', backup: 'Backup',
   };
   document.getElementById('page-title').textContent = titles[v] || v;
 
@@ -990,6 +1061,7 @@ function setView(v) {
     if (sb) sb.classList.remove('peek');
   }
 
+  if (isMobileLayout() && S.sidebarOpen) toggleSidebar();   // picked a view: get the menu out of the way
   loadView();
 }
 
@@ -1040,10 +1112,22 @@ function showAddForm() {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+/* Phones / pocket devices: the sidebar is an overlay, so it starts closed, closes after you pick a
+   view, and closes when you tap outside it. (Same breakpoint as the @media block in style.css.) */
+var _MOBILE_MQ = window.matchMedia ? window.matchMedia('(max-width: 640px)') : null;
+function isMobileLayout() { return !!(_MOBILE_MQ && _MOBILE_MQ.matches); }
+
 function toggleSidebar() {
   S.sidebarOpen = !S.sidebarOpen;
   document.getElementById('sidebar').classList.toggle('collapsed', !S.sidebarOpen);
+  document.body.classList.toggle('sb-open-mobile', S.sidebarOpen && isMobileLayout());
 }
+
+document.addEventListener('click', function(e) {
+  if (!document.body.classList.contains('sb-open-mobile')) return;
+  if (e.target.closest && (e.target.closest('#sidebar') || e.target.closest('.toggle-sb'))) return;
+  toggleSidebar();
+});
 
 // Local-timezone date helpers. Use these ANYWHERE the app needs
 // "today's date" or "this Date's calendar day" for storage keys /
@@ -17009,6 +17093,8 @@ var _cl = {
   seqvizReady: false,
   ocUrl: '',
   viewerInstance: null,
+  hiddenTypes: {},       // feature types hidden on the map (view-only)
+  cds: { sig: '', loading: false, byIndex: {}, open: {} },   // CDS sanity-check results
   showCircular: true,
   showLinear: true,
   showTranslation: false,
@@ -17069,7 +17155,7 @@ var _cl = {
     // ORFs
     orfs: { minLen: 100, result: null, loading: false, showOnMap: true, expandedOrf: null, hiddenOrfs: {} },
     // Restriction enzymes
-    re: { enzymes: '', result: null, loading: false, showOnMap: true, filterCuts: 'all' },
+    re: { enzymes: '', result: null, loading: false, showOnMap: true, filterCuts: 'all', view: 'enzyme', selected: null, siteFilter: '' },
     // Seq tools
     tools: { input: '', result: null, lastOp: '' },
     // Digest simulator
@@ -17078,6 +17164,7 @@ var _cl = {
     blast: { seq: '', program: 'blastn', database: 'nt', maxHits: 10, result: null, loading: false, expandedHit: null },
     // Known features scan
     scan: { result: null, loading: false, showOnMap: true, filterCat: 'all' },
+    auto: { result: null, loading: false, showOnMap: true, minIdentity: 0.9, includeShort: false, useBundled: true, useMine: true, selected: {}, error: null },
 
   },
   // In Silico PCR
@@ -17187,17 +17274,34 @@ function _clSelectSequence(type, id, skipHistory) {
 }
 
 /* ── SeqViz renderer ───────────────────────────────────────── */
+/* The feature annotations drawn on the map: skips hidden types (view-only), draws each part of a
+   joined feature (e.g. a gene across the origin), and carries `type` so "Show translation" can
+   find the annotated CDSs (it looked for a.type but the old mapping never passed it on). */
+function _clBaseAnnotations() {
+  var out = [];
+  (_cl.parsed.annotations || []).forEach(function(a) {
+    var t = a.type || 'misc_feature';
+    if (_cl.hiddenTypes && _cl.hiddenTypes[t]) return;
+    var dir = a.direction || 1, col = a.color || '#95A5A6';
+    if (a.parts && a.parts.length > 1) {
+      a.parts.forEach(function(pt) { out.push({ name: a.name, start: pt[0], end: pt[1], direction: dir, color: col }); });
+    } else {
+      out.push({ name: a.name, type: t, start: a.start, end: a.end, direction: dir, color: col });
+    }
+  });
+  return out;
+}
+
 function _clRenderSeqViz() {
   if (!_cl.parsed || !_cl.seqvizReady) return;
   if (typeof window.seqviz === 'undefined') return;
 
   var el = document.getElementById('cl-seqviz-mount');
   if (!el) return;
+  if (typeof _clReTipHide === 'function') _clReTipHide();
   el.innerHTML = '';
 
-  var annotations = (_cl.parsed.annotations || []).map(function(a) {
-    return { name: a.name, start: a.start, end: a.end, direction: a.direction || 1, color: a.color || '#95A5A6' };
-  });
+  var annotations = _clBaseAnnotations();
 
   var seqLen = (_cl.parsed.seq || '').length;
   var pd = _cl.pd;
@@ -17361,15 +17465,33 @@ function _clRenderSeqViz() {
 
   // ── RE site annotations
   if (sa.re.showOnMap && sa.re.result && sa.re.result.enzymes) {
-    sa.re.result.enzymes.forEach(function(enz) {
-      enz.cut_positions.forEach(function(pos) {
-        annotations.push({
-          name: enz.name,
-          start: Math.max(0, pos - 2),
-          end: Math.min(seqLen, pos + 2),
-          direction: 1,
-          color: enz.num_cuts === 1 ? '#e74c3c' : '#f39c12',
-        });
+    // Real recognition sites (not a fake +/-2 window around the cut). Blue = the site selected in the RE tab.
+    var _reCuts = {};
+    sa.re.result.enzymes.forEach(function(e) { _reCuts[e.name] = e.num_cuts; });
+    (sa.re.result.sites || []).forEach(function(st, si) {
+      var nc = _reCuts[st.enzyme] || 0;
+      // same filters as the RE list, so the map and the list always agree
+      if (sa.re.siteFilter && st.enzyme !== sa.re.siteFilter) return;
+      if (sa.re.filterCuts === '1' && nc !== 1) return;
+      if (sa.re.filterCuts === '2+' && nc < 2) return;
+      var col = si === sa.re.selected ? '#2c7be5' : (nc === 1 ? '#e74c3c' : nc === 2 ? '#f39c12' : '#8a7f72');
+      var dir = st.strand === '-' ? -1 : 1;
+      var nm = st.enzyme + (st.strand === '-' ? ' (\u2190)' : '');
+      if (st.end <= seqLen) {
+        annotations.push({ name: nm, start: st.start, end: st.end, direction: dir, color: col, id: 're-site-' + si });
+      } else {  // site wraps the origin of a circular sequence
+        annotations.push({ name: nm, start: st.start, end: seqLen, direction: dir, color: col, id: 're-site-' + si });
+        annotations.push({ name: nm, start: 0, end: st.end - seqLen, direction: dir, color: col, id: 're-site-' + si });
+      }
+    });
+  }
+
+  // ── Auto-annotate suggestions currently ticked (preview)
+  if (sa.auto.showOnMap && sa.auto.result && sa.auto.result.features) {
+    sa.auto.result.features.forEach(function(f, i) {
+      if (!sa.auto.selected[i] || f._added) return;
+      (f.parts && f.parts.length > 1 ? f.parts : [[f.start, f.end]]).forEach(function(pt) {
+        annotations.push({ name: '\u2728 ' + f.name, start: pt[0], end: pt[1], direction: f.direction, color: '#9b59b6' });
       });
     });
   }
@@ -17429,7 +17551,8 @@ function _clRenderSeqViz() {
         var aType = (a.type || '').toLowerCase();
         var aName = (a.name || '').toLowerCase();
         if (aType === 'cds' || aType === 'gene' || aName.indexOf('orf') === 0) {
-          translations.push({ start: a.start, end: a.end, direction: a.direction || 1 });
+          var tkey = a.start + ':' + a.end + ':' + (a.direction || 1);   // a gene and its CDS usually share coordinates
+          if (!translations.some(function(t0) { return t0._k === tkey; })) translations.push({ start: a.start, end: a.end, direction: a.direction || 1, _k: tkey });
         }
       });
       // If no CDS annotations found, show from ORF finder results
@@ -17747,11 +17870,12 @@ function _clFreshSlot(type, id, parsed) {
     sa: {
       expanded: false, mode: 'orfs',
       orfs: { minLen: 100, result: null, loading: false, showOnMap: true, expandedOrf: null, hiddenOrfs: {} },
-      re: { enzymes: '', result: null, loading: false, showOnMap: true, filterCuts: 'all' },
+      re: { enzymes: '', result: null, loading: false, showOnMap: true, filterCuts: 'all', view: 'enzyme', selected: null, siteFilter: '' },
       tools: { input: '', result: null, lastOp: '' },
       digest: { enzymes: '', result: null, loading: false },
       blast: { seq: '', program: 'blastn', database: 'nt', maxHits: 10, result: null, loading: false, expandedHit: null },
       scan: { result: null, loading: false, showOnMap: true, filterCat: 'all' },
+    auto: { result: null, loading: false, showOnMap: true, minIdentity: 0.9, includeShort: false, useBundled: true, useMine: true, selected: {}, error: null },
     },
     ipcr: { expanded: false, primer1: '', primer2: '', name1: 'Primer 1', name2: 'Primer 2', result: null, loading: false, maxMm: 2 },
     ad: {
@@ -17977,8 +18101,10 @@ function _seqVizFP() {
   }
   // ORFs / RE sites on map
   if (_cl.sa.orfs.showOnMap && _cl.sa.orfs.result) parts.push('orfs');
-  if (_cl.sa.re.showOnMap && _cl.sa.re.result) parts.push('re');
+  if (_cl.sa.re.showOnMap && _cl.sa.re.result) parts.push('re:' + _cl.sa.re.selected + ':' + _cl.sa.re.siteFilter + ':' + _cl.sa.re.filterCuts + ':' + (_cl.sa.re.result.sites || []).length);
   if (_cl.sa.scan.showOnMap && _cl.sa.scan.result) parts.push('scan');
+  parts.push('ht:' + Object.keys(_cl.hiddenTypes || {}).filter(function(k) { return _cl.hiddenTypes[k]; }).sort().join(','));
+  if (_cl.sa.auto.showOnMap && _cl.sa.auto.result) parts.push('auto:' + Object.keys(_cl.sa.auto.selected).filter(function(k) { return _cl.sa.auto.selected[k]; }).join(','));
   // Search highlights
   if (_cl.search.results && _cl.search.results.length > 0) parts.push('srch:' + _cl.search.activeIdx);
   // Product preview
@@ -18213,6 +18339,7 @@ function _clRenderViewerTab() {
     }
     // ── Features / Annotations editor (collapsible)
     var anns = _cl.parsed.annotations || [];
+    _clCdsEnsure();
     h += '<div style="border-bottom:1px solid #e8e2d8;">';
     h += '<div onclick="_clToggleFeatures()" style="display:flex;align-items:center;justify-content:space-between;padding:.35rem .8rem;cursor:pointer;background:#faf8f4;user-select:none;" onmouseover="this.style.background=\x27#f0ebe3\x27" onmouseout="this.style.background=\x27#faf8f4\x27">';
     h += '<div style="display:flex;align-items:center;gap:.5rem;">';
@@ -18220,10 +18347,12 @@ function _clRenderViewerTab() {
     if (_cl.featuresDirty) {
       h += '<span style="font-size:.62rem;color:#c0392b;font-weight:600;">\u2022 unsaved</span>';
     }
+    h += _clCdsSummary();
     h += '</div>';
     h += '<span style="font-size:.7rem;color:#8a7f72;transition:transform .2s;display:inline-block;transform:rotate(' + (_cl.featuresOpen ? '180' : '0') + 'deg);">\u25bc</span>';
     h += '</div>';
     if (_cl.featuresOpen) {
+      h += _clFeatTypeBar(anns);
       h += '<div style="max-height:280px;overflow-y:auto;">';
       h += '<table style="width:100%;border-collapse:collapse;font-size:.76rem;"><thead><tr style="background:#faf8f4;">';
       h += '<th style="text-align:left;padding:.25rem .5rem;font-size:.64rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600;width:22px;"></th>';
@@ -18234,17 +18363,18 @@ function _clRenderViewerTab() {
       h += '<th style="text-align:center;padding:.25rem .3rem;font-size:.64rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600;width:50px;"></th>';
       h += '</tr></thead><tbody>';
       anns.forEach(function(a, i) {
-        h += '<tr style="border-bottom:1px solid #f0ebe3;" onmouseover="this.style.background=\x27#f5f1eb\x27" onmouseout="this.style.background=\x27transparent\x27">';
+        h += '<tr style="border-bottom:1px solid #f0ebe3;' + (_cl.hiddenTypes[a.type || 'misc_feature'] ? 'opacity:.45;' : '') + '" onmouseover="this.style.background=\x27#f5f1eb\x27" onmouseout="this.style.background=\x27transparent\x27">';
         h += '<td style="padding:.2rem .3rem;text-align:center;"><input type="color" value="' + esc(a.color || '#95A5A6') + '" onchange="_clFeatColor(' + i + ',this.value)" style="width:18px;height:18px;border:1px solid #d5cec0;border-radius:3px;padding:0;cursor:pointer;background:none;" title="Change color" /></td>';
-        h += '<td style="padding:.2rem .5rem;color:#4a4139;">' + esc(a.name) + '</td>';
+        h += '<td style="padding:.2rem .5rem;color:#4a4139;">' + esc(a.name) + (a.type === 'CDS' ? _clCdsBadge(i) : '') + '</td>';
         h += '<td style="padding:.2rem .5rem;color:#8a7f72;font-family:\'SF Mono\',Monaco,Consolas,monospace;font-size:.7rem;">' + esc(a.type) + '</td>';
-        h += '<td style="padding:.2rem .5rem;color:#8a7f72;font-family:\'SF Mono\',Monaco,Consolas,monospace;font-size:.7rem;">' + a.start + '..' + a.end + '</td>';
+        h += '<td style="padding:.2rem .5rem;color:#8a7f72;font-family:\'SF Mono\',Monaco,Consolas,monospace;font-size:.7rem;">' + _clFeatLoc(a) + '</td>';
         h += '<td style="padding:.2rem .5rem;color:#8a7f72;cursor:pointer;" onclick="_clFeatDir(' + i + ')" title="Toggle direction">' + (a.direction === 1 ? '\u2192' : '\u2190') + '</td>';
         h += '<td style="padding:.2rem .3rem;text-align:center;">';
         h += '<button onclick="_clFeatEdit(' + i + ')" style="padding:0 .3rem;font-size:.68rem;color:#4a4139;border:none;background:none;cursor:pointer;" title="Edit">\u270f\ufe0f</button>';
         h += '<button onclick="_clFeatRemove(' + i + ')" style="padding:0 .3rem;font-size:.68rem;color:#c0392b;border:none;background:none;cursor:pointer;" title="Remove">\u2715</button>';
         h += '</td>';
         h += '</tr>';
+        if (a.type === 'CDS') h += _clCdsDetailRow(i);
       });
       h += '</tbody></table></div>';
       // Action bar
@@ -19560,6 +19690,7 @@ function _clRenderSAPanel() {
     { key: 'restriction', label: 'RE Sites', icon: '\u2702\ufe0f' },
     { key: 'digest', label: 'Digest', icon: '\ud83e\uddea' },
     { key: 'scan', label: 'Scan', icon: '\ud83d\udd2c' },
+    { key: 'auto', label: 'Annotate', icon: '\u2728' },
     { key: 'blast', label: 'BLAST', icon: '\ud83c\udf10' },
     { key: 'tools', label: 'Tools', icon: '\ud83d\udd27' },
   ];
@@ -19574,6 +19705,7 @@ function _clRenderSAPanel() {
   else if (sa.mode === 'restriction') { h += _clRenderRETab(); }
   else if (sa.mode === 'digest') { h += _clRenderDigestTab(); }
   else if (sa.mode === 'scan') { h += _clRenderScanTab(); }
+  else if (sa.mode === 'auto') { h += _clRenderAutoTab(); }
   else if (sa.mode === 'blast') { h += _clRenderBlastTab(); }
   else if (sa.mode === 'tools') { h += _clRenderToolsTab(); }
   h += '</div>';
@@ -19658,7 +19790,7 @@ function _clRenderRETab() {
   h += '<div style="display:flex;gap:.5rem;align-items:center;margin-bottom:.7rem;flex-wrap:wrap;">';
   h += '<button onclick="_saReRun()" style="padding:.45rem 1rem;font-size:.82rem;font-weight:600;background:#5b7a5e;color:#fff;border:none;border-radius:5px;cursor:pointer;' + (re.loading ? 'opacity:.6;pointer-events:none;' : '') + '">' + (re.loading ? '\u23f3 Analyzing\u2026' : '\u2702\ufe0f Analyze') + '</button>';
   if (re.result) {
-    h += '<label style="display:flex;align-items:center;gap:.3rem;font-size:.75rem;color:#8a7f72;cursor:pointer;"><input type="checkbox" ' + (re.showOnMap ? 'checked' : '') + ' onchange="_saReToggleMap()" /> Show on map</label>';
+    h += '<label style="display:flex;align-items:center;gap:.3rem;font-size:.75rem;color:#8a7f72;cursor:pointer;"><input type="checkbox" ' + (re.showOnMap ? 'checked' : '') + ' onchange="_saReToggleMap()" /> Show on map <span style="color:#a89f8f">\u00b7 hover a site for its cut details</span></label>';
     // Filter
     h += '<div style="display:flex;border:1px solid #d5cec0;border-radius:4px;overflow:hidden;margin-left:auto;">';
     ['all', '1', '2+'].forEach(function(f) {
@@ -19674,12 +19806,24 @@ function _clRenderRETab() {
     var r = re.result;
     h += '<div style="font-size:.78rem;color:#8a7f72;margin-bottom:.5rem;">' + r.total_cutters + ' enzymes cut \u00b7 ' + r.single_cutters + ' single cutters \u00b7 ' + r.non_cutters + ' non-cutters</div>';
 
+    if (r.unknown && r.unknown.length) {
+      h += '<div style="font-size:.74rem;color:#7a4a10;background:#faf1de;border:1px solid #d5b070;border-radius:4px;padding:.3rem .5rem;margin-bottom:.5rem;">Not recognised (skipped): ' + r.unknown.map(esc).join(', ') + '</div>';
+    }
+    h += '<div style="display:flex;gap:.4rem;align-items:center;margin-bottom:.5rem;flex-wrap:wrap;">';
+    h += '<div style="display:flex;border:1px solid #d5cec0;border-radius:4px;overflow:hidden;">';
+    [['enzyme', 'By enzyme'], ['sites', 'All sites']].forEach(function(v) {
+      var act = re.view === v[0];
+      h += '<button onclick="_saReSetView(\x27' + v[0] + '\x27)" style="padding:.25rem .6rem;font-size:.7rem;border:none;cursor:pointer;' + (act ? 'background:#5b7a5e;color:#fff;' : 'background:#faf8f4;color:#4a4139;') + '">' + v[1] + '</button>';
+    });
+    h += '</div>';
+    if (re.siteFilter) h += '<span style="font-size:.72rem;background:#eef3ee;border:1px solid #c9d6c9;border-radius:10px;padding:.1rem .5rem;color:#4a4139;">' + esc(re.siteFilter) + ' <a href="javascript:void(0)" onclick="_saReFocusEnzyme(\x27\x27)" style="color:#8a7f72;text-decoration:none;">\u00d7</a></span>';
+    h += '</div>';
     var enzymes = r.enzymes || [];
     // Apply filter
     if (re.filterCuts === '1') enzymes = enzymes.filter(function(e) { return e.num_cuts === 1; });
     else if (re.filterCuts === '2+') enzymes = enzymes.filter(function(e) { return e.num_cuts >= 2; });
 
-    if (enzymes.length > 0) {
+    if (re.view !== 'sites' && enzymes.length > 0) {
       h += '<div style="max-height:280px;overflow-y:auto;border:1px solid #e8e2d8;border-radius:5px;">';
       h += '<table style="width:100%;border-collapse:collapse;font-size:.76rem;">';
       h += '<thead><tr style="background:#faf8f4;position:sticky;top:0;">';
@@ -19690,7 +19834,7 @@ function _clRenderRETab() {
       h += '</tr></thead><tbody>';
       enzymes.forEach(function(e) {
         var cutColor = e.num_cuts === 1 ? '#e74c3c' : e.num_cuts === 2 ? '#f39c12' : '#8a7f72';
-        h += '<tr style="border-bottom:1px solid #f0ebe3;">';
+        h += '<tr style="border-bottom:1px solid #f0ebe3;cursor:pointer;" title="Show this enzyme\'s sites" onclick="_saReFocusEnzyme(\x27' + esc(e.name) + '\x27)">';
         h += '<td style="padding:.25rem .5rem;font-weight:500;color:#4a4139;">' + esc(e.name) + '</td>';
         h += '<td style="padding:.25rem .5rem;font-family:\'SF Mono\',Monaco,Consolas,monospace;font-size:.7rem;color:#8a7f72;">' + esc(e.site) + '</td>';
         h += '<td style="padding:.25rem .5rem;text-align:center;font-weight:600;color:' + cutColor + ';">' + e.num_cuts + '</td>';
@@ -19699,9 +19843,388 @@ function _clRenderRETab() {
       });
       h += '</tbody></table></div>';
     }
+    if (re.view === 'sites') h += _clReSitesList(r, re);
   }
   return h;
 }
+
+/* All-sites list (sorted by position) + selected-site viewer. */
+function _clReSitesList(r, re) {
+  var enzByName = {}; (r.enzymes || []).forEach(function(e) { enzByName[e.name] = e; });
+  var L = r.seq_length || 0, h = '';
+  var rows = [];
+  (r.sites || []).forEach(function(st, gi) {
+    var e = enzByName[st.enzyme]; if (!e) return;
+    if (re.siteFilter && st.enzyme !== re.siteFilter) return;
+    if (re.filterCuts === '1' && e.num_cuts !== 1) return;
+    if (re.filterCuts === '2+' && e.num_cuts < 2) return;
+    rows.push({ st: st, e: e, gi: gi });
+  });
+  var th = 'text-align:left;padding:.3rem .5rem;font-size:.64rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600;';
+  var mono = 'font-family:\'SF Mono\',Monaco,Consolas,monospace;font-size:.7rem;';
+  function wrapPos(p) { return L ? ((p - 1) % L) + 1 : p; }
+  if (!rows.length) return '<div style="font-size:.78rem;color:#8a7f72;">No sites match.</div>';
+  h += '<div style="max-height:300px;overflow-y:auto;border:1px solid #e8e2d8;border-radius:5px;">';
+  h += '<table style="width:100%;border-collapse:collapse;font-size:.76rem;"><thead><tr style="background:#faf8f4;position:sticky;top:0;">';
+  h += '<th style="' + th + '">Enzyme</th><th style="' + th + '">Recognition</th><th style="' + th + '">Position</th><th style="' + th + '">Cuts after (top / bottom)</th><th style="' + th + '">Ends</th></tr></thead><tbody>';
+  rows.forEach(function(x) {
+    var st = x.st, e = x.e, sel = re.selected === x.gi;
+    var cc = e.num_cuts === 1 ? '#e74c3c' : e.num_cuts === 2 ? '#f39c12' : '#8a7f72';
+    var recSeq = (_cl.parsed && _cl.parsed.seq) ? (function() {
+      var s = _cl.parsed.seq.toUpperCase(), out = '';
+      for (var i = st.start; i < st.end; i++) out += s[((i % s.length) + s.length) % s.length];
+      return out; })() : e.site;
+    var top = st.cut_top === null ? '\u2014' : (st.cut_top === 0 && L ? L : st.cut_top);
+    var bot = st.cut_bottom === null ? '\u2014' : (st.cut_bottom === 0 && L ? L : st.cut_bottom);
+    var ends = e.cuts_twice ? 'cuts twice' : (e.overhang === 'blunt' ? 'blunt' : e.overhang + ' ' + (e.overhang_seq || ''));
+    h += '<tr onclick="_saReSelectSite(' + x.gi + ')" style="cursor:pointer;border-bottom:1px solid #f0ebe3;' + (sel ? 'background:#eaf2fd;' : '') + '">';
+    h += '<td style="padding:.25rem .5rem;font-weight:600;color:' + cc + ';">' + esc(st.enzyme) + '</td>';
+    h += '<td style="padding:.25rem .5rem;' + mono + 'color:#4a4139;">' + esc(recSeq) + ' <span style="color:#8a7f72;">' + (st.strand === '-' ? '\u2190' : '\u2192') + '</span></td>';
+    h += '<td style="padding:.25rem .5rem;' + mono + 'color:#8a7f72;">' + (st.start + 1) + '\u2013' + wrapPos(st.end) + (st.wraps ? ' \u21bb' : '') + '</td>';
+    h += '<td style="padding:.25rem .5rem;' + mono + 'color:#8a7f72;">' + top + ' / ' + bot + '</td>';
+    h += '<td style="padding:.25rem .5rem;font-size:.7rem;color:#8a7f72;">' + esc(ends) + '</td></tr>';
+  });
+  h += '</tbody></table></div>';
+  if (re.selected !== null && r.sites && r.sites[re.selected]) h += _clReSiteViewer(r.sites[re.selected], enzByName[r.sites[re.selected].enzyme]);
+  return h;
+}
+
+/* Two-strand view of one site: recognition shaded, red bar = where each strand is cut.
+   Shared by the click-to-select viewer in the RE tab and the hover tooltip on the map. */
+function _clReStrandsHTML(st, pad) {
+  if (!_cl.parsed || !_cl.parsed.seq) return '';
+  var seq = _cl.parsed.seq.toUpperCase(), L = seq.length;
+  var circ = (_cl.parsed.topology || '').toLowerCase() === 'circular';
+  var from = st.start - pad, to = st.end + pad;
+  var comp = { A: 'T', T: 'A', G: 'C', C: 'G' };
+  function base(i) { if (circ) return seq[((i % L) + L) % L]; return (i >= 0 && i < L) ? seq[i] : ''; }
+  function unwrap(c) {  // bring a 0..L boundary next to the window
+    if (c === null || c === undefined) return null;
+    if (!circ) return c;
+    var mid = (from + to) / 2;
+    return c + L * Math.round((mid - c) / L);
+  }
+  var ct = unwrap(st.cut_top), cb = unwrap(st.cut_bottom);
+  var cell = 'display:inline-block;width:1.05ch;text-align:center;';
+  var topH = '', botH = '';
+  for (var i = from; i < to; i++) {
+    var b = base(i); if (!b) continue;
+    var bg = (i >= st.start && i < st.end) ? 'background:#fde9b8;' : '';
+    topH += '<span style="' + cell + bg + (ct === i ? 'border-left:2px solid #e74c3c;margin-left:-2px;' : '') + '">' + b + '</span>';
+    botH += '<span style="' + cell + bg + (cb === i ? 'border-left:2px solid #e74c3c;margin-left:-2px;' : '') + '">' + (comp[b] || 'N') + '</span>';
+  }
+  var lab = 'color:#8a7f72;font-size:.7rem;';
+  return '<div style="overflow-x:auto;font-family:\'SF Mono\',Monaco,Consolas,monospace;font-size:.85rem;line-height:1.35;white-space:nowrap;">' +
+    '<div><span style="' + lab + '">5\u2032 </span>' + topH + '<span style="' + lab + '"> 3\u2032</span></div>' +
+    '<div><span style="' + lab + '">3\u2032 </span>' + botH + '<span style="' + lab + '"> 5\u2032</span></div></div>';
+}
+
+/* One-line summary: where the site is, where each strand is cut, what the ends look like. */
+function _clReCaption(st, enz) {
+  var L = (_cl.parsed && _cl.parsed.seq) ? _cl.parsed.seq.length : 0;
+  var topAfter = st.cut_top === null ? null : (st.cut_top === 0 ? L : st.cut_top);
+  var botAfter = st.cut_bottom === null ? null : (st.cut_bottom === 0 ? L : st.cut_bottom);
+  var h = 'Recognition <b>' + (st.start + 1) + '\u2013' + (L ? ((st.end - 1) % L) + 1 : st.end) + '</b> (' + (st.strand === '-' ? 'reverse strand' : 'forward strand') + ')';
+  if (topAfter !== null) h += ' \u00b7 cuts after <b>' + topAfter + '</b> (top) / <b>' + botAfter + '</b> (bottom)';
+  else h += ' \u00b7 cuts twice \u2014 exact positions not computed';
+  h += ' \u00b7 ' + (enz.overhang === 'blunt' ? 'blunt ends' : enz.overhang + ' overhang ' + esc(enz.overhang_seq || ''));
+  if (enz.type2s) h += ' \u00b7 cuts outside its recognition site (Type IIS)';
+  return h;
+}
+
+function _clReSiteViewer(st, enz) {
+  if (!_cl.parsed || !_cl.parsed.seq || !enz) return '';
+  var h = '<div style="margin-top:.7rem;border:1px solid #cfe0f7;background:#f7fafe;border-radius:6px;padding:.6rem .7rem;">';
+  h += '<div style="font-size:.8rem;font-weight:600;color:#2c3e50;margin-bottom:.35rem;">' + esc(enz.name) + ' <span style="font-weight:400;color:#8a7f72;">' + esc(enz.elucidate || enz.site) + '</span></div>';
+  h += _clReStrandsHTML(st, 14);
+  h += '<div style="font-size:.72rem;color:#8a7f72;margin-top:.4rem;line-height:1.5;">' + _clReCaption(st, enz) + '</div></div>';
+  return h;
+}
+
+/* ── Hover tooltip over an RE site on the map (Benchling-style) ────────────
+   Map annotations carry id="re-site-<index into result.sites>", so the hovered
+   SVG shape tells us exactly which site it is. One floating element, moved with
+   the cursor, never intercepts the mouse. */
+var _clReTipEl = null;
+function _clReTipShow(idx, ev) {
+  var r = _cl.sa.re.result;
+  if (!r || !r.sites || !r.sites[idx]) return;
+  var st = r.sites[idx], enz = null;
+  (r.enzymes || []).forEach(function(e) { if (e.name === st.enzyme) enz = e; });
+  if (!enz) return;
+  if (!_clReTipEl) {
+    _clReTipEl = document.createElement('div');
+    _clReTipEl.id = 'cl-re-tip';
+    _clReTipEl.style.cssText = 'position:fixed;z-index:3000;pointer-events:none;display:none;background:#fff;border:1px solid #cfd8e3;border-radius:7px;box-shadow:0 6px 22px rgba(40,50,60,.22);padding:.55rem .7rem;max-width:400px;';
+    document.body.appendChild(_clReTipEl);
+  }
+  var cuts = enz.num_cuts === 1 ? 'unique cutter' : enz.num_cuts + ' sites in this sequence';
+  _clReTipEl.innerHTML =
+    '<div style="display:flex;justify-content:space-between;gap:1rem;align-items:baseline;margin-bottom:.2rem;"><b style="font-size:.88rem;color:#2c3e50;">' + esc(enz.name) + '</b><span style="font-size:.7rem;color:#8a7f72;">' + esc(cuts) + '</span></div>' +
+    '<div style="font-size:.74rem;color:#4a4139;margin-bottom:.35rem;font-family:ui-monospace,Menlo,Consolas,monospace;">' + esc(enz.elucidate || enz.site) + '</div>' +
+    _clReStrandsHTML(st, 7) +
+    '<div style="font-size:.7rem;color:#8a7f72;margin-top:.35rem;line-height:1.5;">' + _clReCaption(st, enz) + '</div>';
+  _clReTipEl.style.display = 'block';
+  _clReTipMove(ev);
+}
+function _clReTipMove(ev) {
+  var el = _clReTipEl;
+  if (!el || el.style.display === 'none') return;
+  var gap = 14, w = el.offsetWidth, h = el.offsetHeight;
+  var x = ev.clientX + gap, y = ev.clientY + gap;
+  if (x + w > window.innerWidth - 8) x = Math.max(8, ev.clientX - w - gap);   // flip left of the cursor
+  if (y + h > window.innerHeight - 8) y = Math.max(8, ev.clientY - h - gap);  // flip above it
+  el.style.left = x + 'px'; el.style.top = y + 'px';
+}
+function _clReTipHide() { if (_clReTipEl) _clReTipEl.style.display = 'none'; }
+
+if (!window._clReTipWired) {
+  window._clReTipWired = true;
+  document.addEventListener('mouseover', function(e) {
+    var t = e.target && e.target.closest ? e.target.closest('#cl-seqviz-mount [id^="re-site-"]') : null;
+    if (!t) { _clReTipHide(); return; }
+    // SeqViz adds a plain <title> (just the enzyme name) - drop it so the browser's own tooltip doesn't fight ours
+    var mount = document.getElementById('cl-seqviz-mount');
+    if (mount) mount.querySelectorAll('title').forEach(function(ti) { if (ti.parentNode && ti.parentNode.id === t.id || ti.parentNode === t.parentNode) ti.textContent = ''; });
+    _clReTipShow(parseInt(t.id.slice(8), 10), e);
+  });
+  document.addEventListener('mousemove', function(e) { _clReTipMove(e); });
+  document.addEventListener('mouseleave', _clReTipHide);
+}
+/* ══════════════════════════════════════════════════════════════════════════
+   ANNOTATION TOOLS: hide/remove by type, CDS sanity checks, auto-annotate
+   ══════════════════════════════════════════════════════════════════════════ */
+
+function _clFeatLoc(a) {
+  if (a.parts && a.parts.length > 1) return 'join(' + a.parts.map(function(pt) { return pt[0] + '..' + pt[1]; }).join(', ') + ')';
+  return a.start + '..' + a.end;
+}
+
+/* ── hide (view-only) / remove (edit) by feature type ──────────────────── */
+function _clTypeLabel(t) { return t === 'primer_bind' ? 'primers' : t; }
+
+function _clFeatTypeBar(anns) {
+  var counts = {};
+  anns.forEach(function(a) { var t = a.type || 'misc_feature'; counts[t] = (counts[t] || 0) + 1; });
+  var types = Object.keys(counts).sort(function(x, y) { return counts[y] - counts[x]; });
+  _cl._typeList = types;
+  var anyHidden = types.some(function(t) { return _cl.hiddenTypes[t]; });
+  if (types.length < 2 && !anyHidden) return '';
+  var h = '<div style="display:flex;gap:.3rem;flex-wrap:wrap;align-items:center;padding:.4rem .6rem;border-top:1px solid #f0ebe3;background:#fff;">';
+  h += '<span style="font-size:.64rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600;margin-right:.2rem;">Show</span>';
+  types.forEach(function(t, i) {
+    var hid = !!_cl.hiddenTypes[t];
+    h += '<span onclick="_clToggleType(' + i + ')" title="' + esc(t) + (hid ? ' \u2014 hidden on the map, click to show' : ' \u2014 click to hide on the map') + '" ' +
+         'style="font-size:.7rem;padding:.12rem .55rem;border-radius:999px;cursor:pointer;user-select:none;border:1px solid ' + (hid ? '#d5cec0' : '#5b7a5e') + ';background:' + (hid ? '#faf8f4' : '#eef3ee') + ';color:' + (hid ? '#a89f8f' : '#3f5a42') + ';' + (hid ? 'text-decoration:line-through;' : '') + '">' +
+         esc(_clTypeLabel(t)) + ' <small style="opacity:.7">' + counts[t] + '</small></span>';
+  });
+  if (anyHidden) h += '<span onclick="_clShowAllTypes()" style="font-size:.68rem;color:#8a7f72;cursor:pointer;text-decoration:underline;">show all</span>';
+  h += '<select onchange="_clRemoveType(this.value);this.selectedIndex=0" title="Removes the features from the list; nothing is written until you press Save, and Revert undoes it" style="margin-left:auto;font-size:.7rem;padding:.12rem .3rem;border:1px solid #d5cec0;border-radius:4px;color:#c0392b;background:#fff;">';
+  h += '<option value="">Remove all of a type\u2026</option>';
+  types.forEach(function(t, i) { h += '<option value="' + i + '">' + esc(_clTypeLabel(t)) + ' (' + counts[t] + ')</option>'; });
+  h += '</select></div>';
+  return h;
+}
+
+function _clToggleType(i) {
+  var t = (_cl._typeList || [])[i];
+  if (t === undefined) return;
+  _cl.hiddenTypes[t] = !_cl.hiddenTypes[t];
+  _clRender();
+  setTimeout(function() { _clRenderSeqViz(); }, 50);
+}
+function _clShowAllTypes() { _cl.hiddenTypes = {}; _clRender(); setTimeout(function() { _clRenderSeqViz(); }, 50); }
+
+function _clRemoveType(i) {
+  if (i === '' || !_cl.parsed) return;
+  var t = (_cl._typeList || [])[parseInt(i, 10)];
+  if (t === undefined) return;
+  var n = (_cl.parsed.annotations || []).filter(function(a) { return (a.type || 'misc_feature') === t; }).length;
+  if (!n || !confirm('Remove all ' + n + ' "' + _clTypeLabel(t) + '" feature' + (n > 1 ? 's' : '') + ' from this sequence?\n\nNothing is written to the .gb file until you press Save, and Revert undoes this.')) return;
+  _cl.parsed.annotations = _cl.parsed.annotations.filter(function(a) { return (a.type || 'misc_feature') !== t; });
+  delete _cl.hiddenTypes[t];
+  _cl.featuresDirty = true;
+  toast('Removed ' + n + ' ' + _clTypeLabel(t) + ' feature' + (n > 1 ? 's' : '') + ' (unsaved)');
+  _clRender();
+  setTimeout(function() { _clRenderSeqViz(); }, 50);
+}
+
+/* ── CDS sanity checks (frame, start codon, internal stops) ─────────────── */
+function _clCdsSig() {
+  var a = (_cl.parsed && _cl.parsed.annotations) || [];
+  var parts = [(_cl.parsed.seq || '').length, _cl.parsed.topology];
+  a.forEach(function(x, i) {
+    if (x.type !== 'CDS') return;
+    var q = x.qualifiers || {};
+    parts.push(i + ':' + x.start + '-' + x.end + ':' + x.direction + ':' + (x.parts ? JSON.stringify(x.parts) : '') + ':' + (q.codon_start || '') + ':' + (q.transl_table || ''));
+  });
+  return parts.join('|');
+}
+
+function _clCdsEnsure() {
+  if (!_cl.parsed || !_cl.parsed.seq) return;
+  var sig = _clCdsSig();
+  if (_cl.cds.sig === sig || _cl.cds.loading) return;
+  _cl.cds.sig = sig;   // set first, so a failing request can't retry on every render
+  var cds = [];
+  (_cl.parsed.annotations || []).forEach(function(a, i) {
+    if (a.type !== 'CDS') return;
+    var q = a.qualifiers || {};
+    cds.push({ index: i, name: a.name, start: a.start, end: a.end, direction: a.direction, parts: a.parts || null,
+               codon_start: q.codon_start ? parseInt(q.codon_start[0], 10) : null, transl_table: q.transl_table ? parseInt(q.transl_table[0], 10) : null });
+  });
+  if (!cds.length) { _cl.cds.byIndex = {}; return; }
+  _cl.cds.loading = true;
+  api('POST', '/api/cloning/check-cds', { seq: _cl.parsed.seq, circular: (_cl.parsed.topology || '').toLowerCase() === 'circular', annotations: cds })
+    .then(function(d) {
+      var by = {};
+      (d.results || []).forEach(function(r) { by[r.index] = r; });
+      _cl.cds.byIndex = by; _cl.cds.loading = false; _clRender();
+    })
+    .catch(function() { _cl.cds.loading = false; _cl.cds.byIndex = {}; });
+}
+
+var _CDS_SYM = { ok: '\u2713', info: '\u2139', warn: '\u26A0', error: '\u2716' };
+var _CDS_COL = { ok: '#5b7a5e', info: '#8a7f72', warn: '#c58a00', error: '#c0392b' };
+
+function _clCdsBadge(i) {
+  var r = _cl.cds.byIndex[i];
+  if (!r) return '';
+  var tip = r.checks.map(function(c) { return c.message; }).join('\n') || ('In frame, ' + (r.protein_length || '?') + ' aa');
+  return ' <span onclick="_clCdsToggle(' + i + ')" title="' + esc(tip) + '" style="cursor:pointer;color:' + _CDS_COL[r.status] + ';font-weight:700;font-size:.72rem;">' + _CDS_SYM[r.status] + '</span>';
+}
+
+function _clCdsToggle(i) { _cl.cds.open[i] = !_cl.cds.open[i]; _clRender(); }
+
+function _clCdsDetailRow(i) {
+  var r = _cl.cds.byIndex[i];
+  if (!r || !_cl.cds.open[i]) return '';
+  var h = '<tr style="background:#fbfaf7;"><td></td><td colspan="5" style="padding:.3rem .5rem .5rem;font-size:.72rem;line-height:1.55;">';
+  h += '<div style="color:#8a7f72;">' + (r.protein_length ? r.protein_length + ' aa' + (r.status === 'error' ? ' in the annotated frame' : '') : 'not translated') + '</div>';
+  r.checks.forEach(function(c) { h += '<div style="color:' + _CDS_COL[c.level] + ';">' + _CDS_SYM[c.level] + ' ' + esc(c.message) + '</div>'; });
+  if (!r.checks.length) h += '<div style="color:' + _CDS_COL.ok + ';">' + _CDS_SYM.ok + ' In frame, starts with a start codon, no internal stops.</div>';
+  if (r.hint) h += '<div style="color:#4a4139;margin-top:.2rem;"><b>Hint:</b> ' + esc(r.hint) + '</div>';
+  return h + '</td></tr>';
+}
+
+function _clCdsSummary() {
+  var ks = Object.keys(_cl.cds.byIndex || {});
+  if (!ks.length) return '';
+  var bad = 0, warn = 0;
+  ks.forEach(function(k) { var st = _cl.cds.byIndex[k].status; if (st === 'error') bad++; else if (st === 'warn') warn++; });
+  var txt = bad ? '\u2716 ' + bad + ' CDS problem' + (bad > 1 ? 's' : '') : warn ? '\u26A0 ' + warn + ' CDS warning' + (warn > 1 ? 's' : '') : '\u2713 ' + ks.length + ' CDS OK';
+  return '<span title="Frame, start codon and internal-stop checks (expand Features to see which)" style="font-size:.62rem;font-weight:600;color:' + (bad ? '#c0392b' : warn ? '#b8860b' : '#5b7a5e') + ';">' + txt + '</span>';
+}
+
+/* ── AUTO-ANNOTATE TAB ───────────────────────────────────────────────────── */
+function _saAutoOpt(key, val) { _cl.sa.auto[key] = val; }
+
+function _saAutoRun() {
+  if (!_cl.parsed) { toast('Load a sequence first', true); return; }
+  var au = _cl.sa.auto;
+  au.loading = true; au.result = null; au.error = null; au.selected = {};
+  _clRender();
+  api('POST', '/api/cloning/auto-annotate', {
+    seq: _cl.parsed.seq,
+    circular: (_cl.parsed.topology || '').toLowerCase() === 'circular',
+    existing: (_cl.parsed.annotations || []).map(function(a) { return { name: a.name, type: a.type, start: a.start, end: a.end, direction: a.direction }; }),
+    min_identity: au.minIdentity, include_short: au.includeShort, use_bundled: au.useBundled, use_mine: au.useMine,
+    exclude_origin: _cl.selected ? (_cl.selected.type + '_' + _cl.selected.id) : null,
+  }).then(function(data) {
+    au.loading = false; au.result = data;
+    // pre-tick what is safe to add: new, complete, not a broken CDS, and not a short exact motif (weak evidence - visible but opt-in)
+    (data.features || []).forEach(function(f, i) { au.selected[i] = !f.overlaps_existing && !f.partial && f.cds_status !== 'error' && f.source !== 'motif'; });
+    _clRender();
+    setTimeout(function() { _clRenderSeqViz(); }, 80);
+  }).catch(function(err) { au.loading = false; au.error = err.message || String(err); _clRender(); });
+}
+
+function _saAutoToggle(i) { _cl.sa.auto.selected[i] = !_cl.sa.auto.selected[i]; _clRender(); setTimeout(function() { _clRenderSeqViz(); }, 50); }
+function _saAutoSelect(mode) {
+  var au = _cl.sa.auto;
+  ((au.result || {}).features || []).forEach(function(f, i) {
+    if (f._added) { au.selected[i] = false; return; }
+    au.selected[i] = mode === 'none' ? false : mode === 'all' ? true : !f.overlaps_existing;
+  });
+  _clRender(); setTimeout(function() { _clRenderSeqViz(); }, 50);
+}
+function _saAutoToggleMap() { _cl.sa.auto.showOnMap = !_cl.sa.auto.showOnMap; _clRender(); setTimeout(function() { _clRenderSeqViz(); }, 50); }
+
+function _saAutoAdd() {
+  var au = _cl.sa.auto, feats = (au.result || {}).features || [], n = 0;
+  if (!_cl.parsed) return;
+  if (!_cl.parsed.annotations) _cl.parsed.annotations = [];
+  feats.forEach(function(f, i) {
+    if (!au.selected[i] || f._added) return;
+    var a = { name: f.name, type: f.type, color: f.color, start: f.start, end: f.end, direction: f.direction,
+              qualifiers: { note: ['Auto-annotated: ' + (Math.round(f.identity * 1000) / 10) + '% identity' + (f.origin ? ' to ' + f.origin : '') + ' (' + f.source + ')'] } };
+    if (f.parts) a.parts = f.parts;
+    _cl.parsed.annotations.push(a);
+    f._added = true; au.selected[i] = false; n++;
+  });
+  if (!n) { toast('Nothing ticked to add'); return; }
+  _cl.featuresDirty = true; _cl.featuresOpen = true;
+  toast('Added ' + n + ' feature' + (n > 1 ? 's' : '') + ' \u2014 press \u201CSave to .gb\u201D to keep them (Revert undoes it)');
+  _clRender();
+  setTimeout(function() { _clRenderSeqViz(); }, 80);
+}
+
+var _AUTO_SRC = { mine: ['\uD83E\uDDEC', 'learned from your plasmids'], bundled: ['\uD83D\uDCDA', 'common feature'], motif: ['\uD83D\uDD0E', 'short motif'] };
+
+function _clRenderAutoTab() {
+  var au = _cl.sa.auto, h = '';
+  var ck = function(key, label, on) { return '<label style="display:flex;align-items:center;gap:.3rem;font-size:.74rem;color:#4a4139;cursor:pointer;"><input type="checkbox" ' + (on ? 'checked ' : '') + 'onchange="_saAutoOpt(\x27' + key + '\x27,this.checked)" /> ' + label + '</label>'; };
+  h += '<p style="font-size:.78rem;color:#8a7f72;margin:0 0 .6rem;">Finds known features in this sequence \u2014 <b>full-length</b> matches, mismatches allowed, on both strands and across the origin \u2014 using common features plus ones learned from your own annotated plasmids. Review the suggestions, then add the ones you want.</p>';
+  h += '<div style="display:flex;gap:.8rem;align-items:center;flex-wrap:wrap;margin-bottom:.6rem;">';
+  h += '<label style="font-size:.74rem;color:#4a4139;">Min. identity <select onchange="_saAutoOpt(\x27minIdentity\x27,parseFloat(this.value))" class="cl-input" style="font-size:.74rem;padding:.15rem .3rem;border:1px solid #d5cec0;border-radius:4px;">';
+  [1, 0.95, 0.9, 0.85, 0.8].forEach(function(v) { h += '<option value="' + v + '"' + (au.minIdentity === v ? ' selected' : '') + '>' + Math.round(v * 100) + '%</option>'; });
+  h += '</select></label>';
+  h += ck('useBundled', 'Common features', au.useBundled) + ck('useMine', 'From my plasmids', au.useMine) + ck('includeShort', 'Short motifs (&lt;20 bp)', au.includeShort);
+  h += '</div>';
+  h += '<div style="display:flex;gap:.5rem;align-items:center;margin-bottom:.7rem;flex-wrap:wrap;">';
+  h += '<button onclick="_saAutoRun()" style="padding:.45rem 1rem;font-size:.82rem;font-weight:600;background:#5b7a5e;color:#fff;border:none;border-radius:5px;cursor:pointer;' + (au.loading ? 'opacity:.6;pointer-events:none;' : '') + '">' + (au.loading ? '\u23f3 Annotating\u2026' : '\u2728 Auto-annotate') + '</button>';
+  if (au.result) h += '<label style="display:flex;align-items:center;gap:.3rem;font-size:.75rem;color:#8a7f72;cursor:pointer;"><input type="checkbox" ' + (au.showOnMap ? 'checked' : '') + ' onchange="_saAutoToggleMap()" /> Preview ticked on map</label>';
+  h += '</div>';
+  if (au.error) h += '<div style="font-size:.78rem;color:#c0392b;margin-bottom:.5rem;">' + esc(au.error) + '</div>';
+  if (!au.result) return h;
+
+  var r = au.result, feats = r.features || [], lib = r.library || {};
+  var nNew = feats.filter(function(f) { return !f.overlaps_existing && !f._added; }).length;
+  h += '<div style="font-size:.76rem;color:#8a7f72;margin-bottom:.5rem;"><strong style="color:#4a4139;">' + feats.length + '</strong> suggestion' + (feats.length !== 1 ? 's' : '') + ' (' + nNew + ' new) \u00b7 library: ' + (lib.bundled || 0) + ' common, ' + (lib.mine || 0) + ' from your plasmids, ' + (lib.motif || 0) + ' motifs \u00b7 ' + r.elapsed + 's' + (r.truncated ? ' \u00b7 <span style="color:#c0392b;">stopped early (time limit)</span>' : '') + '</div>';
+  if (!feats.length) { h += '<div style="font-size:.78rem;color:#8a7f72;">Nothing found at this identity. Try a lower threshold or add more plasmids with annotated .gb files.</div>'; return h; }
+
+  var nSel = Object.keys(au.selected).filter(function(k) { return au.selected[k]; }).length;
+  h += '<div style="display:flex;gap:.5rem;align-items:center;margin-bottom:.4rem;font-size:.72rem;color:#8a7f72;">Select: <a href="javascript:void(0)" onclick="_saAutoSelect(\x27new\x27)">new</a> \u00b7 <a href="javascript:void(0)" onclick="_saAutoSelect(\x27all\x27)">all</a> \u00b7 <a href="javascript:void(0)" onclick="_saAutoSelect(\x27none\x27)">none</a>';
+  h += '<button onclick="_saAutoAdd()" style="margin-left:auto;padding:.3rem .8rem;font-size:.76rem;font-weight:600;background:' + (nSel ? '#5b7a5e' : '#b9c4b9') + ';color:#fff;border:none;border-radius:4px;cursor:pointer;">Add ' + nSel + ' selected</button></div>';
+
+  var th = 'text-align:left;padding:.25rem .4rem;font-size:.62rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600;';
+  h += '<div style="max-height:360px;overflow-y:auto;border:1px solid #e8e2d8;border-radius:5px;"><table style="width:100%;border-collapse:collapse;font-size:.76rem;"><thead><tr style="background:#faf8f4;position:sticky;top:0;">';
+  h += '<th style="' + th + 'width:20px;"></th><th style="' + th + '">Feature</th><th style="' + th + '">Position</th><th style="' + th + '">Match</th></tr></thead><tbody>';
+  feats.forEach(function(f, i) {
+    var src = _AUTO_SRC[f.source] || ['', f.source];
+    var notes = [];
+    if (f._added) notes.push('<span style="color:#5b7a5e;">\u2713 added</span>');
+    if (f.overlaps_existing) notes.push('already annotated: ' + esc(f.overlaps_existing));
+    if (f.partial) notes.push('partial (' + Math.round(f.coverage * 100) + '% of the feature)');
+    if (f.wraps) notes.push('spans the origin');
+    if (f.alternatives && f.alternatives.length) notes.push('also: ' + f.alternatives.map(esc).join(', '));
+    if (f.source === 'mine' && f.seen_in > 1) notes.push('in ' + f.seen_in + ' of your plasmids');
+    var cds = '';
+    if (f.cds_status && f.cds_status !== 'ok') cds = ' <span title="' + esc((f.cds_messages || []).join('\n')) + '" style="color:' + _CDS_COL[f.cds_status] + ';font-weight:700;">' + _CDS_SYM[f.cds_status] + '</span>';
+    h += '<tr style="border-bottom:1px solid #f0ebe3;' + (f._added ? 'opacity:.5;' : '') + '">';
+    h += '<td style="padding:.25rem .4rem;"><input type="checkbox" ' + (au.selected[i] ? 'checked ' : '') + (f._added ? 'disabled ' : '') + 'onchange="_saAutoToggle(' + i + ')" /></td>';
+    h += '<td style="padding:.25rem .4rem;color:#4a4139;"><span style="display:inline-block;width:.6rem;height:.6rem;border-radius:2px;background:' + esc(f.color) + ';margin-right:.35rem;"></span><b>' + esc(f.name) + '</b>' + cds + ' <span title="' + esc(src[1]) + '">' + src[0] + '</span>';
+    h += '<div style="font-size:.66rem;color:#8a7f72;">' + esc(f.type) + (notes.length ? ' \u00b7 ' + notes.join(' \u00b7 ') : '') + '</div></td>';
+    h += '<td style="padding:.25rem .4rem;color:#8a7f72;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.7rem;white-space:nowrap;">' + (f.wraps ? (f.wrap_start + 1) + '\u2192' + f.wrap_end : (f.start + 1) + '..' + f.end) + ' ' + (f.direction === 1 ? '\u2192' : '\u2190') + '</td>';
+    h += '<td style="padding:.25rem .4rem;white-space:nowrap;color:' + (f.identity >= 0.999 ? '#5b7a5e' : '#8a7f72') + ';">' + (Math.round(f.identity * 1000) / 10) + '%' + (f.mismatches ? ' <span style="font-size:.66rem;">(' + f.mismatches + ' mm)</span>' : '') + '</td></tr>';
+  });
+  h += '</tbody></table></div>';
+  return h;
+}
+
+function _saReSetView(v) { _cl.sa.re.view = v; _clRender(); }
+function _saReFocusEnzyme(name) { var re = _cl.sa.re; re.siteFilter = name || ''; re.selected = null; if (name) re.view = 'sites'; _clRender(); setTimeout(function() { _clRenderSeqViz(); }, 50); }
+function _saReSelectSite(idx) { var re = _cl.sa.re; re.selected = (re.selected === idx) ? null : idx; _clRender(); setTimeout(function() { _clRenderSeqViz(); }, 50); }
 
 /* ── DIGEST SIMULATOR TAB ──────────────────────────────────── */
 function _clRenderDigestTab() {
@@ -20977,6 +21500,19 @@ function _clFeatModalSave() {
   if (start >= end) { toast('Start must be less than end', true); return; }
 
   var feat = { name: name, type: type, color: color, start: start, end: end, direction: direction };
+  if (_cl.editFeature !== 'new') {
+    // keep everything else the feature carries (qualifiers, joined parts); if it was moved, the old
+    // join and the stored translation no longer describe it
+    var old = _cl.parsed.annotations[_cl.editFeature];
+    if (old) {
+      var moved = old.start !== start || old.end !== end || old.direction !== direction;
+      feat = Object.assign({}, old, feat);
+      if (moved) {
+        delete feat.parts;
+        if (feat.qualifiers && feat.qualifiers.translation) { feat.qualifiers = Object.assign({}, feat.qualifiers); delete feat.qualifiers.translation; }
+      }
+    }
+  }
 
   if (_cl.editFeature === 'new') {
     if (!_cl.parsed.annotations) _cl.parsed.annotations = [];
@@ -26034,7 +26570,10 @@ var _dna = {
   filter: { project: '', kit_name: '', part_type: '' },
   selected: { primers: {}, plasmids: {}, gblocks: {}, kitParts: {}, parts: {} },
   boxView: null,        // currently viewed box id
-  boxAssignCell: null   // cell being assigned {row, col}
+  boxAssignCell: null,  // cell being assigned {row, col}
+  chips: { primers: {}, plasmids: {}, gblocks: {}, kitParts: {}, parts: {} },  // quick filters per tab
+  drawer: null,         // { mode: 'add'|'view', tab, id } while the side drawer is open
+  lastBox: null         // box last used in the add drawer (remembered for the session)
 };
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -26137,6 +26676,8 @@ function _dnaRenderTable() {
 // ══════════════════════════════════════════════════════════════════════════════
 
 async function renderDnaManager(el) {
+  if (!_dna._keepDrawer) _dna.drawer = null;
+  _dna._keepDrawer = false;
   /* Consume search-nav params from global search.
      dnaTable values come from the DB table names; we map them to the local
      tab-key convention (mostly identical except kit_parts → kitParts). */
@@ -26170,6 +26711,7 @@ async function renderDnaManager(el) {
   html += '<div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:1.2rem">';
   html += '<h2 style="margin:0;font-weight:600">DNA Manager</h2>';
   html += '<div style="display:flex;gap:.4rem">';
+  html += _dnaAddButton();
   html += '<button class="btn' + (_dna.groupByProject ? ' dna-btn-active' : '') + '" onclick="_dnaToggleGroup()" style="font-size:.85rem">\uD83D\uDCC1 Group by Project</button>';
   html += '<button class="btn" onclick="_dnaToggleSettings()" style="font-size:.85rem">\u2699 Settings</button>';
   html += '<button class="btn" onclick="_dnaShowImport()" style="font-size:.85rem">Import CSV / Excel</button>';
@@ -26209,6 +26751,7 @@ async function renderDnaManager(el) {
 
   // overlay (for modals)
   html += '<div id="dna-import-overlay" style="display:none"></div>';
+  html += _dnaDrawerHTML();
 
   // popover container
   if (!document.getElementById('dna-popover')) {
@@ -26282,9 +26825,11 @@ function _dnaSetTab(t) {
 }
 
 async function _dnaRefresh() {
-  await _dnaLoadAll();
+  /* renderDnaManager loads everything itself - loading here as well meant every
+     refresh fetched all the lists twice. _keepDrawer stops the re-render closing an
+     open drawer; a normal navigation into the view still starts with it closed. */
   var el = document.querySelector('.dna-manager');
-  if (el) renderDnaManager(el.parentElement || el);
+  if (el) { _dna._keepDrawer = true; await renderDnaManager(el.parentElement || el); }
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -26356,6 +26901,7 @@ function _dnaSearchBar(tab, totalCount, filteredCount) {
     html += '<span class="dna-search-clear" onclick="_dnaClearSearch(\x27' + tab + '\x27)">\u00d7</span>';
   }
   html += '</div></div></div>';
+  html += _dnaChipsRow(tab);
   return html;
 }
 
@@ -26633,6 +27179,7 @@ function _dnaActionCell(uiTable, item) {
     var cls = isPrivate ? 'dna-arch dna-arch-on' : 'dna-arch';
     html += '<span class="' + cls + '" onclick="_dnaToggleArchived(\x27' + backendTable + '\x27,' + item.id + ',' + (!isPrivate) + ')" title="' + title + '">' + icon + '</span> ';
   }
+  html += '<span class="dna-info" onclick="_dnaDrawerOpen(\x27view\x27,\x27' + uiTable + '\x27,' + item.id + ')" title="Details">\u24D8</span>';
   html += '<span class="dna-del" onclick="_dnaDeleteItem(\x27' + uiTable + '\x27,' + item.id + ')" title="Delete">\u00d7</span>';
   html += '</td>';
   return html;
@@ -26696,6 +27243,7 @@ async function _dnaStockCycle(endpoint, id, field, current) {
       }
     }
     _dnaRenderTable();
+    _dnaDrawerRender(false);
   } catch(e) { toast('Error updating stock status', true); }
 }
 
@@ -26712,7 +27260,7 @@ function _dnaStockEditRow(item, fields) {
     html += '<option value="blue"' + (val === 'blue' ? ' selected' : '') + '>\uD83D\uDD35 Not made</option>';
     html += '<option value="green"' + (val === 'green' ? ' selected' : '') + '>\uD83D\uDFE2 Have</option>';
     html += '<option value="amber"' + (val === 'amber' ? ' selected' : '') + '>\uD83D\uDFE1 Low</option>';
-    html += '<option value="red"' + (val === 'red' ? ' selected' : '') + '>\uD534 Out</option>';
+    html += '<option value="red"' + (val === 'red' ? ' selected' : '') + '>\uD83D\uDD34 Out</option>';
     html += '</select></label>';
   });
   html += '</div>';
@@ -26751,7 +27299,7 @@ function _dnaPrimerTable() {
   var allItems = _dna.primers;
   var projFiltered = _dnaFilterByProject(allItems);
   var searchFields = ['name', 'sequence', 'use', 'box_number', 'project'];
-  var filtered = _dnaFilterItems(projFiltered, _dna.search.primers, searchFields);
+  var filtered = _dnaApplyChips('primers', _dnaFilterItems(projFiltered, _dna.search.primers, searchFields));
   var s = _dna.sort.primers;
   var items = _dnaSortItems(filtered, s.col, s.dir);
 
@@ -26759,7 +27307,7 @@ function _dnaPrimerTable() {
   html += _dnaSearchBar('primers', allItems.length, filtered.length);
 
   if (!allItems.length) {
-    html += '<div class="dna-empty">No primers yet \u2014 add one below or import from a file.</div>';
+    html += '<div class="dna-empty">No primers yet \u2014 use <b>+ Add</b> or import from a file.</div>';
   } else if (!items.length) {
     html += '<div class="dna-empty">No primers match your search.</div>';
   } else {
@@ -26795,7 +27343,6 @@ function _dnaPrimerTable() {
     html += '</tbody></table></div>';
   }
 
-  html += _dnaAddPrimerRow();
   return html;
 }
 
@@ -26926,7 +27473,7 @@ function _dnaPlasmidTable() {
   var allItems = _dna.plasmids;
   var projFiltered = _dnaFilterByProject(allItems);
   var searchFields = ['name', 'use', 'box_location', 'glycerol_location', 'project', 'antibiotic_resistance'];
-  var filtered = _dnaFilterItems(projFiltered, _dna.search.plasmids, searchFields);
+  var filtered = _dnaApplyChips('plasmids', _dnaFilterItems(projFiltered, _dna.search.plasmids, searchFields));
   var s = _dna.sort.plasmids;
   var items = _dnaSortItems(filtered, s.col, s.dir);
   var anyGb = allItems.some(function(p) { return p.gb_file; });
@@ -26935,7 +27482,7 @@ function _dnaPlasmidTable() {
   html += _dnaSearchBar('plasmids', allItems.length, filtered.length);
 
   if (!allItems.length) {
-    html += '<div class="dna-empty">No plasmids yet \u2014 add one below or import from a file.</div>';
+    html += '<div class="dna-empty">No plasmids yet \u2014 use <b>+ Add</b> or import from a file.</div>';
   } else if (!items.length) {
     html += '<div class="dna-empty">No plasmids match your search.</div>';
   } else {
@@ -26977,15 +27524,6 @@ function _dnaPlasmidTable() {
     }
   }
 
-  html += '<div class="dna-add-row">';
-  html += '<input id="dna-pl-name" placeholder="Plasmid name" class="dna-input" style="flex:2">';
-  html += '<input id="dna-pl-use" placeholder="Use" class="dna-input" style="flex:2">';
-  html += '<input id="dna-pl-project" placeholder="Project" class="dna-input" style="flex:1" list="global-projects">';
-  html += '<input id="dna-pl-box" placeholder="Box location" class="dna-input" style="flex:1">';
-  html += '<input id="dna-pl-gly" placeholder="Glycerol" class="dna-input" style="flex:1">';
-  html += '<button class="btn btn-sm" onclick="_dnaAddPlasmid()">Add</button>';
-  html += '</div>';
-  html += _dnaProjectDatalist();
   return html;
 }
 
@@ -27035,7 +27573,7 @@ function _dnaGblockTable() {
   var allItems = _dna.gblocks;
   var projFiltered = _dnaFilterByProject(allItems);
   var searchFields = ['name', 'sequence', 'use', 'project', 'supplier', 'order_id', 'box_number', 'notes'];
-  var filtered = _dnaFilterItems(projFiltered, _dna.search.gblocks, searchFields);
+  var filtered = _dnaApplyChips('gblocks', _dnaFilterItems(projFiltered, _dna.search.gblocks, searchFields));
   var s = _dna.sort.gblocks;
   var items = _dnaSortItems(filtered, s.col, s.dir);
 
@@ -27043,7 +27581,7 @@ function _dnaGblockTable() {
   html += _dnaSearchBar('gblocks', allItems.length, filtered.length);
 
   if (!allItems.length) {
-    html += '<div class="dna-empty">No gBlocks yet \u2014 add one below or import from a file.</div>';
+    html += '<div class="dna-empty">No gBlocks yet \u2014 use <b>+ Add</b> or import from a file.</div>';
   } else if (!items.length) {
     html += '<div class="dna-empty">No gBlocks match your search.</div>';
   } else {
@@ -27083,7 +27621,6 @@ function _dnaGblockTable() {
     html += '</tbody></table></div>';
   }
 
-  html += '<div style="margin-top:.6rem"><button class="btn btn-sm" onclick="_dnaShowGblockForm()">\u002B Add gBlock</button></div>';
   return html;
 }
 
@@ -27173,7 +27710,7 @@ function _dnaKitPartTable() {
   }
 
   var searchFields = ['name', 'kit_name', 'part_type', 'description', 'project', 'resistance', 'notes'];
-  var filtered = _dnaFilterItems(afterKit, _dna.search.kitParts, searchFields);
+  var filtered = _dnaApplyChips('kitParts', _dnaFilterItems(afterKit, _dna.search.kitParts, searchFields));
   var s = _dna.sort.kitParts;
   var items = _dnaSortItems(filtered, s.col, s.dir);
 
@@ -27205,7 +27742,7 @@ function _dnaKitPartTable() {
   html += _dnaSearchBar('kitParts', allItems.length, filtered.length);
 
   if (!allItems.length) {
-    html += '<div class="dna-empty">No kit parts yet \u2014 add one below or import from a file.</div>';
+    html += '<div class="dna-empty">No kit parts yet \u2014 use <b>+ Add</b> or import from a file.</div>';
   } else if (!items.length) {
     html += '<div class="dna-empty">No kit parts match your filters.</div>';
   } else {
@@ -27245,7 +27782,6 @@ function _dnaKitPartTable() {
     html += '</tbody></table></div>';
   }
 
-  html += '<div style="margin-top:.6rem"><button class="btn btn-sm" onclick="_dnaShowKitPartForm()">\u002B Add Kit Part</button></div>';
   return html;
 }
 
@@ -27337,7 +27873,7 @@ function _dnaPartsTable() {
   var allItems = _dna.parts;
   var projFiltered = _dnaFilterByProject(allItems);
   var searchFields = ['name', 'description', 'sequence', 'project', 'subcategory', 'part_type', 'source_feature', 'notes'];
-  var filtered = _dnaFilterItems(projFiltered, _dna.search.parts, searchFields);
+  var filtered = _dnaApplyChips('parts', _dnaFilterItems(projFiltered, _dna.search.parts, searchFields));
   var s = _dna.sort.parts;
   var items = _dnaSortItems(filtered, s.col, s.dir);
 
@@ -27345,7 +27881,7 @@ function _dnaPartsTable() {
   html += _dnaSearchBar('parts', allItems.length, filtered.length);
 
   if (!allItems.length) {
-    html += '<div class="dna-empty">No parts yet \u2014 add one below or build from the Circuit Builder.</div>';
+    html += '<div class="dna-empty">No parts yet \u2014 use <b>+ Add</b> or build from the Circuit Builder.</div>';
   } else if (!items.length) {
     html += '<div class="dna-empty">No parts match your search.</div>';
   } else {
@@ -27383,7 +27919,6 @@ function _dnaPartsTable() {
     html += '</tbody></table></div>';
   }
 
-  html += '<div style="margin-top:.6rem"><button class="btn btn-sm" onclick="_dnaShowPartForm()">\u002B Add Part</button></div>';
   return html;
 }
 
@@ -29089,6 +29624,406 @@ function _dnaGoToManager(type) {
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
+//  SIDE DRAWER — one add form for all five DNA types + a detail view
+//  Mounted inside .dna-manager but outside #dna-table-area, so searching,
+//  sorting and stock-dot clicks (which only re-render the table) never touch it.
+// ══════════════════════════════════════════════════════════════════════════════
+
+var _DNA_TYPES = {
+  primers:  { label: 'Primer',   endpoint: 'primers',   boxType: 'primer',   gbType: 'primer',   boxText: 'box_number',   stock: ['stock_dna'], editFn: '_dnaEditPrimer',  unit: 'nt' },
+  plasmids: { label: 'Plasmid',  endpoint: 'plasmids',  boxType: 'plasmid',  gbType: 'plasmid',  boxText: 'box_location', stock: ['stock_dna', 'stock_glycerol', 'stock_verified'], editFn: '_dnaEditPlasmid', unit: 'bp' },
+  gblocks:  { label: 'gBlock',   endpoint: 'gblocks',   boxType: 'gblock',   gbType: 'gblock',   boxText: 'box_number',   stock: ['stock_dna'], editFn: '_dnaEditGblock',  unit: 'bp' },
+  kitParts: { label: 'Kit part', endpoint: 'kit-parts', boxType: 'kit_part', gbType: 'kit-part', gbPrefix: 'kitpart', boxText: 'box_location', stock: ['stock_dna', 'stock_glycerol', 'stock_verified'], editFn: '_dnaEditKitPart', unit: 'bp' },
+  parts:    { label: 'Part',     endpoint: 'parts',     boxType: 'part',     gbType: 'part',     boxText: 'box_location', stock: ['stock_dna', 'stock_glycerol', 'stock_verified'], editFn: '_dnaEditPart',    unit: 'bp' }
+};
+var _DNA_TAB_ORDER = ['primers', 'plasmids', 'gblocks', 'kitParts', 'parts'];
+
+var _DNA_ADD_FIELDS = {
+  primers: [
+    [{ k: 'name', label: 'Name', req: true, ph: 'e.g. MR0123_fwd' }],
+    [{ k: 'sequence', label: 'Sequence 5\u2032\u21923\u2032', kind: 'seq', ph: 'ATGC\u2026' }],
+    [{ k: 'use', label: 'Use' }],
+    [{ k: 'project', label: 'Project', list: 'global-projects' }, { k: 'subcategory', label: 'Subcategory', list: 'dna-sub-list' }],
+    [{ k: 'box_number', label: 'Box label (text)' }]
+  ],
+  plasmids: [
+    [{ k: 'name', label: 'Name', req: true, ph: 'e.g. pMR045' }],
+    [{ k: 'use', label: 'Use' }],
+    [{ k: 'project', label: 'Project', list: 'global-projects' }, { k: 'subcategory', label: 'Subcategory', list: 'dna-sub-list' }],
+    [{ k: 'box_location', label: 'Box location (text)' }, { k: 'glycerol_location', label: 'Glycerol location' }]
+  ],
+  gblocks: [
+    [{ k: 'name', label: 'Name', req: true, ph: 'e.g. gBlock_GFP_spacer_RFP' }],
+    [{ k: 'sequence', label: 'Sequence', kind: 'seq', ph: 'Paste DNA sequence\u2026' }],
+    [{ k: 'use', label: 'Use' }],
+    [{ k: 'project', label: 'Project', list: 'global-projects' }, { k: 'subcategory', label: 'Subcategory', list: 'dna-sub-list' }],
+    [{ k: 'supplier', label: 'Supplier', def: 'IDT' }, { k: 'order_id', label: 'Order ID' }],
+    [{ k: 'box_number', label: 'Box label (text)' }],
+    [{ k: 'notes', label: 'Notes', kind: 'area' }]
+  ],
+  kitParts: [
+    [{ k: 'name', label: 'Name', req: true, ph: 'e.g. pGT400, J23100' }],
+    [{ k: 'kit_name', label: 'Kit', kind: 'select', opts: 'kits' }, { k: 'part_type', label: 'Part type', kind: 'select', opts: 'types' }],
+    [{ k: 'description', label: 'Description' }],
+    [{ k: 'project', label: 'Project', list: 'global-projects' }, { k: 'subcategory', label: 'Subcategory', list: 'dna-sub-list' }],
+    [{ k: 'resistance', label: 'Resistance', ph: 'e.g. Amp' }],
+    [{ k: 'box_location', label: 'Box location (text)' }, { k: 'glycerol_location', label: 'Glycerol location' }],
+    [{ k: 'source_url', label: 'Source URL', ph: 'e.g. Addgene link' }],
+    [{ k: 'notes', label: 'Notes', kind: 'area' }]
+  ],
+  parts: [
+    [{ k: 'name', label: 'Name', req: true }],
+    [{ k: 'part_type', label: 'Part type', kind: 'select', opts: 'partTypes' }, { k: 'source_feature', label: 'Source', ph: 'e.g. Circuit Builder' }],
+    [{ k: 'description', label: 'Description' }],
+    [{ k: 'sequence', label: 'Sequence', kind: 'seq', ph: 'Paste DNA sequence\u2026' }],
+    [{ k: 'project', label: 'Project', list: 'global-projects' }, { k: 'subcategory', label: 'Subcategory', list: 'dna-sub-list' }],
+    [{ k: 'box_location', label: 'Box location (text)' }, { k: 'glycerol_location', label: 'Glycerol location' }],
+    [{ k: 'notes', label: 'Notes', kind: 'area' }]
+  ]
+};
+
+var _DNA_VIEW_FIELDS = {
+  primers:  [['Use', 'use'], ['Project', 'project'], ['Subcategory', 'subcategory'], ['Box label', 'box_number'], ['Added', 'created']],
+  plasmids: [['Use', 'use'], ['Project', 'project'], ['Subcategory', 'subcategory'], ['Resistance', 'antibiotic_resistance'], ['Box location', 'box_location'], ['Glycerol', 'glycerol_location'], ['Added', 'created']],
+  gblocks:  [['Use', 'use'], ['Project', 'project'], ['Subcategory', 'subcategory'], ['Supplier', 'supplier'], ['Order ID', 'order_id'], ['Length', 'length'], ['Box label', 'box_number'], ['Notes', 'notes'], ['Added', 'created']],
+  kitParts: [['Kit', 'kit_name'], ['Part type', 'part_type'], ['Description', 'description'], ['Project', 'project'], ['Subcategory', 'subcategory'], ['Resistance', 'resistance'], ['Box location', 'box_location'], ['Glycerol', 'glycerol_location'], ['Source', 'source_url'], ['Notes', 'notes'], ['Added', 'created']],
+  parts:    [['Description', 'description'], ['Part type', 'part_type'], ['Source', 'source_feature'], ['Source ID', 'source_id'], ['Project', 'project'], ['Subcategory', 'subcategory'], ['Box location', 'box_location'], ['Glycerol', 'glycerol_location'], ['Notes', 'notes'], ['Added', 'created']]
+};
+
+function _dnaTabKey(k) { return ({ 'kit-parts': 'kitParts', 'kit_parts': 'kitParts' })[k] || k; }
+
+function _dnaAddButton() {
+  var cfg = _DNA_TYPES[_dna.tab];
+  if (!cfg) return '';   // Box View has its own "add box" flow
+  return '<button class="btn" id="dna-add-btn" onclick="_dnaDrawerOpen(\x27add\x27)" style="font-size:.85rem;background:#5b7a5e;color:#fff;border-color:#5b7a5e">\uFF0B Add ' + esc(cfg.label.toLowerCase()) + '</button>';
+}
+
+function _dnaDrawerHTML() {
+  var d = _dna.drawer, inner = '';
+  if (d) {
+    inner = d.mode === 'add' ? _dnaDrawerAddInner() : _dnaDrawerViewInner();
+    if (!inner) _dna.drawer = null;   // viewed item no longer exists (deleted)
+  }
+  return '<div id="dna-drawer" class="dna-drawer' + (_dna.drawer ? ' open' : '') + '">' + inner + '</div>';
+}
+
+/* animate=true swaps in a fresh element (slide-in); false only updates the contents. */
+function _dnaDrawerRender(animate) {
+  var el = document.getElementById('dna-drawer');
+  if (!el) return;
+  if (animate) { el.outerHTML = _dnaDrawerHTML(); return; }
+  var open = !!_dna.drawer;
+  var inner = '';
+  if (open) {
+    inner = _dna.drawer.mode === 'add' ? _dnaDrawerAddInner() : _dnaDrawerViewInner();
+    if (!inner) { _dna.drawer = null; open = false; }
+  }
+  el.className = 'dna-drawer' + (open ? ' open' : '');
+  el.innerHTML = inner;
+}
+
+function _dnaDrawerOpen(mode, tab, id) {
+  var t = _dnaTabKey(tab || _dna.tab);
+  if (!_DNA_TYPES[t]) t = 'primers';
+  _dna.drawer = { mode: mode, tab: t, id: id || null, busy: false };
+  _dnaDrawerRender(true);
+  if (mode === 'add') { var n = document.getElementById('dna-dw-name'); if (n) n.focus(); }
+}
+
+function _dnaDrawerClose() { _dna.drawer = null; _dnaDrawerRender(false); }
+
+function _dnaDwKits() { return _dnaKitNames; }
+function _dnaDwTypes(which) {
+  if (which !== 'partTypes') return _dnaPartTypes;
+  var seen = {}, out = [];
+  _dnaPartTypes.concat((_dna.parts || []).map(function(p) { return p.part_type || ''; })).forEach(function(t) { if (t && !seen[t]) { seen[t] = 1; out.push(t); } });
+  return out;
+}
+
+function _dnaDwField(f) {
+  var id = 'dna-dw-' + f.k;
+  var h = '<div style="flex:1;min-width:0"><label class="dna-lbl" for="' + id + '">' + esc(f.label) + (f.req ? ' *' : '') + '</label>';
+  var w = 'style="width:100%;box-sizing:border-box"';
+  if (f.kind === 'seq') {
+    h += '<textarea id="' + id + '" class="dna-seq-textarea" rows="4" spellcheck="false" placeholder="' + esc(f.ph || '') + '"></textarea>';
+  } else if (f.kind === 'area') {
+    h += '<textarea id="' + id + '" class="dna-input" rows="2" style="width:100%;box-sizing:border-box;resize:vertical"></textarea>';
+  } else if (f.kind === 'select') {
+    var opts = f.opts === 'kits' ? _dnaDwKits() : _dnaDwTypes(f.opts);
+    h += '<select id="' + id + '" class="dna-input" ' + w + '><option value="">\u2014</option>';
+    opts.forEach(function(o) { h += '<option value="' + esc(o) + '">' + esc(o) + '</option>'; });
+    h += '</select>';
+  } else {
+    h += '<input id="' + id + '" class="dna-input" ' + w + ' value="' + esc(f.def || '') + '" placeholder="' + esc(f.ph || '') + '"' + (f.list ? ' list="' + f.list + '"' : '') + ' autocomplete="off">';
+  }
+  return h + '</div>';
+}
+
+function _dnaBoxFree(box) {
+  var total = (box.rows || 9) * (box.cols || 9);
+  return Math.max(0, total - Object.keys(box.layout || {}).length);
+}
+
+function _dnaBoxPickerHTML(selId, qtyId, preselect) {
+  if (!_dna.boxes.length) return '<div class="muted" style="font-size:.8rem">No storage boxes yet \u2014 create one in Box View to auto-assign slots.</div>';
+  var h = '<div style="display:flex;gap:.5rem;align-items:flex-end">';
+  h += '<div style="flex:1;min-width:0"><label class="dna-lbl" for="' + selId + '">Store in box</label>';
+  h += '<select id="' + selId + '" class="dna-input" style="width:100%"><option value="">\u2014 none \u2014</option>';
+  _dna.boxes.forEach(function(b) {
+    var free = _dnaBoxFree(b);
+    h += '<option value="' + b.id + '"' + (free ? '' : ' disabled') + (String(b.id) === String(preselect) ? ' selected' : '') + '>' + esc(b.name) + ' (' + free + ' free)</option>';
+  });
+  h += '</select></div>';
+  h += '<div style="width:4.4rem"><label class="dna-lbl" for="' + qtyId + '">Qty</label><input id="' + qtyId + '" class="dna-input" type="number" min="1" value="1" style="width:100%;box-sizing:border-box"></div></div>';
+  h += '<div class="muted" style="font-size:.74rem;margin-top:.25rem">Takes the next free slot(s) in order: A1, A2 \u2026 B1 \u2026</div>';
+  return h;
+}
+
+function _dnaDrawerAddInner() {
+  var d = _dna.drawer, cfg = _DNA_TYPES[d.tab];
+  var h = '<div class="dna-drawer-hd"><div><div class="dna-lbl" style="margin:0">Add to DNA Manager</div>';
+  h += '<h3 style="margin:.1rem 0 0;font-weight:600">New ' + esc(cfg.label.toLowerCase()) + '</h3></div>';
+  h += '<span class="dna-del" onclick="_dnaDrawerClose()" style="font-size:1.5rem" title="Close (Esc)">\u00d7</span></div>';
+  h += '<div class="dna-drawer-bd">';
+  h += '<div class="dna-seg">';
+  _DNA_TAB_ORDER.forEach(function(t) {
+    h += '<span class="' + (t === d.tab ? 'on' : '') + '" onclick="_dnaDrawerSetType(\x27' + t + '\x27)">' + esc(_DNA_TYPES[t].label) + '</span>';
+  });
+  h += '</div>';
+  _DNA_ADD_FIELDS[d.tab].forEach(function(row) {
+    h += '<div style="display:flex;gap:.5rem">' + row.map(_dnaDwField).join('') + '</div>';
+  });
+  h += '<div><label class="dna-lbl" for="dna-dw-file">.gb file (optional)</label><input type="file" id="dna-dw-file" accept=".gb,.gbk,.gen,.genbank" style="font-size:.8rem"></div>';
+  var pre = _dna.lastBox;
+  var lb = null; _dna.boxes.forEach(function(b) { if (b.id === pre) lb = b; });
+  h += '<div class="dna-dw-sec">' + _dnaBoxPickerHTML('dna-dw-box', 'dna-dw-qty', (lb && _dnaBoxFree(lb)) ? pre : '') + '</div>';
+  h += _dnaProjectDatalist();
+  h += '</div>';
+  h += '<div class="dna-drawer-ft"><button class="btn" id="dna-dw-submit" style="background:#5b7a5e;color:#fff;border-color:#5b7a5e" onclick="_dnaDrawerSubmit()">Add ' + esc(cfg.label.toLowerCase()) + '</button>';
+  h += '<button class="btn" onclick="_dnaDrawerClose()">Cancel</button><span class="muted" style="margin-left:auto;font-size:.72rem">Enter \u21b5 to add</span></div>';
+  return h;
+}
+
+function _dnaDrawerSetType(t) {
+  var d = _dna.drawer;
+  if (!d || d.mode !== 'add' || !_DNA_TYPES[t] || t === d.tab) return;
+  var keep = {};   // carry over anything already typed into fields the new type shares
+  document.querySelectorAll('#dna-drawer [id^="dna-dw-"]').forEach(function(el) { keep[el.id] = el.value; });
+  d.tab = t;
+  _dnaDrawerRender(false);
+  Object.keys(keep).forEach(function(id) {
+    var el = document.getElementById(id);
+    if (el && keep[id] && (el.tagName !== 'INPUT' || el.type !== 'file') && el.tagName !== 'SELECT') el.value = keep[id];
+  });
+  var n = document.getElementById('dna-dw-name'); if (n) n.focus();
+}
+
+async function _dnaDrawerSubmit() {
+  var d = _dna.drawer;
+  if (!d || d.mode !== 'add' || d.busy) return;
+  var cfg = _DNA_TYPES[d.tab], body = {};
+  _DNA_ADD_FIELDS[d.tab].forEach(function(row) {
+    row.forEach(function(f) { var el = document.getElementById('dna-dw-' + f.k); body[f.k] = el ? el.value.trim() : ''; });
+  });
+  if (!body.name) { toast('Name is required.'); var n = document.getElementById('dna-dw-name'); if (n) n.focus(); return; }
+  var boxSel = document.getElementById('dna-dw-box');
+  var boxId = boxSel && boxSel.value ? parseInt(boxSel.value, 10) : null;
+  var qty = Math.max(1, parseInt((document.getElementById('dna-dw-qty') || {}).value, 10) || 1);
+  var btn = document.getElementById('dna-dw-submit');
+  d.busy = true; if (btn) btn.disabled = true;
+  var item;
+  try { item = await api('POST', '/api/' + cfg.endpoint, body); }
+  catch (e) { d.busy = false; if (btn) btn.disabled = false; toast('Error: ' + e.message); return; }
+  var notes = [];
+  var fileInput = document.getElementById('dna-dw-file');
+  if (fileInput && fileInput.files && fileInput.files.length && item && item.id) await _dnaUploadGbForNew(cfg.endpoint, item.id, fileInput);
+  if (boxId && item && item.id) {
+    try {
+      var r = await api('POST', '/api/boxes/' + boxId + '/assign-next', { item_type: cfg.boxType, item_id: item.id, qty: qty });
+      notes.push('stored in ' + r.box_name + ' ' + r.cells.join(', '));
+      _dna.lastBox = boxId;
+    } catch (e) { notes.push('NOT stored in a box: ' + e.message); }
+  }
+  toast(cfg.label + ' added' + (notes.length ? ' \u2014 ' + notes.join('; ') : '') + '.');
+  _dna.drawer = null;
+  _dna.tab = d.tab;
+  await _dnaRefresh();
+  _dnaFlashRow(body.name);
+}
+
+function _dnaFlashRow(name) {
+  var want = String(name || '').trim().toLowerCase(), hit = null;
+  var rows = document.querySelectorAll('#dna-table-area tbody tr');
+  for (var i = 0; i < rows.length && !hit; i++) {
+    var cells = rows[i].querySelectorAll('td');
+    for (var j = 0; j < cells.length; j++) { if (cells[j].textContent.trim().toLowerCase() === want) { hit = rows[i]; break; } }
+  }
+  if (!hit) return;
+  if (hit.scrollIntoView) hit.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  hit.style.transition = 'background-color 1.2s';
+  var orig = hit.style.backgroundColor;
+  hit.style.backgroundColor = '#fff4d6';
+  setTimeout(function() { hit.style.backgroundColor = orig; }, 1800);
+}
+
+/* ── detail view ─────────────────────────────────────────────────────────── */
+function _dnaDrawerItem() {
+  var d = _dna.drawer, found = null;
+  (_dna[d.tab] || []).forEach(function(x) { if (x.id === d.id) found = x; });
+  return found;
+}
+
+function _dnaDrawerViewInner() {
+  var d = _dna.drawer, cfg = _DNA_TYPES[d.tab], item = _dnaDrawerItem();
+  if (!item) return '';
+  var h = '<div class="dna-drawer-hd"><div><div class="dna-lbl" style="margin:0">' + esc(cfg.label) + (item.private ? ' \u00b7 archived' : '') + '</div>';
+  h += '<h3 style="margin:.1rem 0 0;font-weight:600;word-break:break-word">' + esc(item.name || '') + '</h3></div>';
+  h += '<span class="dna-del" onclick="_dnaDrawerClose()" style="font-size:1.5rem" title="Close (Esc)">\u00d7</span></div>';
+  h += '<div class="dna-drawer-bd">';
+
+  var kv = '';
+  _DNA_VIEW_FIELDS[d.tab].forEach(function(f) {
+    var v = item[f[1]];
+    if (v === undefined || v === null || String(v).trim() === '') return;
+    var shown = esc(String(v));
+    if (f[1] === 'created') shown = esc(String(v).slice(0, 10));
+    else if (f[1] === 'source_url' && /^https?:\/\//i.test(String(v))) shown = '<a href="' + esc(String(v)) + '" target="_blank" rel="noopener">' + esc(String(v)) + '</a>';
+    else if (f[1] === 'length') shown = esc(String(v)) + ' bp';
+    kv += '<dt>' + esc(f[0]) + '</dt><dd>' + shown + '</dd>';
+  });
+  if (kv) h += '<dl class="dna-kv">' + kv + '</dl>';
+
+  var seq = String(item.sequence || '').replace(/\s+/g, '');
+  if (seq) {
+    var meta = seq.length + ' ' + cfg.unit + ' \u00b7 GC ' + _dnaCalcGC(seq) + '%';
+    if (item.tm) meta += ' \u00b7 Tm ' + Number(item.tm).toFixed(1) + '\u00b0C';
+    h += '<div class="dna-dw-sec"><div style="display:flex;justify-content:space-between;align-items:baseline"><label class="dna-lbl" style="margin:0">Sequence</label>';
+    h += '<span class="muted" style="font-size:.74rem">' + esc(meta) + ' \u00b7 <a href="javascript:void(0)" onclick="_dnaCopySeq()">copy</a></span></div>';
+    h += '<div class="dna-seqbox">' + esc(seq) + '</div></div>';
+  }
+
+  h += '<div class="dna-dw-sec"><label class="dna-lbl">Stock</label><div style="display:flex;gap:1.1rem;flex-wrap:wrap;font-size:.82rem">';
+  cfg.stock.forEach(function(f) {
+    h += '<span>' + esc(_dnaStockLabels[f] || f) + ' ' + _dnaStockDot(cfg.endpoint, item.id, f, item[f] || '') + '</span>';
+  });
+  h += '</div></div>';
+
+  var pos = _dnaFindAllBoxPositions(cfg.boxType, item.id);
+  h += '<div class="dna-dw-sec"><label class="dna-lbl">Storage</label>';
+  if (pos.length) {
+    h += '<div style="font-size:.84rem;margin-bottom:.5rem">' + pos.map(function(p) { return esc(p.box_name) + ' \u00b7 <b>' + esc(p.cell) + '</b>'; }).join('<br>') + '</div>';
+  } else {
+    h += '<div class="muted" style="font-size:.82rem;margin-bottom:.5rem">Not in any box slot yet.</div>';
+  }
+  h += _dnaBoxPickerHTML('dna-dv-box', 'dna-dv-qty', _dna.lastBox);
+  if (_dna.boxes.length) h += '<button class="btn btn-sm" style="margin-top:.4rem" onclick="_dnaDrawerStore()">Store</button>';
+  h += '</div>';
+
+  h += '<div class="dna-dw-sec" style="display:flex;gap:1rem;align-items:center;flex-wrap:wrap"><span><span class="dna-lbl" style="display:inline;margin-right:.3rem">.gb</span>' + _dnaGbCell(cfg.gbType, item, cfg.gbPrefix) + '</span>' + _dnaCrossLinks(cfg.boxType, item) + '</div>';
+  h += '</div>';
+  h += '<div class="dna-drawer-ft"><button class="btn" onclick="' + cfg.editFn + '(' + item.id + ')">Edit</button>';
+  h += '<button class="btn" onclick="_dnaDeleteItem(\x27' + cfg.endpoint + '\x27,' + item.id + ')" style="color:#c0392b">Delete</button>';
+  h += '<button class="btn" style="margin-left:auto" onclick="_dnaDrawerClose()">Close</button></div>';
+  return h;
+}
+
+function _dnaCopySeq() {
+  var d = _dna.drawer, item = d && _dnaDrawerItem();
+  if (!item) return;
+  var seq = String(item.sequence || '').replace(/\s+/g, '');
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(seq).then(function() { toast('Sequence copied.'); });
+  else toast('Copy not available in this browser.', true);
+}
+
+async function _dnaDrawerStore() {
+  var d = _dna.drawer, item = d && d.mode === 'view' ? _dnaDrawerItem() : null;
+  if (!item) return;
+  var cfg = _DNA_TYPES[d.tab];
+  var sel = document.getElementById('dna-dv-box');
+  var boxId = sel && sel.value ? parseInt(sel.value, 10) : null;
+  if (!boxId) { toast('Pick a box first.'); return; }
+  var qty = Math.max(1, parseInt((document.getElementById('dna-dv-qty') || {}).value, 10) || 1);
+  try {
+    var r = await api('POST', '/api/boxes/' + boxId + '/assign-next', { item_type: cfg.boxType, item_id: item.id, qty: qty });
+    _dna.lastBox = boxId;
+    toast('Stored in ' + r.box_name + ' ' + r.cells.join(', ') + '.');
+    await _dnaRefresh();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+/* Escape closes the drawer (unless a modal is open - the modal's own Esc handler wins);
+   Enter in a single-line field submits the add form. Capture phase so we see the
+   overlay's state before its own handler hides it. */
+document.addEventListener('keydown', function(e) {
+  if (!_dna.drawer) return;
+  var ov = document.getElementById('dna-import-overlay');
+  var modalOpen = ov && ov.style.display !== 'none';
+  if (e.key === 'Escape') { if (!modalOpen) _dnaDrawerClose(); return; }
+  if (e.key === 'Enter' && _dna.drawer.mode === 'add' && !modalOpen && e.target && e.target.closest && e.target.closest('#dna-drawer') &&
+      e.target.tagName === 'INPUT' && e.target.type !== 'file') { e.preventDefault(); _dnaDrawerSubmit(); }
+}, true);
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  QUICK FILTER CHIPS (under the search bar)
+// ══════════════════════════════════════════════════════════════════════════════
+
+var _DNA_CHIPS = [
+  { key: 'noBox',   label: 'No box' },
+  { key: 'noGb',    label: 'No .gb', skip: 'primers' },
+  { key: 'low',     label: 'Low / out' },
+  { key: 'onOrder', label: 'Not made / on order' }
+];
+
+/* ids of this tab's items that sit in a Box View slot (computed once per render) */
+function _dnaBoxedIds(tab) {
+  var type = _DNA_TYPES[tab].boxType, ids = {};
+  _dna.boxes.forEach(function(b) {
+    var lay = b.layout || {};
+    Object.keys(lay).forEach(function(k) { if (lay[k] && lay[k].type === type) ids[lay[k].id] = true; });
+  });
+  return ids;
+}
+
+function _dnaChipTest(tab, key, item, boxed) {
+  var cfg = _DNA_TYPES[tab];
+  if (key === 'noBox') return !boxed[item.id] && !String(item[cfg.boxText] || '').trim();
+  if (key === 'noGb') return !item.gb_file;
+  var states = cfg.stock.map(function(f) { return item[f] || ''; });
+  if (key === 'low') return states.some(function(x) { return x === 'amber' || x === 'red'; });
+  if (key === 'onOrder') return states.some(function(x) { return x === 'blue'; });
+  return true;
+}
+
+function _dnaApplyChips(tab, items) {
+  var on = _dna.chips[tab] || {};
+  var keys = Object.keys(on).filter(function(k) { return on[k]; });
+  if (!keys.length) return items;
+  var boxed = _dnaBoxedIds(tab);
+  return items.filter(function(it) { return keys.every(function(k) { return _dnaChipTest(tab, k, it, boxed); }); });
+}
+
+function _dnaChipsRow(tab) {
+  if (!_DNA_TYPES[tab]) return '';
+  var on = _dna.chips[tab] || {}, all = _dna[tab] || [], boxed = _dnaBoxedIds(tab), any = false;
+  var h = '<div class="dna-chips">';
+  _DNA_CHIPS.forEach(function(c) {
+    if (c.skip === tab) return;
+    var n = all.filter(function(it) { return _dnaChipTest(tab, c.key, it, boxed); }).length;
+    var isOn = !!on[c.key]; if (isOn) any = true;
+    h += '<span class="dna-chip' + (isOn ? ' on' : '') + '" onclick="_dnaToggleChip(\x27' + tab + '\x27,\x27' + c.key + '\x27)">' + esc(c.label) + '<small>' + n + '</small></span>';
+  });
+  if (any) h += '<span class="dna-chip" onclick="_dnaClearChips(\x27' + tab + '\x27)">\u00d7 Clear</span>';
+  return h + '</div>';
+}
+
+function _dnaToggleChip(tab, key) {
+  if (!_dna.chips[tab]) _dna.chips[tab] = {};
+  _dna.chips[tab][key] = !_dna.chips[tab][key];
+  _dnaRenderTable();
+}
+function _dnaClearChips(tab) { _dna.chips[tab] = {}; _dnaRenderTable(); }
+
+// ══════════════════════════════════════════════════════════════════════════════
 //  STYLES
 // ══════════════════════════════════════════════════════════════════════════════
 
@@ -29200,6 +30135,31 @@ function _dnaStyles() {
     /* sequence editor */
     '.dna-seq-textarea { width:100%; min-height:80px; font-family:"SF Mono",Monaco,Consolas,monospace; font-size:.88rem; padding:.5rem; border:1px solid #d5cec0; border-radius:4px; background:#faf8f4; color:#4a4139; resize:vertical; letter-spacing:.05em; line-height:1.5; }' +
     '.dna-seq-textarea:focus { outline:none; border-color:#8a7f72; }' +
+
+    /* side drawer, chips, detail view */
+    '.dna-drawer { position:fixed; top:0; right:0; bottom:0; width:min(430px,94vw); background:#faf8f4; border-left:1px solid #d5cec0; box-shadow:-8px 0 28px rgba(60,52,42,.16); z-index:900; display:none; flex-direction:column; }' +
+    '.dna-drawer.open { display:flex; animation:dna-drawer-in .16s ease-out; }' +
+    '@keyframes dna-drawer-in { from { transform:translateX(24px); opacity:.4; } to { transform:none; opacity:1; } }' +
+    '.dna-drawer-hd { display:flex; align-items:center; justify-content:space-between; padding:.9rem 1.1rem .6rem; border-bottom:1px solid #e8e2d8; }' +
+    '.dna-drawer-bd { flex:1; overflow-y:auto; padding:.9rem 1.1rem; display:flex; flex-direction:column; gap:.7rem; }' +
+    '.dna-drawer-ft { padding:.7rem 1.1rem; border-top:1px solid #e8e2d8; display:flex; gap:.5rem; align-items:center; }' +
+    '.dna-seg { display:flex; border:1px solid #d5cec0; border-radius:6px; overflow:hidden; }' +
+    '.dna-seg span { flex:1; text-align:center; padding:.32rem .15rem; font-size:.74rem; cursor:pointer; background:#faf8f4; color:#4a4139; border-right:1px solid #e8e2d8; white-space:nowrap; }' +
+    '.dna-seg span:last-child { border-right:none; }' +
+    '.dna-seg span.on { background:#5b7a5e; color:#fff; }' +
+    '.dna-lbl { display:block; font-size:.66rem; letter-spacing:.1em; text-transform:uppercase; color:#8a7f72; font-weight:600; margin-bottom:.2rem; }' +
+    '.dna-chips { display:flex; gap:.4rem; flex-wrap:wrap; margin:.5rem 0 .2rem; }' +
+    '.dna-chip { font-size:.74rem; padding:.18rem .65rem; border:1px solid #d5cec0; border-radius:999px; background:#faf8f4; color:#4a4139; cursor:pointer; user-select:none; }' +
+    '.dna-chip:hover { border-color:#8a7f72; }' +
+    '.dna-chip.on { background:#5b7a5e; border-color:#5b7a5e; color:#fff; }' +
+    '.dna-chip small { opacity:.65; margin-left:.35rem; }' +
+    '.dna-info { cursor:pointer; color:#8a7f72; margin-right:.45rem; }' +
+    '.dna-info:hover { color:#5b7a5e; }' +
+    '.dna-kv { display:grid; grid-template-columns:7.5rem 1fr; gap:.3rem .7rem; font-size:.84rem; margin:0; }' +
+    '.dna-kv dt { color:#8a7f72; }' +
+    '.dna-kv dd { margin:0; color:#4a4139; word-break:break-word; }' +
+    '.dna-seqbox { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:.74rem; line-height:1.5; background:#fff; border:1px solid #e8e2d8; border-radius:5px; padding:.5rem .6rem; word-break:break-all; max-height:9rem; overflow-y:auto; }' +
+    '.dna-dw-sec { border-top:1px solid #e8e2d8; padding-top:.7rem; }' +
 
     /* overlay + modal */
     '#dna-import-overlay { position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(60,52,42,.35); display:flex; align-items:center; justify-content:center; z-index:999; }' +
