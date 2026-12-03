@@ -20,7 +20,7 @@ OUT_HTML = STATIC / "index.html"
 FEATURE_ORDER = [
     "notebook", "wf_editor", "workflow", "wf_plan", "protocols", "summaries","pipeline" ,"addform",
      "scratch", "reminders", "hours", "gel_annotation", "timeline",
-    "plan_converter","circuits","cloning","sanger", "papers", "dilution","import_data","backup","tm_calc",  "import", "enrichment",
+    "plan_converter","circuits","cloning","codon","sanger", "papers", "dilution","import_data","backup","tm_calc",  "import", "enrichment",
     "settings",
     "projects",
 ]

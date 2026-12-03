@@ -435,3 +435,37 @@ When updating, include `CLAUDE_CONTEXT.md` in your bundle alongside
 the code changes so it deploys together and gets committed together.
 
 Don't rewrite the whole file — do surgical `str_replace` edits.
+
+## Route order (important)
+- FastAPI answers with the FIRST matching route, so a literal path registered after a `{param}` path is never reached.
+  `features/workflow/router.py` ends with a block that moves literal routes ahead of `/workflow/{date}`; before it,
+  `/api/workflow/blocks-by-group` (the Notebook project books) and `/api/workflow/projects` returned an empty day.
+  When adding routes next to a `{param}` route, keep literal ones first.
+
+## Project merge (added)
+- Project names are plain text in many places: `entries.group_name`, `workflow_entries.group_name`, `reminders`, `time_events`,
+  `active_runs`, `protocol_runs` (all `group_name`); `project` on primers/plasmids/gblocks/kit_parts/parts/plans/hours_entries;
+  one row per project in `project_summaries` and `pipeline_memory`; the `projects` registry; and `data-groups="a,b"` tags inside
+  `day_documents` (content, planning_content, analysis_content).
+- `features/project_merge/router.py`: `POST /api/projects/merge/preview` and `POST /api/projects/merge` rewrite all of those
+  in one transaction after a snapshot (`/data/backups/pre-merge-*.db`, newest 5 kept). UI: Project settings > "Merge projects...".
+- Notebook "Project books" lists the unified `/api/projects` list (not just legacy `entries` group names); opening a book shows
+  workflow blocks tagged with that name via `/api/workflow/blocks-by-group`.
+- `static/` is bind-mounted into the container: run `python3 build.py` after any change under static/. Python changes need
+  `docker compose build && docker compose up -d`.
+
+## Cloning upgrades (added)
+- `features/primer_binding/ipcr.py` REPLACES `features.cloning.router.in_silico_pcr` and `_find_primer_bindings` when the app
+  starts (it assigns new functions onto the cloning module), so edits to those two functions in cloning/router.py have no effect.
+  Change `features/primer_binding/anneal.py` (where a primer anneals: exact 3' anchor, 5'-ward extension, overhang = the rest)
+  or `ipcr.py` instead. Overhangs no longer need to be typed in lowercase; a lowercase prefix is still honoured.
+- `features/primer_binding/router.py`: `POST /api/cloning/primer-binding` scans the primer library against a sequence.
+- The map controls (per-feature show/hide, the folded "+N" label popover, "Primers that bind" panel, iPCR hints) are one block at
+  the end of `static/features/cloning.js` between `BEGIN/END (annotations-primers)`; it wraps `seqviz.Viewer` to change what is drawn.
+
+## Resistance detection (changed)
+- features/resistance_fix/router.py REPLACES features.import_data.router._parse_resistance_from_gb at startup (it assigns a new function onto that module), so edits to the old RESISTANCE_GENES / _parse_resistance_from_gb in import_data/router.py have no effect. Edit resistance_fix/router.py instead. It reads only marker-type features (CDS/gene/misc_feature) and only their name fields, never primers or sequence text.
+- GET /api/plasmids/resistance-preview and POST /api/plasmids/resistance-apply {ids} back the "Review resistance calls" button (end of static/features/import_data.js).
+
+## Workflow table tools (added)
+- The block between BEGIN/END (wf-table-tools) at the end of static/features/wf_editor.js adds a size picker to the Table button, a +Col/-Col/+Row/-Row bar under the active table, and Ctrl+Enter / Ctrl+Shift+Enter. It edits the table DOM directly and fires an `input` event on the .wf-editor-area element so the editor's markDirty/autosave runs. Browser Undo cannot undo these edits.

@@ -7074,3 +7074,255 @@ window._clSendToCircuit = _clSendToCircuit;
 window._clSendGblockToCircuit = _clSendGblockToCircuit;
 
 registerView('cloning', renderCloning, {wide:true});
+
+
+/* BEGIN (annotations-primers) */
+/* ── Annotation visibility + primers that can bind (annotations-primers) ──────────────────────────────────────────
+   1. Every feature can be shown or hidden on the map one by one (Features table, "On map" column), not just by type.
+   2. The circular map folds crowded labels into one tag such as "ori, +4" (a SeqViz rule). Click that tag to see exactly
+      which annotations are inside it, and hide any of them.
+   3. "Primers that bind": scans the whole primer library against the loaded sequence (both strands, circular aware,
+      POST /api/cloning/primer-binding) and draws the ones that anneal. Show/hide all, or one by one.
+   4. iPCR tab: overhangs are now detected automatically (see the backend), so the hint says so and each primer shows how
+      it was split into annealing part + overhang. The primer list stacks on a phone.
+   Nothing here changes the saved .gb: it only changes what the map draws. It works by wrapping seqviz.Viewer, so the big
+   _clRenderSeqViz function is untouched. */
+(function () {
+  var COL_FWD = '#2980b9', COL_REV = '#8e44ad';
+  function st() {
+    if (!_cl.hiddenFeat) _cl.hiddenFeat = {};
+    if (!_cl.bp) _cl.bp = { open: false, show: false, loading: false, result: null, err: '', min: 15, mm: 1, project: '', hidden: {}, forSeq: null, tok: 0 };
+    return _cl;
+  }
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function sig(a) { return (a.name || '') + '|' + a.start + '|' + a.end; }
+  function isLinear() { return _cl.parsed && (_cl.parsed.topology || '').toLowerCase() === 'linear'; }
+
+  /* ---- what the map draws ------------------------------------------------------------------------------------- */
+  function hiddenKeys() {
+    st(); var keys = {};
+    ((_cl.parsed && _cl.parsed.annotations) || []).forEach(function (a) {
+      if (!_cl.hiddenFeat[sig(a)]) return;
+      (a.parts && a.parts.length > 1 ? a.parts : [[a.start, a.end]]).forEach(function (pt) { keys[(a.name || '') + '|' + pt[0] + '|' + pt[1]] = true; });
+    });
+    return keys;
+  }
+  function bpHitVisible(h, i) { st(); var bp = _cl.bp; return !bp.hidden[i] && (!bp.project || h.project === bp.project); }
+  function bpAnnotations() {
+    var bp = _cl.bp, out = [];
+    if (!bp || !bp.show || !bp.result || !_cl.parsed) return out;
+    var L = (_cl.parsed.seq || '').length;
+    bp.result.hits.forEach(function (h, i) {
+      if (!bpHitVisible(h, i)) return;
+      var name = h.name + (h.mismatches ? ' (' + h.mismatches + ' mm)' : ''), col = h.direction === 1 ? COL_FWD : COL_REV;
+      function add(s, e) { out.push({ name: name, type: 'primer_bind', start: s, end: e, direction: h.direction, color: col, _bp: i }); }
+      if (h.start + h.length > L) { add(h.start, L); add(0, h.start + h.length - L); } else add(h.start, h.start + h.length);
+    });
+    return out;
+  }
+  function adjust(props) {
+    try {
+      if (!props || !_cl.parsed) return props;
+      st();
+      var hid = hiddenKeys(), anns = (props.annotations || []).filter(function (a) { return !hid[(a.name || '') + '|' + a.start + '|' + a.end]; }).concat(bpAnnotations()), p2 = {};
+      for (var k in props) p2[k] = props[k];
+      p2.annotations = anns;
+      return p2;
+    } catch (e) { return props; }
+  }
+  function visibleAnnotations() { try { return adjust({ annotations: _clBaseAnnotations() }).annotations; } catch (e) { return []; } }
+  function hookViewer() {
+    var sv = window.seqviz;
+    if (!sv || sv.__apHooked) return;
+    try {
+      if (typeof sv.Viewer === 'function') { var origV = sv.Viewer; sv.Viewer = function (el, props) { return origV.call(this, el, adjust(props)); }; }
+      if (typeof sv.SeqViz === 'function' && window.React) {
+        var Orig = sv.SeqViz; sv.SeqViz = function (props) { return window.React.createElement(Orig, adjust(props)); };
+      }
+      sv.__apHooked = true;
+    } catch (e) { /* a frozen module object: the toggles then simply have no effect on the map */ }
+  }
+  function mapRefresh() { if (typeof _clRenderSeqViz === 'function') _clRenderSeqViz(); }
+
+  /* ---- 1. per-feature show / hide in the Features table ----------------------------------------------------- */
+  function fvCounts() { st(); var anns = (_cl.parsed && _cl.parsed.annotations) || []; return { total: anns.length, shown: anns.filter(function (a) { return !_cl.hiddenFeat[sig(a)]; }).length }; }
+  function fvUpdateBar() {
+    var bar = document.getElementById('cl-fv-bar'); if (!bar) return;
+    var c = fvCounts(); bar.querySelector('.fv-n').textContent = 'On the map: ' + c.shown + ' of ' + c.total;
+  }
+  function fvDecorate() {
+    var hd = document.querySelector('[onclick="_clToggleFeatures()"]'); if (!hd || !_cl.parsed) return;
+    st();
+    var panel = hd.parentElement, table = panel.querySelector('table'); if (!table || table.getAttribute('data-fv')) return;
+    table.setAttribute('data-fv', '1');
+    var anns = _cl.parsed.annotations || [], hr = table.querySelector('thead tr');
+    if (hr) { var th = document.createElement('th'); th.style.cssText = 'padding:.25rem .3rem;font-size:.6rem;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;font-weight:600;width:34px;text-align:center'; th.textContent = 'Map'; th.title = 'Show this feature on the map'; hr.insertBefore(th, hr.firstChild); }
+    [].forEach.call(table.querySelectorAll('tbody tr'), function (tr) {
+      var col = tr.querySelector('input[type=color]'), m = col && /_clFeatColor\((\d+),/.exec(col.getAttribute('onchange') || '');
+      if (!m) { var cs = tr.querySelector('td[colspan]'); if (cs) cs.colSpan = (parseInt(cs.getAttribute('colspan'), 10) || 6) + 1; else tr.insertBefore(document.createElement('td'), tr.firstChild); return; }
+      var a = anns[+m[1]]; if (!a) return;
+      var td = document.createElement('td'); td.style.cssText = 'padding:.2rem .3rem;text-align:center';
+      var cb = document.createElement('input'); cb.type = 'checkbox'; cb.className = 'cl-fv-cb'; cb.checked = !_cl.hiddenFeat[sig(a)]; cb.title = 'Show on the map'; cb.style.cssText = 'width:16px;height:16px;cursor:pointer;margin:0';
+      cb.setAttribute('data-sig', sig(a));
+      cb.onchange = function () { if (cb.checked) delete _cl.hiddenFeat[sig(a)]; else _cl.hiddenFeat[sig(a)] = true; tr.style.opacity = cb.checked ? '' : '.5'; fvUpdateBar(); mapRefresh(); };
+      if (!cb.checked) tr.style.opacity = '.5';
+      td.appendChild(cb); tr.insertBefore(td, tr.firstChild);
+    });
+    var wrap = table.parentElement, bar = document.createElement('div'); bar.id = 'cl-fv-bar';
+    bar.style.cssText = 'display:flex;gap:.7rem;align-items:center;flex-wrap:wrap;padding:.3rem .6rem;font-size:.72rem;color:#8a7f72;background:#fff;border-top:1px solid #f0ebe3';
+    bar.innerHTML = '<span class="fv-n"></span><a href="#" data-fv="all" style="color:#5b7a5e">show all</a><a href="#" data-fv="none" style="color:#5b7a5e">hide all</a>';
+    bar.onclick = function (ev) {
+      var a = ev.target.closest && ev.target.closest('a[data-fv]'); if (!a) return; ev.preventDefault();
+      _cl.hiddenFeat = {}; if (a.getAttribute('data-fv') === 'none') anns.forEach(function (x) { _cl.hiddenFeat[sig(x)] = true; });
+      [].forEach.call(table.querySelectorAll('.cl-fv-cb'), function (c) { c.checked = !_cl.hiddenFeat[c.getAttribute('data-sig')]; c.closest('tr').style.opacity = c.checked ? '' : '.5'; });
+      fvUpdateBar(); mapRefresh();
+    };
+    wrap.parentElement.insertBefore(bar, wrap); fvUpdateBar();
+  }
+
+  /* ---- 2. the folded "name, +N" label on the circular map ---------------------------------------------------- */
+  var popAt = 0;
+  function closePop() { var p = document.getElementById('cl-grp-pop'); if (p) p.remove(); }
+  function showGroupPop(x, y, names) {
+    closePop();
+    var p = document.createElement('div'); p.id = 'cl-grp-pop';
+    p.style.cssText = 'position:fixed;z-index:3000;background:#faf8f4;border:1px solid #d5cec0;border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.2);padding:.5rem .6rem;max-width:min(340px,94vw);max-height:60vh;overflow:auto;font-size:.76rem;color:#4a4139;left:' + Math.max(8, Math.min(x, window.innerWidth - 350)) + 'px;top:' + Math.max(8, Math.min(y + 8, window.innerHeight - 120)) + 'px';
+    var h = '<div style="font-size:.64rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600;margin-bottom:.3rem">Also here (' + names.length + ')</div>';
+    names.forEach(function (a, i) {
+      h += '<div style="display:flex;align-items:center;gap:.4rem;padding:.2rem 0;border-top:1px solid #f0ebe3"><span style="width:12px;height:12px;border-radius:3px;background:' + E(a.color || '#95a5a6') + ';flex:0 0 auto"></span>' +
+           '<span style="flex:1;overflow-wrap:anywhere"><b>' + E(a.name) + '</b> <span style="color:#8a7f72;font-family:monospace;font-size:.7rem">' + a.start + '..' + a.end + ' ' + (a.direction === -1 ? '\u2190' : '\u2192') + '</span></span>' +
+           '<button data-i="' + i + '" style="font-size:.68rem;border:1px solid #d5cec0;background:#fff;border-radius:4px;padding:.05rem .4rem;cursor:pointer">hide</button></div>';
+    });
+    h += '<div style="margin-top:.35rem;font-size:.68rem;color:#8a7f72">The map folds labels that would overlap. Hide a few to give the rest room, or use the Features table.</div>';
+    p.innerHTML = h; document.body.appendChild(p); popAt = Date.now();
+    p.onclick = function (ev) {
+      var b = ev.target.closest && ev.target.closest('button[data-i]'); if (!b) return;
+      var a = names[+b.getAttribute('data-i')];
+      if (a._bp != null) _cl.bp.hidden[a._bp] = true; else _cl.hiddenFeat[sig(a)] = true;
+      closePop(); decorateAgain(); mapRefresh();
+    };
+  }
+  /* SeqViz re-draws a folded label as one line per name while the mouse is over it, which swaps the DOM between mouse-down
+     and mouse-up (so a plain click never lands on the label). Listen on pointerdown instead: it works for touch too. */
+  function isGroupLabel(t) { return /,\s*\+\d+$/.test((t.textContent || '').trim()) || t.querySelectorAll('tspan').length >= 2; }
+  function onMapDown(ev) {
+    var t = ev.target; while (t && t !== this && t.tagName !== 'text') t = t.parentNode;
+    if (!t || t === this || !isGroupLabel(t)) return;
+    var labelled = {}; [].forEach.call(this.querySelectorAll('text'), function (x) { if (!x.querySelector('tspan')) labelled[(x.textContent || '').trim()] = true; });
+    var seen = {}, rest = visibleAnnotations().filter(function (a) { var k = a.name + '|' + a.start; if (labelled[a.name] || seen[k]) return false; seen[k] = true; return true; });
+    if (rest.length) showGroupPop(ev.clientX, ev.clientY, rest);
+  }
+  function mapHooks() {
+    var mount = document.getElementById('cl-seqviz-mount'); if (!mount || mount.__apClick) return;
+    mount.__apClick = true; mount.addEventListener('pointerdown', onMapDown, true);
+  }
+  document.addEventListener('click', function (ev) { var p = document.getElementById('cl-grp-pop'); if (p && !p.contains(ev.target) && Date.now() - popAt > 500) closePop(); });
+  document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') closePop(); });
+
+  /* ---- 3. primers that can bind ------------------------------------------------------------------------------- */
+  function bpScan() {
+    st(); var bp = _cl.bp; if (!_cl.parsed || !_cl.parsed.seq) return;
+    var tok = ++bp.tok; bp.loading = true; bp.err = ''; bpRender();
+    api('POST', '/api/cloning/primer-binding', { seq: _cl.parsed.seq, circular: !isLinear(), min_match: bp.min, max_mismatch: bp.mm, min_len: Math.max(bp.min, 18) })
+      .then(function (r) { if (tok !== bp.tok) return; bp.result = r; bp.hidden = {}; bp.loading = false; bp.forSeq = _cl.parsed; if (bp.project && r.projects.indexOf(bp.project) < 0) bp.project = ''; bpRender(); mapRefresh(); })
+      .catch(function (e) { if (tok !== bp.tok) return; bp.loading = false; bp.err = (e && e.message) || String(e); bpRender(); });
+  }
+  function bpCounts() {
+    st(); var bp = _cl.bp, hits = (bp.result && bp.result.hits) || [], shown = 0;
+    hits.forEach(function (h, i) { if (bpHitVisible(h, i)) shown++; });
+    return { total: hits.length, shown: shown };
+  }
+  function bpRender() {
+    var host = document.getElementById('cl-bp'); if (!host) return;
+    st(); var bp = _cl.bp, r = bp.result, c = bpCounts(), hits = (r && r.hits) || [];
+    var h = '<div data-bp="toggle" style="display:flex;align-items:center;justify-content:space-between;padding:.35rem .8rem;cursor:pointer;background:#faf8f4;user-select:none">' +
+      '<div style="display:flex;align-items:center;gap:.7rem;flex-wrap:wrap"><span style="font-size:.68rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600">Primers that bind' + (r ? ' (' + c.total + ')' : '') + '</span>' +
+      '<label onclick="event.stopPropagation()" style="display:flex;align-items:center;gap:.3rem;font-size:.74rem;color:#4a4139;cursor:pointer"><input type="checkbox" data-bp="master"' + (bp.show ? ' checked' : '') + ' style="width:16px;height:16px;margin:0"> show on map' + (bp.show && r ? ' <span style="color:#8a7f72">(' + c.shown + ')</span>' : '') + '</label>' +
+      (bp.loading ? '<span style="font-size:.7rem;color:#8a7f72">scanning\u2026</span>' : '') + (bp.err ? '<span style="font-size:.7rem;color:#c0392b">' + E(bp.err) + '</span>' : '') + '</div>' +
+      '<span style="font-size:.7rem;color:#8a7f72;display:inline-block;transform:rotate(' + (bp.open ? '180' : '0') + 'deg)">\u25bc</span></div>';
+    if (bp.open) {
+      function sel(id, label, val, opts) { return '<label style="display:flex;align-items:center;gap:.3rem">' + label + '<select data-bp="' + id + '" style="padding:.15rem .3rem;font-size:.74rem;border:1px solid #d5cec0;border-radius:4px">' + opts.map(function (o) { return '<option value="' + o + '"' + (String(o) === String(val) ? ' selected' : '') + '>' + o + '</option>'; }).join('') + '</select></label>'; }
+      h += '<div style="display:flex;gap:.9rem;flex-wrap:wrap;align-items:center;padding:.4rem .8rem;font-size:.74rem;color:#4a4139;border-top:1px solid #f0ebe3">' +
+        sel('min', '3\u2032 end must match \u2265', bp.min, [12, 15, 18, 20, 22]) + ' bases' + sel('mm', 'mismatches \u2264', bp.mm, [0, 1, 2, 3]) +
+        (r && r.projects.length ? '<label style="display:flex;align-items:center;gap:.3rem">project<select data-bp="project" style="padding:.15rem .3rem;font-size:.74rem;border:1px solid #d5cec0;border-radius:4px;max-width:160px"><option value="">all</option>' + r.projects.map(function (p) { return '<option value="' + E(p) + '"' + (p === bp.project ? ' selected' : '') + '>' + E(p) + '</option>'; }).join('') + '</select></label>' : '') +
+        '<a href="#" data-bp="all" style="color:#5b7a5e">show all</a><a href="#" data-bp="none" style="color:#5b7a5e">hide all</a></div>';
+      if (r) {
+        h += '<div style="padding:.1rem .8rem .3rem;font-size:.68rem;color:#8a7f72">' + r.primers_checked + ' primers checked' + (r.skipped_short ? ', ' + r.skipped_short + ' skipped (shorter than the 3\u2032 match)' : '') + '. A primer binds when its 3\u2032 end matches exactly; anything un-annealed at its 5\u2032 end is shown as a tail.</div>';
+        if (!hits.length) h += '<div style="padding:.5rem .8rem;font-size:.78rem;color:#8a7f72">No primer in the library binds this sequence at these settings. Try a shorter 3\u2032 match or allow a mismatch.</div>';
+        else {
+          h += '<div style="max-height:240px;overflow:auto;border-top:1px solid #f0ebe3"><table style="width:100%;border-collapse:collapse;font-size:.76rem"><tbody>';
+          hits.forEach(function (x, i) {
+            var vis = !bp.hidden[i], other = bp.project && x.project !== bp.project, col = x.direction === 1 ? COL_FWD : COL_REV;
+            h += '<tr style="border-bottom:1px solid #f0ebe3;' + (!vis || other ? 'opacity:.45' : '') + '"><td style="padding:.2rem .4rem;text-align:center;width:30px"><input type="checkbox" data-bp-hit="' + i + '"' + (vis ? ' checked' : '') + ' style="width:16px;height:16px;margin:0"></td>' +
+              '<td style="width:14px"><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:' + col + '"></span></td>' +
+              '<td style="padding:.2rem .4rem;color:#4a4139;overflow-wrap:anywhere"><b>' + E(x.name) + '</b>' + (x.project ? ' <span style="color:#8a7f72;font-size:.68rem">' + E(x.project) + '</span>' : '') + '</td>' +
+              '<td style="padding:.2rem .4rem;color:#8a7f72;font-family:monospace;font-size:.7rem;white-space:nowrap">' + (x.direction === 1 ? '\u2192' : '\u2190') + ' ' + (x.start + 1) + '..' + (x.wraps ? ((x.start + x.length - 1) % (_cl.parsed.seq.length)) + 1 : x.start + x.length) + (x.wraps ? ' (over origin)' : '') + '</td>' +
+              '<td style="padding:.2rem .4rem;color:#8a7f72;font-size:.7rem">' + x.anneal_len + '/' + x.primer_len + ' nt' + (x.mismatches ? ', ' + x.mismatches + ' mismatch' + (x.mismatches > 1 ? 'es' : '') : '') + (x.tail_len ? ', ' + x.tail_len + ' nt tail' : '') + (x.full ? ' \u00b7 full match' : '') + '</td></tr>';
+          });
+          h += '</tbody></table></div>';
+        }
+      } else if (!bp.loading) h += '<div style="padding:.5rem .8rem;font-size:.78rem;color:#8a7f72">Tick \u201cshow on map\u201d to scan the primer library against this sequence.</div>';
+    }
+    host.innerHTML = h;
+  }
+  function bpEnsurePanel() {
+    var mount = document.getElementById('cl-seqviz-mount'); if (!mount || !_cl.parsed) return;
+    st(); var host = document.getElementById('cl-bp');
+    if (!host) {
+      host = document.createElement('div'); host.id = 'cl-bp'; host.style.cssText = 'border-bottom:1px solid #e8e2d8';
+      mount.parentElement.insertBefore(host, mount);
+      host.addEventListener('click', function (ev) {
+        var bp = _cl.bp, t = ev.target.closest && ev.target.closest('[data-bp]'); if (!t) return;
+        var k = t.getAttribute('data-bp');
+        if (k === 'toggle') { bp.open = !bp.open; if (bp.open && !bp.result && !bp.loading) { bp.show = true; bpScan(); } else bpRender(); }
+        else if (k === 'all' || k === 'none') { ev.preventDefault(); ((bp.result && bp.result.hits) || []).forEach(function (x, i) { if (k === 'all') delete bp.hidden[i]; else bp.hidden[i] = true; }); bpRender(); mapRefresh(); }
+      });
+      host.addEventListener('change', function (ev) {
+        var bp = _cl.bp, t = ev.target, k = t.getAttribute('data-bp'), hi = t.getAttribute('data-bp-hit');
+        if (hi != null) { if (t.checked) delete bp.hidden[hi]; else bp.hidden[hi] = true; bpRender(); mapRefresh(); }
+        else if (k === 'master') { bp.show = t.checked; if (bp.show && !bp.result && !bp.loading) bpScan(); else { bpRender(); mapRefresh(); } }
+        else if (k === 'min') { bp.min = parseInt(t.value, 10); bpScan(); }
+        else if (k === 'mm') { bp.mm = parseInt(t.value, 10); bpScan(); }
+        else if (k === 'project') { bp.project = t.value; bpRender(); mapRefresh(); }
+      });
+      bpRender();
+    }
+    if (_cl.bp.forSeq !== _cl.parsed) {                      // a different sequence was loaded: results no longer apply
+      var had = _cl.bp.show || _cl.bp.result; _cl.bp.forSeq = _cl.parsed; _cl.bp.result = null; _cl.bp.hidden = {}; _cl.hiddenFeat = {};
+      if (_cl.bp.show && !_cl.bp.loading) bpScan(); else if (had) bpRender();
+    }
+  }
+
+  /* ---- iPCR tab: overhangs are detected automatically ---------------------------------------------------------- */
+  function ipcrDecorate() {
+    ['cl-ipcr-p1', 'cl-ipcr-p2'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el && el.getAttribute('data-ap') !== '1') { el.setAttribute('data-ap', '1'); el.placeholder = 'Paste the whole primer, overhang included (the overhang is detected automatically)'; }
+    });
+    var r = _cl.ipcr && _cl.ipcr.expanded && _cl.ipcr.result && _cl.ipcr.result.primary;
+    if (!r || r.fwd_anneal_len == null) return;
+    var leaves = [].filter.call(document.querySelectorAll('#content div'), function (d) { return d.children.length === 0 && /^binds at /.test(d.textContent) && !d.getAttribute('data-ap-ann'); });
+    leaves.slice(0, 2).forEach(function (d, i) {
+      var an = i === 0 ? r.fwd_anneal_len : r.rev_anneal_len, tl = i === 0 ? r.fwd_tail_len : r.rev_tail_len;
+      d.setAttribute('data-ap-ann', '1'); d.textContent += ' \u00b7 anneals ' + an + ' nt' + (tl ? ' + ' + tl + ' nt overhang' : ' (no overhang)');
+    });
+  }
+  function injectStyles() {
+    if (document.getElementById('ap-styles')) return;
+    var st = document.createElement('style'); st.id = 'ap-styles';
+    st.textContent = '@media (max-width:640px){#cl-bp table,#cl-bp tbody{display:block;width:100%}#cl-bp tr{display:flex;flex-wrap:wrap;align-items:center;gap:.1rem .5rem;padding:.35rem .6rem;border-bottom:1px solid #f0ebe3}' +
+      '#cl-bp td{display:block;padding:.05rem 0!important;border:0}#cl-bp td:nth-child(3){flex:1 1 0;min-width:0}#cl-bp td:nth-child(4),#cl-bp td:nth-child(5){flex:0 0 100%;padding-left:2.1rem!important}}';
+    document.head.appendChild(st);
+  }
+
+  /* ---- glue ---------------------------------------------------------------------------------------------------- */
+  function decorateAgain() { fvDecorate(); bpEnsurePanel(); mapHooks(); ipcrDecorate(); }
+  var pending = false;
+  function schedule() { if (pending) return; pending = true; requestAnimationFrame(function () { pending = false; try { decorateAgain(); } catch (e) { if (window.console) console.warn('annotations-primers:', e && e.message ? e.message : e); } }); }
+  var origRSV = _clRenderSeqViz;
+  _clRenderSeqViz = function () { hookViewer(); var r = origRSV.apply(this, arguments); setTimeout(mapHooks, 80); return r; };
+  window._clRenderSeqViz = _clRenderSeqViz;
+  function start() { injectStyles(); var c = document.getElementById('content'); if (!c || !window.MutationObserver) return; new MutationObserver(schedule).observe(c, { childList: true, subtree: true }); schedule(); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();
+/* END (annotations-primers) */

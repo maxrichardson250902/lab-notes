@@ -1192,3 +1192,12 @@ def workflow_task_done(body: dict):
             (date, now))
         conn.commit()
     return {"added": True}
+
+
+# ── route order fix (route-order-fix) ─────────────────────────────────────────────────────────────
+# FastAPI answers a request with the FIRST route that matches. "/workflow/{date}" is defined above
+# "/workflow/projects" and "/workflow/blocks-by-group", so those two were answered as if "projects" /
+# "blocks-by-group" were a date (an empty day), and the Notebook's project books never loaded any blocks.
+# Literal paths must come before the "{date}" ones.
+router.routes[:] = ([r for r in router.routes if "{" not in getattr(r, "path", "")] +
+                    [r for r in router.routes if "{" in getattr(r, "path", "")])

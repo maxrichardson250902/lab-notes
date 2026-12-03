@@ -3701,3 +3701,77 @@ if (document.readyState === 'loading') {
 
 // Register with core
 registerView('import_data', renderDnaManager, {wide:true});
+
+
+/* BEGIN (resistance-review) */
+/* ── Review resistance calls (resistance-review) ─────────────────────────────────────────────────────────────────────
+   Next to "Rescan .gb files for resistance": shows, per plasmid, the current resistance label against what the (fixed)
+   detector finds in its .gb file and WHICH FEATURE it came from, so you can apply only the changes you agree with.
+   GET /api/plasmids/resistance-preview, POST /api/plasmids/resistance-apply. */
+(function () {
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function injectStyles() {
+    if (document.getElementById('rr-styles')) return;
+    var st = document.createElement('style'); st.id = 'rr-styles';
+    st.textContent = '.rr-ov{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(40,34,28,.45);z-index:5000;display:flex;align-items:center;justify-content:center;padding:12px}' +
+      '.rr-box{background:#faf8f4;border:1px solid #d5cec0;border-radius:10px;width:min(720px,100%);max-height:92vh;overflow:auto;padding:16px 18px;box-sizing:border-box;color:#4a4139}' +
+      '.rr-row{display:flex;gap:.7rem;align-items:flex-start;padding:.55rem 0;border-top:1px solid #ece6db}.rr-row input{width:18px;height:18px;margin:.15rem 0 0;flex:0 0 auto}' +
+      '.rr-pill{display:inline-block;font-size:.72rem;padding:.05rem .45rem;border-radius:999px;margin:0 .25rem .15rem 0}.rr-del{background:#f6dcd8;color:#8a2a1c;text-decoration:line-through}.rr-add{background:#dcebdd;color:#235a2c}.rr-keep{background:#ece6db;color:#6b6054}' +
+      '.rr-why{font-size:.72rem;color:#8a7f72;margin-top:.1rem;overflow-wrap:anywhere}.rr-act{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.8rem;position:sticky;bottom:-1px;background:#faf8f4;padding:.6rem 0 .1rem;border-top:1px solid #e5dfd4}' +
+      '@media (max-width:640px){.rr-ov{padding:0}.rr-box{width:100%;height:100%;max-height:100%;border-radius:0;border:0;padding:14px}.rr-act .btn{min-height:40px}}';
+    document.head.appendChild(st);
+  }
+  function close() { var o = document.getElementById('rr-ov'); if (o) o.remove(); document.removeEventListener('keydown', onKey); }
+  function onKey(e) { if (e.key === 'Escape') close(); }
+  async function open() {
+    injectStyles(); close();
+    var ov = document.createElement('div'); ov.id = 'rr-ov'; ov.className = 'rr-ov'; ov.innerHTML = '<div class="rr-box"><div style="font-size:.9rem;color:#8a7f72">Reading the .gb files\u2026</div></div>';
+    document.body.appendChild(ov); document.addEventListener('keydown', onKey);
+    ov.addEventListener('click', function (ev) { if (ev.target === ov) close(); });
+    var d; try { d = await api('GET', '/api/plasmids/resistance-preview'); } catch (e) { ov.firstChild.innerHTML = '<div style="color:#c0392b">Could not read the plasmids: ' + E(e.message || e) + '</div><div class="rr-act"><button class="btn btn-sm" data-rr="close">Close</button></div>'; ov.onclick = function (ev) { if (ev.target.getAttribute && ev.target.getAttribute('data-rr') === 'close') close(); }; return; }
+    var box = ov.firstChild, ch = d.changes || [];
+    var h = '<div style="display:flex;justify-content:space-between;align-items:center;gap:.6rem"><div style="font-size:1.1rem;font-weight:600">Review resistance calls</div><button class="btn btn-sm" data-rr="close" aria-label="Close">\u00d7</button></div>' +
+      '<div style="font-size:.78rem;color:#8a7f72;margin:.35rem 0 .5rem;line-height:1.45">Compares each plasmid\u2019s resistance label with what its .gb file actually annotates (marker genes only: not primers, promoters, tags or DNA sequence). ' +
+      d.checked + ' plasmid' + (d.checked === 1 ? '' : 's') + ' with a .gb file checked, ' + d.unchanged + ' already match.</div>';
+    if (!ch.length) h += '<div style="padding:.8rem 0;font-size:.85rem">Nothing to change: every label already matches its .gb file.</div><div class="rr-act"><button class="btn btn-sm" data-rr="close">Close</button></div>';
+    else {
+      h += '<div style="font-size:.78rem;margin-bottom:.2rem">Tick the changes to apply (' + ch.length + ' plasmid' + (ch.length === 1 ? '' : 's') + '):</div><div id="rr-list">';
+      ch.forEach(function (c) {
+        var cur = (c.current || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean), keep = cur.filter(function (x) { return c.removed.indexOf(x.toLowerCase()) < 0; }),
+            gone = cur.filter(function (x) { return c.removed.indexOf(x.toLowerCase()) >= 0; }),
+            came = (c.detected || '').split(',').map(function (x) { return x.trim(); }).filter(function (x) { return x && c.added.indexOf(x.toLowerCase()) >= 0; });   // show the names as written, not the lower-cased comparison keys
+        var why = (c.evidence || []).map(function (e) { return E(e.antibiotic) + ' \u2190 ' + E(e.feature) + ' \u201c' + E(e.label || e.matched) + '\u201d ' + e.start + '..' + e.end; }).join(' \u00b7 ');
+        h += '<label class="rr-row"><input type="checkbox" data-id="' + c.id + '" checked><span style="flex:1;min-width:0"><b>' + E(c.name) + '</b><br>' +
+          keep.map(function (x) { return '<span class="rr-pill rr-keep">' + E(x) + '</span>'; }).join('') +
+          gone.map(function (x) { return '<span class="rr-pill rr-del">' + E(x) + '</span>'; }).join('') + came.map(function (x) { return '<span class="rr-pill rr-add">+ ' + E(x) + '</span>'; }).join('') +
+          (!cur.length ? '<span class="rr-pill rr-keep">(blank)</span>' : '') +
+          '<div class="rr-why">' + (why ? 'found in: ' + why : 'no resistance gene is annotated in this .gb file' + (c.removed.length ? ' (a primer, a tag, or a typed-in value)' : '')) + '</div></span></label>';
+      });
+      h += '</div><div class="rr-act"><button class="btn btn-sm" data-rr="apply" style="background:#5b7a5e;color:#fff;border:none;font-weight:600">Apply selected</button><button class="btn btn-sm" data-rr="close">Close</button></div>';
+    }
+    box.innerHTML = h;
+    var upd = function () { var n = box.querySelectorAll('#rr-list input:checked').length, b = box.querySelector('[data-rr=apply]'); if (b) { b.textContent = 'Apply selected (' + n + ')'; b.disabled = !n; } };
+    upd(); box.addEventListener('change', upd);
+    box.addEventListener('click', async function (ev) {
+      var t = ev.target.closest && ev.target.closest('[data-rr]'); if (!t) return;
+      if (t.getAttribute('data-rr') === 'close') { close(); return; }
+      if (t.getAttribute('data-rr') === 'apply') {
+        var ids = [].map.call(box.querySelectorAll('#rr-list input:checked'), function (i) { return parseInt(i.getAttribute('data-id'), 10); });
+        t.disabled = true;
+        try { var r = await api('POST', '/api/plasmids/resistance-apply', { ids: ids }); toast(r.updated + ' plasmid' + (r.updated === 1 ? '' : 's') + ' updated.'); close(); if (typeof _dnaRefresh === 'function') _dnaRefresh(); }
+        catch (e) { toast('Error: ' + (e.message || e)); t.disabled = false; }
+      }
+    });
+  }
+  function addButton() {
+    var b = document.querySelector('button[onclick="_dnaRescanResistance()"]');
+    if (!b || document.getElementById('dna-rr-btn')) return;
+    var nb = document.createElement('button'); nb.id = 'dna-rr-btn'; nb.className = 'btn btn-sm'; nb.textContent = '\uD83D\uDD0E Review resistance calls'; nb.title = 'See what a rescan would change, and apply only what you agree with';
+    nb.style.cssText = 'font-size:.78rem;color:#8a7f72;margin-right:.4rem'; nb.onclick = open; b.parentNode.insertBefore(nb, b);
+  }
+  var pending = false;
+  function schedule() { if (pending) return; pending = true; requestAnimationFrame(function () { pending = false; try { addButton(); } catch (e) { if (window.console) console.warn('resistance-review:', e && e.message ? e.message : e); } }); }
+  function start() { var c = document.getElementById('content'); if (!c || !window.MutationObserver) return; new MutationObserver(schedule).observe(c, { childList: true, subtree: true }); schedule(); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();
+/* END (resistance-review) */

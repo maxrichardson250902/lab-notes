@@ -410,6 +410,53 @@ body.auto-hide-sidebar .sidebar-peek-zone { position:fixed; top:0; left:0; width
   header { position:static }
 }
 
+/* ── DNA Manager on phones: one card per row (dna-phone-cards) ───────────────────────────────
+   static/core.js labels every cell from its column header and adds the sort bar; this lays it out. */
+.ph-sortbar { display:none }
+@media (max-width: 640px) {
+  .ph-sortbar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:2px 0 10px; font-size:13px; color:#8a7f72 }
+  .ph-sortbar > label:first-child { flex:1 1 150px; display:flex; align-items:center; gap:6px; min-width:0 }
+  .ph-sortbar select { flex:1 1 auto; min-width:0; font-size:14px; padding:6px 8px; border:1px solid #d5cec0; border-radius:8px; background:#fffdf9; color:#4a4139 }
+  .ph-sortbar button { min-height:34px; min-width:38px; padding:4px 10px; font-size:15px; border:1px solid #d5cec0; border-radius:8px; background:#fffdf9; color:#4a4139; cursor:pointer }
+  .ph-sortbar .ph-all { display:flex; align-items:center; gap:6px; white-space:nowrap }
+  .ph-sortbar .ph-all input { width:20px; height:20px; margin:0 }
+
+  #dna-table-area .dna-table-wrap { overflow:visible }
+  #dna-table-area table.dna-table[data-ph], #dna-table-area table.dna-table[data-ph] tbody { display:block; width:100% }
+  #dna-table-area table.dna-table[data-ph] thead { display:none }
+  #dna-table-area table.dna-table[data-ph] tr { display:flex; flex-wrap:wrap; align-items:center; gap:3px 12px; background:#fffdf9; border:1px solid #e3dccf; border-radius:10px; padding:9px 11px; margin:0 0 9px }
+  #dna-table-area table.dna-table[data-ph] tr:hover td { background:transparent }
+  #dna-table-area table.dna-table[data-ph] tr.dna-group-row { display:block; background:none; border:0; padding:8px 2px 2px; margin:0 }
+  #dna-table-area table.dna-table[data-ph] td { display:block; border:0; padding:2px 0; min-width:0; width:auto }
+  #dna-table-area table.dna-table[data-ph] tr.dna-group-row td { display:block; width:auto }
+
+  #dna-table-area td.ph-sel { order:0 }
+  #dna-table-area td.ph-sel input { width:20px; height:20px; margin:0 }
+  #dna-table-area td.ph-name { order:1; flex:1 1 0; font-size:15px; font-weight:600; white-space:normal; overflow-wrap:anywhere }
+  #dna-table-area td.ph-act { order:2; margin-left:auto; white-space:nowrap }
+  #dna-table-area td.ph-act .dna-info, #dna-table-area td.ph-act .dna-del { display:inline-block; padding:6px 10px; font-size:19px; line-height:1 }
+  #dna-table-area td.ph-seq { order:3; flex:0 0 100% }
+  #dna-table-area td.ph-seq code { display:block; white-space:normal; overflow-wrap:anywhere; word-break:break-all; font-size:12px; line-height:1.5 }
+  #dna-table-area td.ph-field { order:4; font-size:13px; max-width:100%; overflow-wrap:anywhere }
+  #dna-table-area td.ph-field .dna-project-badge, #dna-table-area td.ph-field .dna-type-badge, #dna-table-area td.ph-field .dna-resist-badge, #dna-table-area td.ph-tools .dna-gb-link { white-space:normal; overflow-wrap:anywhere }
+  #dna-table-area td.ph-field::before { content:attr(data-label); margin-right:5px; font-size:10.5px; letter-spacing:.05em; text-transform:uppercase; color:#8a7f72 }
+  #dna-table-area td.ph-tools { order:5; font-size:18px }
+  #dna-table-area td.ph-empty { display:none !important }
+
+  /* the project filter / search boxes never stretch past the screen (a long project name widens a select) */
+  .dna-search-bar { flex-wrap:wrap; gap:6px 8px }
+  .dna-search-bar > .dna-search-count { flex:0 0 100% }
+  .dna-search-bar > div { flex:1 1 100%; min-width:0; max-width:100% }
+  .dna-search-bar select { flex:1 1 100%; width:100%; min-width:0; max-width:100%; box-sizing:border-box }
+  .dna-search-bar .dna-search-input-wrap { flex:1 1 100%; min-width:0 }
+  .dna-search-bar .dna-search-input { width:100%; max-width:100%; box-sizing:border-box }
+  .dna-bulk-bar select { max-width:100%; min-width:0 }
+
+  /* the old inline "add" form (five inputs in a row) wraps instead of running off the screen */
+  .dna-add-row { flex-wrap:wrap }
+  .dna-add-row .dna-input { flex:1 1 100% !important; min-width:0 }
+}
+
 </style>
 </head>
 <body>
@@ -464,6 +511,9 @@ body.auto-hide-sidebar .sidebar-peek-zone { position:fixed; top:0; left:0; width
     </div>
     <div class="nav-item" id="nav-cloning" onclick="setView('cloning')">
       <span>&#129516;</span><span>Cloning</span>
+    </div>
+    <div class="nav-item" id="nav-codon" onclick="setView('codon')">
+      <span>&#128300;</span><span>Codon Tools</span>
     </div>
     <div class="nav-item" id="nav-sanger" onclick="setView('sanger')">
       <span>&#129514;</span><span>Sanger</span>
@@ -1431,6 +1481,63 @@ window.closeGlobalSearch = closeGlobalSearch;
 window._setSearchFilter = _setSearchFilter;
 window._openSearchResult = _openSearchResult;
 
+/* ── DNA Manager on phones: cards (dna-phone-cards) ──────────────────────────────────────────
+   style.css ("DNA Manager on phones") lays each table row out as a card. This labels every cell from its column
+   header, tags its role (select / name / sequence / field / tools / actions), hides empty cells, and adds a sort
+   bar (the header row is hidden on phones). It runs whenever the DNA table area is redrawn. */
+(function () {
+  function clean(t) { return (t || '').replace(/[\u25B2\u25BC\u2195]/g, '').replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim(); }
+  function process() {
+    var area = document.getElementById('dna-table-area'); if (!area) return;
+    [].forEach.call(area.querySelectorAll('.dna-table-wrap > table.dna-table:not([data-ph])'), function (t) {
+      t.setAttribute('data-ph', '1');
+      var ths = [].slice.call(t.querySelectorAll('thead th')), labels = ths.map(function (th) { return clean(th.textContent); });
+      [].forEach.call(t.tBodies[0] ? t.tBodies[0].rows : [], function (tr) {
+        if (tr.classList.contains('dna-group-row')) return;
+        [].forEach.call(tr.cells, function (td, i) {
+          var lab = labels[i] || '', txt = (td.textContent || '').trim(), role = 'ph-field';
+          if (td.querySelector('input[type=checkbox]')) role = 'ph-sel';
+          else if (td.classList.contains('dna-cell-name')) role = 'ph-name';
+          else if (td.classList.contains('dna-cell-seq')) role = 'ph-seq';
+          else if (td.querySelector('.dna-info, .dna-del')) role = 'ph-act';
+          else if (/^(\.gb|links)$/i.test(lab)) role = 'ph-tools';
+          td.classList.add(role); if (lab) td.setAttribute('data-label', lab);
+          var hasThing = td.querySelector('input, a, img, svg');
+          if (role === 'ph-field' && (txt === '' || /^[\u2014\u2013-]$/.test(txt)) && !hasThing) td.classList.add('ph-empty');
+          if (role === 'ph-tools' && txt === '' && !hasThing) td.classList.add('ph-empty');
+        });
+      });
+      var sortable = ths.filter(function (th) { return th.classList.contains('dna-th-sort'); }), allBox = t.querySelector('thead input[type=checkbox]');
+      if (!sortable.length && !allBox) return;
+      var bar = document.createElement('div'), active = null; bar.className = 'ph-sortbar';
+      if (sortable.length) {
+        var lab = document.createElement('label'), sel = document.createElement('select'); lab.appendChild(document.createTextNode('Sort by ')); lab.appendChild(sel);
+        sortable.forEach(function (th, k) {
+          var o = document.createElement('option'); o.value = String(k); o.textContent = clean(th.textContent);
+          var ar = th.querySelector('.dna-sort-arrow:not(.dna-sort-neutral)');
+          if (ar) { active = th; o.selected = true; o.textContent += /\u25B2/.test(ar.textContent) ? ' \u25B2' : ' \u25BC'; }
+          sel.appendChild(o);
+        });
+        if (!active) { var ph = document.createElement('option'); ph.value = ''; ph.textContent = '\u2014'; ph.selected = true; sel.insertBefore(ph, sel.firstChild); }
+        sel.onchange = function () { if (sel.value !== '') sortable[+sel.value].click(); };
+        var rev = document.createElement('button'); rev.type = 'button'; rev.textContent = '\u21C5'; rev.title = 'Reverse the order'; rev.disabled = !active;
+        rev.onclick = function () { if (active) active.click(); };
+        bar.appendChild(lab); bar.appendChild(rev);
+      }
+      if (allBox) {
+        var al = document.createElement('label'), cb = document.createElement('input'); al.className = 'ph-all'; cb.type = 'checkbox'; cb.checked = allBox.checked;
+        cb.onchange = function () { allBox.click(); };
+        al.appendChild(cb); al.appendChild(document.createTextNode('All')); bar.appendChild(al);
+      }
+      t.parentNode.parentNode.insertBefore(bar, t.parentNode);
+    });
+  }
+  var pending = false;
+  function schedule() { if (pending) return; pending = true; requestAnimationFrame(function () { pending = false; process(); }); }
+  function start() { var c = document.getElementById('content'); if (!c || !window.MutationObserver) return; new MutationObserver(schedule).observe(c, { childList: true, subtree: true }); schedule(); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();
+
 
 // ── notebook.js ──
 // ── NOTEBOOK ──────────────────────────────────────────────────────────────────
@@ -1549,30 +1656,41 @@ async function renderNotebook(el){
   // Books section
   html+='<div class="section-label" style="margin-top:8px">Project books</div>';
 
-  if(!S.entries.length){
-    html+='<div class="empty"><big>&#128221;</big>No entries yet — import from OneNote, or add manually.</div>';
-    el.innerHTML=html;return;
-  }
-
+  /* Project books = the unified project list (the same list as Project settings, the DNA pickers and the
+     Workflow tag picker), plus any legacy-entry group names, so nothing tagged anywhere is missing from here. */
+  var unified=[];
+  try{ var pd=await api('GET','/api/projects'); unified=(pd&&pd.projects)||[]; }catch(err){ unified=[]; }
   var projects={};
+  unified.forEach(function(p){ projects[p.name]={name:p.name,entries:[],dates:new Set(),days:p.day_count||0,dna:p.dna_count||0}; });
   S.entries.forEach(function(e){
     var g=e.group_name||'Ungrouped';
-    if(!projects[g]) projects[g]={name:g,entries:[],dates:new Set()};
+    if(!projects[g]) projects[g]={name:g,entries:[],dates:new Set(),days:0,dna:0};
     projects[g].entries.push(e);
     projects[g].dates.add(e.date);
   });
-
+  var books=Object.values(projects);
+  if(!books.length){
+    html+='<div class="empty"><big>&#128221;</big>No projects yet. Create one in Project settings, or tag a Workflow block with a project.</div>';
+    el.innerHTML=html;return;
+  }
+  books.sort(function(a,b){
+    var sa=a.days+a.entries.length, sb=b.days+b.entries.length;
+    if(sa!==sb) return sb-sa;
+    return a.name.toLowerCase()<b.name.toLowerCase()?-1:1;
+  });
   html+='<div class="nb-books">';
-  Object.values(projects).sort(function(a,b){return b.entries.length-a.entries.length;}).forEach(function(proj){
+  books.forEach(function(proj){
     var dates=Array.from(proj.dates).sort();
     var firstDate=dates[0]||'';
     var lastDate=dates[dates.length-1]||'';
-    html+='<div class="nb-book" data-group="'+esc(proj.name)+'">'+
+    var bits=[proj.days+' workflow day'+(proj.days===1?'':'s')];
+    if(proj.entries.length) bits.push(proj.entries.length+' legacy entr'+(proj.entries.length===1?'y':'ies'));
+    if(proj.dna) bits.push(proj.dna+' DNA');
+    var empty=!(proj.days||proj.entries.length);
+    html+='<div class="nb-book" data-group="'+esc(proj.name)+'"'+(empty?' style="opacity:.6"':'')+'>'+
       '<div class="nb-book-title">'+esc(proj.name)+'</div>'+
-      '<div class="nb-book-meta">'+proj.entries.length+' entries &middot; '+dates.length+' days</div>'+
-      '<div class="nb-book-dates">'+
-        (firstDate?esc(firstDate)+' &#8594; '+esc(lastDate):'')+
-      '</div>'+
+      '<div class="nb-book-meta">'+bits.join(' &middot; ')+'</div>'+
+      '<div class="nb-book-dates">'+(firstDate?esc(firstDate)+' &#8594; '+esc(lastDate):(empty?'nothing tagged yet':''))+'</div>'+
     '</div>';
   });
   html+='</div>';
@@ -2460,6 +2578,183 @@ window.wfRenderRich = function(html) {
 };
 
 })();
+
+
+/* BEGIN (wf-table-tools) */
+/* ── Table tools for the Workflow editor (wf-table-tools) ───────────────────────────────────────────────────────────
+   * "Table" button: pick the size (columns x rows) instead of always getting 2x2.
+   * While the cursor is in a table, a small bar appears under it: + Col, - Col, + Row, - Row.
+   * Keyboard (Cmd instead of Ctrl on a Mac):  Ctrl+Enter = new row below,  Ctrl+Shift+Enter = new column to the right.
+     Tab / Shift+Tab keep moving between cells exactly as before (Tab in the last cell still adds a row).
+   Works on the page's DOM and tells the editor via an `input` event, so autosave picks the change up. Browser Undo
+   (Ctrl+Z) can not undo these structure changes, so removing a column or row that has text in it asks first. */
+(function () {
+  var MAXC = 10, MAXR = 20, bar = null, pop = null;
+  function toast2(m) { if (typeof toast === 'function') toast(m); }
+  function dims() { try { var d = JSON.parse(localStorage.getItem('wf_table_dims') || 'null'); if (d && d.c >= 1 && d.r >= 1) return d; } catch (e) {} return { c: 3, r: 3 }; }
+  function saveDims(d) { try { localStorage.setItem('wf_table_dims', JSON.stringify(d)); } catch (e) {} }
+
+  function cellFrom(node, off) {
+    var n = node;
+    while (n && !(n.nodeType === 1 && (n.tagName === 'TD' || n.tagName === 'TH'))) {
+      if (n.nodeType === 1 && n.tagName === 'TR' && n.children.length) return n.children[Math.min(off || 0, n.children.length - 1)];
+      n = n.parentNode;
+    }
+    return n;
+  }
+  function selCell() {
+    var s = window.getSelection(); if (!s || !s.anchorNode) return null;
+    var c = cellFrom(s.anchorNode, s.anchorOffset); if (!c) return null;
+    var ed = c.closest ? c.closest('.wf-editor-area') : null;
+    return ed && ed.getAttribute('contenteditable') === 'true' ? c : null;
+  }
+  function editorOf(el) { return el.closest('.wf-editor-area'); }
+  function changed(el) { var ed = editorOf(el) || el; ed.dispatchEvent(new Event('input', { bubbles: true })); }
+  function caretInto(cell) { var r = document.createRange(); r.setStart(cell, 0); r.collapse(true); var s = window.getSelection(); s.removeAllRanges(); s.addRange(r); }
+  function merged(table) { return [].some.call(table.querySelectorAll('td,th'), function (c) { return (c.colSpan || 1) > 1 || (c.rowSpan || 1) > 1; }); }
+  function newCell(like) { var c = document.createElement(like && like.tagName === 'TH' ? 'th' : 'td'); c.innerHTML = '<br>'; return c; }
+  function hasText(cells) { return cells.some(function (c) { return c && (c.textContent || '').trim() !== '' || (c.querySelector && c.querySelector('img,table')); }); }
+  function ncols(table) { return [].reduce.call(table.rows, function (m, r) { return Math.max(m, r.children.length); }, 0); }
+
+  function addCol(cell, after) {
+    var table = cell.closest('table'), ci = [].indexOf.call(cell.parentNode.children, cell);
+    if (ncols(table) >= MAXC) { toast2('That is the most columns a table can have (' + MAXC + ').'); return null; }
+    var mine = null;
+    [].forEach.call(table.rows, function (r) {
+      var ref = r.children[ci], nc = newCell(ref || cell);
+      if (!ref) r.appendChild(nc); else r.insertBefore(nc, after ? ref.nextSibling : ref);
+      if (r === cell.parentNode) mine = nc;
+    });
+    if (mine) caretInto(mine); changed(table); return mine;
+  }
+  function delCol(cell) {
+    var table = cell.closest('table'), ci = [].indexOf.call(cell.parentNode.children, cell);
+    if (ncols(table) <= 1) { toast2('That is the last column. Use \u201cDelete table\u201d to remove the table.'); return; }
+    var cells = [].map.call(table.rows, function (r) { return r.children[ci]; });
+    if (hasText(cells) && !confirm('Remove this column and the text in it?')) return;
+    var row = cell.parentNode;
+    cells.forEach(function (c) { if (c) c.parentNode.removeChild(c); });
+    var near = row.children[Math.min(ci, row.children.length - 1)]; if (near) caretInto(near); changed(table);
+  }
+  function addRow(cell, below) {
+    var row = cell.parentNode, table = row.closest('table');
+    if (table.rows.length >= MAXR) { toast2('That is the most rows a table can have (' + MAXR + ').'); return null; }
+    var nr = document.createElement('tr'); [].forEach.call(row.children, function (c) { var n = newCell(c); if (row.parentNode.tagName === 'THEAD') n = document.createElement('td'), n.innerHTML = '<br>'; nr.appendChild(n); });
+    if (row.parentNode.tagName === 'THEAD' && below) {                     // a row under the header belongs in the body
+      var tb = table.tBodies[0]; if (!tb) { tb = document.createElement('tbody'); table.appendChild(tb); }
+      tb.insertBefore(nr, tb.firstChild);
+    } else row.parentNode.insertBefore(nr, below ? row.nextSibling : row);
+    var ci = [].indexOf.call(row.children, cell); caretInto(nr.children[Math.min(ci, nr.children.length - 1)] || nr.firstChild); changed(table); return nr;
+  }
+  function delRow(cell) {
+    var row = cell.parentNode, table = row.closest('table');
+    if (table.rows.length <= 1) { toast2('That is the last row. Use \u201cDelete table\u201d to remove the table.'); return; }
+    if (hasText([].slice.call(row.children)) && !confirm('Remove this row and the text in it?')) return;
+    var ci = [].indexOf.call(row.children, cell), next = row.nextElementSibling || row.previousElementSibling || (row.parentNode.nextElementSibling && row.parentNode.nextElementSibling.firstElementChild) || (row.parentNode.previousElementSibling && row.parentNode.previousElementSibling.lastElementChild);
+    row.parentNode.removeChild(row); if (next && next.children) caretInto(next.children[Math.min(ci, next.children.length - 1)] || next.firstChild); changed(table);
+  }
+
+  /* ---- the bar under the table ---- */
+  function css() {
+    if (document.getElementById('wft-styles')) return;
+    var s = document.createElement('style'); s.id = 'wft-styles';
+    s.textContent = '.wft-bar{position:fixed;z-index:520;display:none;gap:4px;flex-wrap:wrap;background:#fff;border:1px solid #d5cec0;border-radius:8px;box-shadow:0 3px 14px rgba(0,0,0,.15);padding:4px;max-width:calc(100vw - 16px)}' +
+      '.wft-bar button,.wft-pop button{font:inherit;font-size:12.5px;padding:5px 10px;min-height:32px;border:1px solid #d5cec0;border-radius:6px;background:#faf8f4;color:#4a4139;cursor:pointer}.wft-bar button:hover:not(:disabled),.wft-pop button:hover:not(:disabled){border-color:#5b7a5e;color:#2f5236}' +
+      '.wft-bar button:disabled{opacity:.4;cursor:default}.wft-bar .wft-note{font-size:11.5px;color:#8a7f72;align-self:center;padding:0 6px}' +
+      '.wft-pop{position:fixed;z-index:530;background:#fff;border:1px solid #d5cec0;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.2);padding:12px 14px;font-size:13px;color:#4a4139;width:min(300px,calc(100vw - 16px));box-sizing:border-box}' +
+      '.wft-pop .wft-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:8px 0}.wft-pop .wft-n{min-width:2ch;text-align:center;font-weight:600;font-size:15px}.wft-pop .wft-tip{font-size:11.5px;color:#8a7f72;line-height:1.5;margin-top:8px}' +
+      '.wft-pop .wft-go{background:#5b7a5e;color:#fff;border-color:#5b7a5e;font-weight:600}';
+    document.head.appendChild(s);
+  }
+  function mkBar() {
+    css(); bar = document.createElement('div'); bar.className = 'wft-bar'; bar.setAttribute('role', 'toolbar'); bar.setAttribute('aria-label', 'Table tools');
+    bar.innerHTML = '<button type="button" data-a="addcol" title="Add a column to the right (Ctrl+Shift+Enter)">+ Col</button><button type="button" data-a="delcol" title="Remove this column">\u2212 Col</button>' +
+      '<button type="button" data-a="addrow" title="Add a row below (Ctrl+Enter)">+ Row</button><button type="button" data-a="delrow" title="Remove this row">\u2212 Row</button><span class="wft-note" style="display:none">merged cells: tools off</span>';
+    bar.addEventListener('mousedown', function (e) { e.preventDefault(); });          // keep the cursor in the table
+    bar.addEventListener('click', function (e) {
+      var b = e.target.closest && e.target.closest('button[data-a]'); if (!b || b.disabled) return;
+      var c = selCell(); if (!c) return; var a = b.getAttribute('data-a');
+      if (a === 'addcol') addCol(c, true); else if (a === 'delcol') delCol(c); else if (a === 'addrow') addRow(c, true); else if (a === 'delrow') delRow(c);
+      place();
+    });
+    document.body.appendChild(bar);
+  }
+  function place() {
+    var c = selCell();
+    if (!c) { if (bar) bar.style.display = 'none'; return; }
+    if (!bar) mkBar();
+    var t = c.closest('table'), r = t.getBoundingClientRect(), m = merged(t);
+    [].forEach.call(bar.querySelectorAll('button'), function (b) { b.disabled = m; });
+    bar.querySelector('.wft-note').style.display = m ? '' : 'none';
+    if (r.bottom < 0 || r.top > window.innerHeight) { bar.style.display = 'none'; return; }
+    bar.style.display = 'flex';
+    var bw = bar.offsetWidth, bh = bar.offsetHeight;
+    bar.style.left = Math.max(8, Math.min(r.left, window.innerWidth - bw - 8)) + 'px';
+    bar.style.top = Math.max(8, Math.min(r.bottom + 6, window.innerHeight - bh - 8)) + 'px';
+  }
+  document.addEventListener('selectionchange', place);
+  window.addEventListener('scroll', place, true); window.addEventListener('resize', place);
+  document.addEventListener('input', function () { if (bar && bar.style.display !== 'none') place(); });
+
+  /* ---- keyboard ---- */
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Enter' || !(e.ctrlKey || e.metaKey) || e.altKey) return;
+    var c = selCell(); if (!c || merged(c.closest('table'))) return;
+    e.preventDefault(); e.stopPropagation();
+    if (e.shiftKey) addCol(c, true); else addRow(c, true);
+    place();
+  }, true);
+
+  /* ---- the Table button: choose the size ---- */
+  function closePop() { if (pop) { pop.remove(); pop = null; } document.removeEventListener('keydown', popKey, true); }
+  function popKey(e) { if (e.key === 'Escape') { closePop(); } else if (e.key === 'Enter' && pop) { e.preventDefault(); e.stopPropagation(); doInsert(); } }
+  function doInsert() {
+    var d = dims(); saveDims(d); closePop();
+    var api = window._wfDocApi; if (!api || !api.insertTable) return;
+    var ed = api.el, before = [].slice.call(ed.querySelectorAll('table'));
+    api.insertTable();
+    var t = [].slice.call(ed.querySelectorAll('table')).filter(function (x) { return before.indexOf(x) < 0; })[0]; if (!t) return;
+    var first = t.rows[0].children[0];
+    while (ncols(t) < d.c) { [].forEach.call(t.rows, function (r) { r.appendChild(newCell(r.children[0])); }); }
+    while (ncols(t) > d.c) { [].forEach.call(t.rows, function (r) { if (r.children.length > d.c) r.removeChild(r.lastElementChild); }); }
+    while (t.rows.length < d.r) { var nr = document.createElement('tr'); for (var i = 0; i < d.c; i++) nr.appendChild(newCell()); t.tBodies[0].appendChild(nr); }
+    while (t.rows.length > d.r) { t.rows[t.rows.length - 1].parentNode.removeChild(t.rows[t.rows.length - 1]); }
+    caretInto(first); changed(t); place();
+  }
+  function openPop(btn) {
+    closePop(); css(); var d = dims(); pop = document.createElement('div'); pop.className = 'wft-pop';
+    function render() {
+      pop.innerHTML = '<div style="font-weight:600">Insert a table</div>' +
+        '<div class="wft-row"><span>Columns</span><span><button type="button" data-k="c-">\u2212</button> <span class="wft-n">' + d.c + '</span> <button type="button" data-k="c+">+</button></span></div>' +
+        '<div class="wft-row"><span>Rows</span><span><button type="button" data-k="r-">\u2212</button> <span class="wft-n">' + d.r + '</span> <button type="button" data-k="r+">+</button></span></div>' +
+        '<div class="wft-row" style="margin-top:12px"><button type="button" data-k="cancel">Cancel</button><button type="button" class="wft-go" data-k="go">Insert ' + d.c + ' \u00d7 ' + d.r + '</button></div>' +
+        '<div class="wft-tip">Tab on an empty line still makes a quick 2 \u00d7 2. In a table: <b>Ctrl+Enter</b> adds a row, <b>Ctrl+Shift+Enter</b> adds a column (Cmd on a Mac), or use the buttons under the table. Tab / Shift+Tab move between cells.</div>';
+    }
+    render(); document.body.appendChild(pop);
+    pop.addEventListener('mousedown', function (e) { e.preventDefault(); });
+    pop.addEventListener('click', function (e) {
+      var b = e.target.closest && e.target.closest('button[data-k]'); if (!b) return; var k = b.getAttribute('data-k');
+      if (k === 'c-') d.c = Math.max(1, d.c - 1); else if (k === 'c+') d.c = Math.min(MAXC, d.c + 1); else if (k === 'r-') d.r = Math.max(1, d.r - 1); else if (k === 'r+') d.r = Math.min(MAXR, d.r + 1);
+      else if (k === 'cancel') { closePop(); return; } else if (k === 'go') { saveDims(d); doInsert(); return; }
+      saveDims(d); render();
+    });
+    var r = btn.getBoundingClientRect(); pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - pop.offsetWidth - 8)) + 'px'; pop.style.top = Math.min(r.bottom + 6, window.innerHeight - pop.offsetHeight - 8) + 'px';
+    document.addEventListener('keydown', popKey, true);
+    setTimeout(function () { document.addEventListener('click', function off(ev) { var path = ev.composedPath ? ev.composedPath() : [ev.target];   /* the path as it was when clicked: the picker redraws itself, so ev.target may already be detached */
+      if (pop && path.indexOf(pop) < 0 && path.indexOf(btn) < 0) { closePop(); } if (!pop) document.removeEventListener('click', off); }); }, 0);
+  }
+  function decorate() {
+    [].forEach.call(document.querySelectorAll('button[onclick="_wfDocApi.insertTable()"]'), function (b) {
+      if (b.getAttribute('data-wft')) return; b.setAttribute('data-wft', '1'); b.title = 'Insert a table: choose how many columns and rows';
+      b.onclick = function (e) { if (e && e.preventDefault) e.preventDefault(); if (pop) closePop(); else openPop(b); return false; };
+    });
+  }
+  var pending = false;
+  function schedule() { if (pending) return; pending = true; requestAnimationFrame(function () { pending = false; try { decorate(); } catch (e) { if (window.console) console.warn('wf-table-tools:', e && e.message ? e.message : e); } }); }
+  function start() { var c = document.getElementById('content'); if (!c || !window.MutationObserver) return; new MutationObserver(schedule).observe(c, { childList: true, subtree: true }); schedule(); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();
+/* END (wf-table-tools) */
 
 
 // ── workflow.js ──
@@ -24159,6 +24454,685 @@ window._clSendGblockToCircuit = _clSendGblockToCircuit;
 registerView('cloning', renderCloning, {wide:true});
 
 
+/* BEGIN (annotations-primers) */
+/* ── Annotation visibility + primers that can bind (annotations-primers) ──────────────────────────────────────────
+   1. Every feature can be shown or hidden on the map one by one (Features table, "On map" column), not just by type.
+   2. The circular map folds crowded labels into one tag such as "ori, +4" (a SeqViz rule). Click that tag to see exactly
+      which annotations are inside it, and hide any of them.
+   3. "Primers that bind": scans the whole primer library against the loaded sequence (both strands, circular aware,
+      POST /api/cloning/primer-binding) and draws the ones that anneal. Show/hide all, or one by one.
+   4. iPCR tab: overhangs are now detected automatically (see the backend), so the hint says so and each primer shows how
+      it was split into annealing part + overhang. The primer list stacks on a phone.
+   Nothing here changes the saved .gb: it only changes what the map draws. It works by wrapping seqviz.Viewer, so the big
+   _clRenderSeqViz function is untouched. */
+(function () {
+  var COL_FWD = '#2980b9', COL_REV = '#8e44ad';
+  function st() {
+    if (!_cl.hiddenFeat) _cl.hiddenFeat = {};
+    if (!_cl.bp) _cl.bp = { open: false, show: false, loading: false, result: null, err: '', min: 15, mm: 1, project: '', hidden: {}, forSeq: null, tok: 0 };
+    return _cl;
+  }
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function sig(a) { return (a.name || '') + '|' + a.start + '|' + a.end; }
+  function isLinear() { return _cl.parsed && (_cl.parsed.topology || '').toLowerCase() === 'linear'; }
+
+  /* ---- what the map draws ------------------------------------------------------------------------------------- */
+  function hiddenKeys() {
+    st(); var keys = {};
+    ((_cl.parsed && _cl.parsed.annotations) || []).forEach(function (a) {
+      if (!_cl.hiddenFeat[sig(a)]) return;
+      (a.parts && a.parts.length > 1 ? a.parts : [[a.start, a.end]]).forEach(function (pt) { keys[(a.name || '') + '|' + pt[0] + '|' + pt[1]] = true; });
+    });
+    return keys;
+  }
+  function bpHitVisible(h, i) { st(); var bp = _cl.bp; return !bp.hidden[i] && (!bp.project || h.project === bp.project); }
+  function bpAnnotations() {
+    var bp = _cl.bp, out = [];
+    if (!bp || !bp.show || !bp.result || !_cl.parsed) return out;
+    var L = (_cl.parsed.seq || '').length;
+    bp.result.hits.forEach(function (h, i) {
+      if (!bpHitVisible(h, i)) return;
+      var name = h.name + (h.mismatches ? ' (' + h.mismatches + ' mm)' : ''), col = h.direction === 1 ? COL_FWD : COL_REV;
+      function add(s, e) { out.push({ name: name, type: 'primer_bind', start: s, end: e, direction: h.direction, color: col, _bp: i }); }
+      if (h.start + h.length > L) { add(h.start, L); add(0, h.start + h.length - L); } else add(h.start, h.start + h.length);
+    });
+    return out;
+  }
+  function adjust(props) {
+    try {
+      if (!props || !_cl.parsed) return props;
+      st();
+      var hid = hiddenKeys(), anns = (props.annotations || []).filter(function (a) { return !hid[(a.name || '') + '|' + a.start + '|' + a.end]; }).concat(bpAnnotations()), p2 = {};
+      for (var k in props) p2[k] = props[k];
+      p2.annotations = anns;
+      return p2;
+    } catch (e) { return props; }
+  }
+  function visibleAnnotations() { try { return adjust({ annotations: _clBaseAnnotations() }).annotations; } catch (e) { return []; } }
+  function hookViewer() {
+    var sv = window.seqviz;
+    if (!sv || sv.__apHooked) return;
+    try {
+      if (typeof sv.Viewer === 'function') { var origV = sv.Viewer; sv.Viewer = function (el, props) { return origV.call(this, el, adjust(props)); }; }
+      if (typeof sv.SeqViz === 'function' && window.React) {
+        var Orig = sv.SeqViz; sv.SeqViz = function (props) { return window.React.createElement(Orig, adjust(props)); };
+      }
+      sv.__apHooked = true;
+    } catch (e) { /* a frozen module object: the toggles then simply have no effect on the map */ }
+  }
+  function mapRefresh() { if (typeof _clRenderSeqViz === 'function') _clRenderSeqViz(); }
+
+  /* ---- 1. per-feature show / hide in the Features table ----------------------------------------------------- */
+  function fvCounts() { st(); var anns = (_cl.parsed && _cl.parsed.annotations) || []; return { total: anns.length, shown: anns.filter(function (a) { return !_cl.hiddenFeat[sig(a)]; }).length }; }
+  function fvUpdateBar() {
+    var bar = document.getElementById('cl-fv-bar'); if (!bar) return;
+    var c = fvCounts(); bar.querySelector('.fv-n').textContent = 'On the map: ' + c.shown + ' of ' + c.total;
+  }
+  function fvDecorate() {
+    var hd = document.querySelector('[onclick="_clToggleFeatures()"]'); if (!hd || !_cl.parsed) return;
+    st();
+    var panel = hd.parentElement, table = panel.querySelector('table'); if (!table || table.getAttribute('data-fv')) return;
+    table.setAttribute('data-fv', '1');
+    var anns = _cl.parsed.annotations || [], hr = table.querySelector('thead tr');
+    if (hr) { var th = document.createElement('th'); th.style.cssText = 'padding:.25rem .3rem;font-size:.6rem;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;font-weight:600;width:34px;text-align:center'; th.textContent = 'Map'; th.title = 'Show this feature on the map'; hr.insertBefore(th, hr.firstChild); }
+    [].forEach.call(table.querySelectorAll('tbody tr'), function (tr) {
+      var col = tr.querySelector('input[type=color]'), m = col && /_clFeatColor\((\d+),/.exec(col.getAttribute('onchange') || '');
+      if (!m) { var cs = tr.querySelector('td[colspan]'); if (cs) cs.colSpan = (parseInt(cs.getAttribute('colspan'), 10) || 6) + 1; else tr.insertBefore(document.createElement('td'), tr.firstChild); return; }
+      var a = anns[+m[1]]; if (!a) return;
+      var td = document.createElement('td'); td.style.cssText = 'padding:.2rem .3rem;text-align:center';
+      var cb = document.createElement('input'); cb.type = 'checkbox'; cb.className = 'cl-fv-cb'; cb.checked = !_cl.hiddenFeat[sig(a)]; cb.title = 'Show on the map'; cb.style.cssText = 'width:16px;height:16px;cursor:pointer;margin:0';
+      cb.setAttribute('data-sig', sig(a));
+      cb.onchange = function () { if (cb.checked) delete _cl.hiddenFeat[sig(a)]; else _cl.hiddenFeat[sig(a)] = true; tr.style.opacity = cb.checked ? '' : '.5'; fvUpdateBar(); mapRefresh(); };
+      if (!cb.checked) tr.style.opacity = '.5';
+      td.appendChild(cb); tr.insertBefore(td, tr.firstChild);
+    });
+    var wrap = table.parentElement, bar = document.createElement('div'); bar.id = 'cl-fv-bar';
+    bar.style.cssText = 'display:flex;gap:.7rem;align-items:center;flex-wrap:wrap;padding:.3rem .6rem;font-size:.72rem;color:#8a7f72;background:#fff;border-top:1px solid #f0ebe3';
+    bar.innerHTML = '<span class="fv-n"></span><a href="#" data-fv="all" style="color:#5b7a5e">show all</a><a href="#" data-fv="none" style="color:#5b7a5e">hide all</a>';
+    bar.onclick = function (ev) {
+      var a = ev.target.closest && ev.target.closest('a[data-fv]'); if (!a) return; ev.preventDefault();
+      _cl.hiddenFeat = {}; if (a.getAttribute('data-fv') === 'none') anns.forEach(function (x) { _cl.hiddenFeat[sig(x)] = true; });
+      [].forEach.call(table.querySelectorAll('.cl-fv-cb'), function (c) { c.checked = !_cl.hiddenFeat[c.getAttribute('data-sig')]; c.closest('tr').style.opacity = c.checked ? '' : '.5'; });
+      fvUpdateBar(); mapRefresh();
+    };
+    wrap.parentElement.insertBefore(bar, wrap); fvUpdateBar();
+  }
+
+  /* ---- 2. the folded "name, +N" label on the circular map ---------------------------------------------------- */
+  var popAt = 0;
+  function closePop() { var p = document.getElementById('cl-grp-pop'); if (p) p.remove(); }
+  function showGroupPop(x, y, names) {
+    closePop();
+    var p = document.createElement('div'); p.id = 'cl-grp-pop';
+    p.style.cssText = 'position:fixed;z-index:3000;background:#faf8f4;border:1px solid #d5cec0;border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.2);padding:.5rem .6rem;max-width:min(340px,94vw);max-height:60vh;overflow:auto;font-size:.76rem;color:#4a4139;left:' + Math.max(8, Math.min(x, window.innerWidth - 350)) + 'px;top:' + Math.max(8, Math.min(y + 8, window.innerHeight - 120)) + 'px';
+    var h = '<div style="font-size:.64rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600;margin-bottom:.3rem">Also here (' + names.length + ')</div>';
+    names.forEach(function (a, i) {
+      h += '<div style="display:flex;align-items:center;gap:.4rem;padding:.2rem 0;border-top:1px solid #f0ebe3"><span style="width:12px;height:12px;border-radius:3px;background:' + E(a.color || '#95a5a6') + ';flex:0 0 auto"></span>' +
+           '<span style="flex:1;overflow-wrap:anywhere"><b>' + E(a.name) + '</b> <span style="color:#8a7f72;font-family:monospace;font-size:.7rem">' + a.start + '..' + a.end + ' ' + (a.direction === -1 ? '\u2190' : '\u2192') + '</span></span>' +
+           '<button data-i="' + i + '" style="font-size:.68rem;border:1px solid #d5cec0;background:#fff;border-radius:4px;padding:.05rem .4rem;cursor:pointer">hide</button></div>';
+    });
+    h += '<div style="margin-top:.35rem;font-size:.68rem;color:#8a7f72">The map folds labels that would overlap. Hide a few to give the rest room, or use the Features table.</div>';
+    p.innerHTML = h; document.body.appendChild(p); popAt = Date.now();
+    p.onclick = function (ev) {
+      var b = ev.target.closest && ev.target.closest('button[data-i]'); if (!b) return;
+      var a = names[+b.getAttribute('data-i')];
+      if (a._bp != null) _cl.bp.hidden[a._bp] = true; else _cl.hiddenFeat[sig(a)] = true;
+      closePop(); decorateAgain(); mapRefresh();
+    };
+  }
+  /* SeqViz re-draws a folded label as one line per name while the mouse is over it, which swaps the DOM between mouse-down
+     and mouse-up (so a plain click never lands on the label). Listen on pointerdown instead: it works for touch too. */
+  function isGroupLabel(t) { return /,\s*\+\d+$/.test((t.textContent || '').trim()) || t.querySelectorAll('tspan').length >= 2; }
+  function onMapDown(ev) {
+    var t = ev.target; while (t && t !== this && t.tagName !== 'text') t = t.parentNode;
+    if (!t || t === this || !isGroupLabel(t)) return;
+    var labelled = {}; [].forEach.call(this.querySelectorAll('text'), function (x) { if (!x.querySelector('tspan')) labelled[(x.textContent || '').trim()] = true; });
+    var seen = {}, rest = visibleAnnotations().filter(function (a) { var k = a.name + '|' + a.start; if (labelled[a.name] || seen[k]) return false; seen[k] = true; return true; });
+    if (rest.length) showGroupPop(ev.clientX, ev.clientY, rest);
+  }
+  function mapHooks() {
+    var mount = document.getElementById('cl-seqviz-mount'); if (!mount || mount.__apClick) return;
+    mount.__apClick = true; mount.addEventListener('pointerdown', onMapDown, true);
+  }
+  document.addEventListener('click', function (ev) { var p = document.getElementById('cl-grp-pop'); if (p && !p.contains(ev.target) && Date.now() - popAt > 500) closePop(); });
+  document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') closePop(); });
+
+  /* ---- 3. primers that can bind ------------------------------------------------------------------------------- */
+  function bpScan() {
+    st(); var bp = _cl.bp; if (!_cl.parsed || !_cl.parsed.seq) return;
+    var tok = ++bp.tok; bp.loading = true; bp.err = ''; bpRender();
+    api('POST', '/api/cloning/primer-binding', { seq: _cl.parsed.seq, circular: !isLinear(), min_match: bp.min, max_mismatch: bp.mm, min_len: Math.max(bp.min, 18) })
+      .then(function (r) { if (tok !== bp.tok) return; bp.result = r; bp.hidden = {}; bp.loading = false; bp.forSeq = _cl.parsed; if (bp.project && r.projects.indexOf(bp.project) < 0) bp.project = ''; bpRender(); mapRefresh(); })
+      .catch(function (e) { if (tok !== bp.tok) return; bp.loading = false; bp.err = (e && e.message) || String(e); bpRender(); });
+  }
+  function bpCounts() {
+    st(); var bp = _cl.bp, hits = (bp.result && bp.result.hits) || [], shown = 0;
+    hits.forEach(function (h, i) { if (bpHitVisible(h, i)) shown++; });
+    return { total: hits.length, shown: shown };
+  }
+  function bpRender() {
+    var host = document.getElementById('cl-bp'); if (!host) return;
+    st(); var bp = _cl.bp, r = bp.result, c = bpCounts(), hits = (r && r.hits) || [];
+    var h = '<div data-bp="toggle" style="display:flex;align-items:center;justify-content:space-between;padding:.35rem .8rem;cursor:pointer;background:#faf8f4;user-select:none">' +
+      '<div style="display:flex;align-items:center;gap:.7rem;flex-wrap:wrap"><span style="font-size:.68rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600">Primers that bind' + (r ? ' (' + c.total + ')' : '') + '</span>' +
+      '<label onclick="event.stopPropagation()" style="display:flex;align-items:center;gap:.3rem;font-size:.74rem;color:#4a4139;cursor:pointer"><input type="checkbox" data-bp="master"' + (bp.show ? ' checked' : '') + ' style="width:16px;height:16px;margin:0"> show on map' + (bp.show && r ? ' <span style="color:#8a7f72">(' + c.shown + ')</span>' : '') + '</label>' +
+      (bp.loading ? '<span style="font-size:.7rem;color:#8a7f72">scanning\u2026</span>' : '') + (bp.err ? '<span style="font-size:.7rem;color:#c0392b">' + E(bp.err) + '</span>' : '') + '</div>' +
+      '<span style="font-size:.7rem;color:#8a7f72;display:inline-block;transform:rotate(' + (bp.open ? '180' : '0') + 'deg)">\u25bc</span></div>';
+    if (bp.open) {
+      function sel(id, label, val, opts) { return '<label style="display:flex;align-items:center;gap:.3rem">' + label + '<select data-bp="' + id + '" style="padding:.15rem .3rem;font-size:.74rem;border:1px solid #d5cec0;border-radius:4px">' + opts.map(function (o) { return '<option value="' + o + '"' + (String(o) === String(val) ? ' selected' : '') + '>' + o + '</option>'; }).join('') + '</select></label>'; }
+      h += '<div style="display:flex;gap:.9rem;flex-wrap:wrap;align-items:center;padding:.4rem .8rem;font-size:.74rem;color:#4a4139;border-top:1px solid #f0ebe3">' +
+        sel('min', '3\u2032 end must match \u2265', bp.min, [12, 15, 18, 20, 22]) + ' bases' + sel('mm', 'mismatches \u2264', bp.mm, [0, 1, 2, 3]) +
+        (r && r.projects.length ? '<label style="display:flex;align-items:center;gap:.3rem">project<select data-bp="project" style="padding:.15rem .3rem;font-size:.74rem;border:1px solid #d5cec0;border-radius:4px;max-width:160px"><option value="">all</option>' + r.projects.map(function (p) { return '<option value="' + E(p) + '"' + (p === bp.project ? ' selected' : '') + '>' + E(p) + '</option>'; }).join('') + '</select></label>' : '') +
+        '<a href="#" data-bp="all" style="color:#5b7a5e">show all</a><a href="#" data-bp="none" style="color:#5b7a5e">hide all</a></div>';
+      if (r) {
+        h += '<div style="padding:.1rem .8rem .3rem;font-size:.68rem;color:#8a7f72">' + r.primers_checked + ' primers checked' + (r.skipped_short ? ', ' + r.skipped_short + ' skipped (shorter than the 3\u2032 match)' : '') + '. A primer binds when its 3\u2032 end matches exactly; anything un-annealed at its 5\u2032 end is shown as a tail.</div>';
+        if (!hits.length) h += '<div style="padding:.5rem .8rem;font-size:.78rem;color:#8a7f72">No primer in the library binds this sequence at these settings. Try a shorter 3\u2032 match or allow a mismatch.</div>';
+        else {
+          h += '<div style="max-height:240px;overflow:auto;border-top:1px solid #f0ebe3"><table style="width:100%;border-collapse:collapse;font-size:.76rem"><tbody>';
+          hits.forEach(function (x, i) {
+            var vis = !bp.hidden[i], other = bp.project && x.project !== bp.project, col = x.direction === 1 ? COL_FWD : COL_REV;
+            h += '<tr style="border-bottom:1px solid #f0ebe3;' + (!vis || other ? 'opacity:.45' : '') + '"><td style="padding:.2rem .4rem;text-align:center;width:30px"><input type="checkbox" data-bp-hit="' + i + '"' + (vis ? ' checked' : '') + ' style="width:16px;height:16px;margin:0"></td>' +
+              '<td style="width:14px"><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:' + col + '"></span></td>' +
+              '<td style="padding:.2rem .4rem;color:#4a4139;overflow-wrap:anywhere"><b>' + E(x.name) + '</b>' + (x.project ? ' <span style="color:#8a7f72;font-size:.68rem">' + E(x.project) + '</span>' : '') + '</td>' +
+              '<td style="padding:.2rem .4rem;color:#8a7f72;font-family:monospace;font-size:.7rem;white-space:nowrap">' + (x.direction === 1 ? '\u2192' : '\u2190') + ' ' + (x.start + 1) + '..' + (x.wraps ? ((x.start + x.length - 1) % (_cl.parsed.seq.length)) + 1 : x.start + x.length) + (x.wraps ? ' (over origin)' : '') + '</td>' +
+              '<td style="padding:.2rem .4rem;color:#8a7f72;font-size:.7rem">' + x.anneal_len + '/' + x.primer_len + ' nt' + (x.mismatches ? ', ' + x.mismatches + ' mismatch' + (x.mismatches > 1 ? 'es' : '') : '') + (x.tail_len ? ', ' + x.tail_len + ' nt tail' : '') + (x.full ? ' \u00b7 full match' : '') + '</td></tr>';
+          });
+          h += '</tbody></table></div>';
+        }
+      } else if (!bp.loading) h += '<div style="padding:.5rem .8rem;font-size:.78rem;color:#8a7f72">Tick \u201cshow on map\u201d to scan the primer library against this sequence.</div>';
+    }
+    host.innerHTML = h;
+  }
+  function bpEnsurePanel() {
+    var mount = document.getElementById('cl-seqviz-mount'); if (!mount || !_cl.parsed) return;
+    st(); var host = document.getElementById('cl-bp');
+    if (!host) {
+      host = document.createElement('div'); host.id = 'cl-bp'; host.style.cssText = 'border-bottom:1px solid #e8e2d8';
+      mount.parentElement.insertBefore(host, mount);
+      host.addEventListener('click', function (ev) {
+        var bp = _cl.bp, t = ev.target.closest && ev.target.closest('[data-bp]'); if (!t) return;
+        var k = t.getAttribute('data-bp');
+        if (k === 'toggle') { bp.open = !bp.open; if (bp.open && !bp.result && !bp.loading) { bp.show = true; bpScan(); } else bpRender(); }
+        else if (k === 'all' || k === 'none') { ev.preventDefault(); ((bp.result && bp.result.hits) || []).forEach(function (x, i) { if (k === 'all') delete bp.hidden[i]; else bp.hidden[i] = true; }); bpRender(); mapRefresh(); }
+      });
+      host.addEventListener('change', function (ev) {
+        var bp = _cl.bp, t = ev.target, k = t.getAttribute('data-bp'), hi = t.getAttribute('data-bp-hit');
+        if (hi != null) { if (t.checked) delete bp.hidden[hi]; else bp.hidden[hi] = true; bpRender(); mapRefresh(); }
+        else if (k === 'master') { bp.show = t.checked; if (bp.show && !bp.result && !bp.loading) bpScan(); else { bpRender(); mapRefresh(); } }
+        else if (k === 'min') { bp.min = parseInt(t.value, 10); bpScan(); }
+        else if (k === 'mm') { bp.mm = parseInt(t.value, 10); bpScan(); }
+        else if (k === 'project') { bp.project = t.value; bpRender(); mapRefresh(); }
+      });
+      bpRender();
+    }
+    if (_cl.bp.forSeq !== _cl.parsed) {                      // a different sequence was loaded: results no longer apply
+      var had = _cl.bp.show || _cl.bp.result; _cl.bp.forSeq = _cl.parsed; _cl.bp.result = null; _cl.bp.hidden = {}; _cl.hiddenFeat = {};
+      if (_cl.bp.show && !_cl.bp.loading) bpScan(); else if (had) bpRender();
+    }
+  }
+
+  /* ---- iPCR tab: overhangs are detected automatically ---------------------------------------------------------- */
+  function ipcrDecorate() {
+    ['cl-ipcr-p1', 'cl-ipcr-p2'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el && el.getAttribute('data-ap') !== '1') { el.setAttribute('data-ap', '1'); el.placeholder = 'Paste the whole primer, overhang included (the overhang is detected automatically)'; }
+    });
+    var r = _cl.ipcr && _cl.ipcr.expanded && _cl.ipcr.result && _cl.ipcr.result.primary;
+    if (!r || r.fwd_anneal_len == null) return;
+    var leaves = [].filter.call(document.querySelectorAll('#content div'), function (d) { return d.children.length === 0 && /^binds at /.test(d.textContent) && !d.getAttribute('data-ap-ann'); });
+    leaves.slice(0, 2).forEach(function (d, i) {
+      var an = i === 0 ? r.fwd_anneal_len : r.rev_anneal_len, tl = i === 0 ? r.fwd_tail_len : r.rev_tail_len;
+      d.setAttribute('data-ap-ann', '1'); d.textContent += ' \u00b7 anneals ' + an + ' nt' + (tl ? ' + ' + tl + ' nt overhang' : ' (no overhang)');
+    });
+  }
+  function injectStyles() {
+    if (document.getElementById('ap-styles')) return;
+    var st = document.createElement('style'); st.id = 'ap-styles';
+    st.textContent = '@media (max-width:640px){#cl-bp table,#cl-bp tbody{display:block;width:100%}#cl-bp tr{display:flex;flex-wrap:wrap;align-items:center;gap:.1rem .5rem;padding:.35rem .6rem;border-bottom:1px solid #f0ebe3}' +
+      '#cl-bp td{display:block;padding:.05rem 0!important;border:0}#cl-bp td:nth-child(3){flex:1 1 0;min-width:0}#cl-bp td:nth-child(4),#cl-bp td:nth-child(5){flex:0 0 100%;padding-left:2.1rem!important}}';
+    document.head.appendChild(st);
+  }
+
+  /* ---- glue ---------------------------------------------------------------------------------------------------- */
+  function decorateAgain() { fvDecorate(); bpEnsurePanel(); mapHooks(); ipcrDecorate(); }
+  var pending = false;
+  function schedule() { if (pending) return; pending = true; requestAnimationFrame(function () { pending = false; try { decorateAgain(); } catch (e) { if (window.console) console.warn('annotations-primers:', e && e.message ? e.message : e); } }); }
+  var origRSV = _clRenderSeqViz;
+  _clRenderSeqViz = function () { hookViewer(); var r = origRSV.apply(this, arguments); setTimeout(mapHooks, 80); return r; };
+  window._clRenderSeqViz = _clRenderSeqViz;
+  function start() { injectStyles(); var c = document.getElementById('content'); if (!c || !window.MutationObserver) return; new MutationObserver(schedule).observe(c, { childList: true, subtree: true }); schedule(); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();
+/* END (annotations-primers) */
+
+
+// ── codon.js ──
+// Codon Tools — usage viewer, optimisation, CAI scoring, harmonisation.
+// Matches the lab-notes design system (tokens in style.css). The signature
+// element is the per-codon rarity heat-map strip in the Analyse tab.
+
+var _cod = window._cod || {
+  tab: 'analyse',          // analyse | optimise | viewer | organisms
+  tables: [],
+  avoidPresets: {},
+  tableId: 'ecoli_w3110',
+  analyse: { seq: '', result: null, busy: false },
+  optimise: { seq: '', strategy: 'sampled', sourceId: '', avoid: [], enforce: true,
+              gcLo: 30, gcHi: 70, addStop: true, seed: 0, result: null, busy: false },
+  batch: { text: '', result: null, busy: false },
+  viewer: { table: null, busy: false },
+  organisms: { name: '', id: '', text: '', busy: false },
+};
+window._cod = _cod;
+
+async function renderCodon(el) {
+  await _codLoadTables();
+
+  // If arriving from the gBlock Bin's "re-optimise at lower GC" link, preload
+  // the handed-off insert and lower the GC ceiling, then land on Optimise.
+  if (window._codReoptimiseSeed) {
+    var s = window._codReoptimiseSeed;
+    window._codReoptimiseSeed = null;
+    _cod.tab = 'optimise';
+    _cod.batch.text = (s.name || '') + '\t' + s.sequence;
+    _cod.batch.result = null;
+    if (typeof s.gcHi === 'number') { _cod.optimise.gcHi = s.gcHi; _cod.optimise.enforce = true; }
+  }
+
+  var h = '<div style="max-width:1100px;">';
+  h += '<h2 style="font-family:var(--serif);font-weight:600;margin:0 0 .3rem;">Codon Tools</h2>';
+  h += '<p style="color:var(--muted);font-size:13px;margin:0 0 1.2rem;">Optimise, score, and harmonise coding sequences against a host\x27s codon usage.</p>';
+
+  // table selector (shared across tabs)
+  h += '<div style="display:flex;align-items:center;gap:.6rem;margin-bottom:1rem;">';
+  h += '<span style="font-size:12px;color:var(--muted);font-family:var(--mono);text-transform:uppercase;letter-spacing:1px;">Host</span>';
+  h += '<select onchange="_cod.tableId=this.value;_codRerender();" class="tm-select" style="max-width:280px;">';
+  _cod.tables.forEach(function(t) {
+    h += '<option value="' + t.id + '"' + (t.id === _cod.tableId ? ' selected' : '') + '>' + esc(t.name) + '</option>';
+  });
+  h += '</select>';
+  var cur = _cod.tables.find(function(t){return t.id===_cod.tableId;});
+  if (cur && cur.source) h += '<span style="font-size:11px;color:var(--dim);">' + esc(cur.source) + '</span>';
+  h += '</div>';
+
+  // tabs
+  var tabs = [['analyse','Analyse / score'],['optimise','Optimise'],['viewer','Usage table'],['organisms','Add organism']];
+  h += '<div style="display:flex;border-bottom:1px solid var(--border);margin-bottom:1.1rem;">';
+  tabs.forEach(function(t) {
+    var on = _cod.tab === t[0];
+    h += '<div onclick="_cod.tab=\x27' + t[0] + '\x27;_codRerender();" style="padding:.5rem .9rem;cursor:pointer;font-size:13px;border-bottom:2px solid ' + (on ? 'var(--accent)' : 'transparent') + ';color:' + (on ? 'var(--accent)' : 'var(--muted)') + ';font-weight:' + (on ? '600' : '400') + ';">' + t[1] + '</div>';
+  });
+  h += '</div>';
+
+  h += '<div id="cod-body">';
+  if (_cod.tab === 'analyse') h += _codAnalyseTab();
+  else if (_cod.tab === 'optimise') h += _codOptimiseTab();
+  else if (_cod.tab === 'viewer') h += _codViewerTab();
+  else if (_cod.tab === 'organisms') h += _codOrganismsTab();
+  h += '</div></div>';
+
+  el.innerHTML = h;
+  if (_cod.tab === 'viewer' && !_cod.viewer.table) _codLoadViewer();
+}
+
+function _codRerender() { var el = document.getElementById('content'); if (el) renderCodon(el); }
+
+async function _codLoadTables() {
+  try {
+    var d = await api('GET', '/api/codon/tables');
+    _cod.tables = d.tables || [];
+    _cod.avoidPresets = d.avoid_presets || {};
+    if (!_cod.tables.find(function(t){return t.id===_cod.tableId;}) && _cod.tables[0]) _cod.tableId = _cod.tables[0].id;
+  } catch (e) { _cod.tables = []; }
+}
+
+// ── Analyse tab ──────────────────────────────────────────────────────────────
+function _codAnalyseTab() {
+  var a = _cod.analyse;
+  var h = '<div class="card" style="padding:1rem;margin-bottom:1rem;">';
+  h += '<div style="font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--muted);font-family:var(--mono);margin-bottom:.5rem;">Coding sequence (DNA)</div>';
+  h += '<textarea id="cod-an-seq" rows="4" placeholder="Paste a CDS (ATG\u2026). Length should be a multiple of 3." style="width:100%;box-sizing:border-box;padding:.5rem;border:1px solid var(--border2);border-radius:4px;font-family:var(--mono);font-size:12px;">' + esc(a.seq) + '</textarea>';
+  h += '<div style="margin-top:.6rem;"><button class="btn primary" onclick="_codAnalyse()">' + (a.busy ? 'Scoring\u2026' : 'Score against host') + '</button></div>';
+  h += '</div>';
+
+  if (a.result) {
+    var r = a.result;
+    h += '<div class="card" style="padding:1rem;">';
+    // metric row
+    h += '<div style="display:flex;gap:1.5rem;flex-wrap:wrap;margin-bottom:1rem;">';
+    h += _codMetric('CAI', r.cai != null ? r.cai.toFixed(3) : '\u2014', _codCaiColor(r.cai));
+    h += _codMetric('GC %', r.gc, (r.gc < 30 || r.gc > 70) ? 'var(--red)' : 'var(--accent)');
+    h += _codMetric('Codons', r.n_codons, 'var(--text)');
+    h += _codMetric('Rare', r.rare_codons + ' (' + (r.n_codons ? Math.round(100*r.rare_codons/r.n_codons) : 0) + '%)', r.rare_codons ? 'var(--amber)' : 'var(--accent)');
+    h += '</div>';
+    // heat-map strip (signature element)
+    h += '<div style="font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--muted);font-family:var(--mono);margin-bottom:.4rem;">Per-codon adaptation <span style="text-transform:none;letter-spacing:0;color:var(--dim);">(green = host-preferred, red = rare \u2014 hover for detail)</span></div>';
+    h += '<div style="display:flex;flex-wrap:wrap;gap:2px;line-height:1;">';
+    r.per_codon.forEach(function(pc) {
+      var col = _codWColor(pc.w);
+      var title = (pc.i+1) + ': ' + pc.codon + ' (' + pc.aa + ')  w=' + pc.w + '  frac=' + pc.fraction + '  ' + pc.per_thousand + '/1000';
+      h += '<span title="' + esc(title) + '" style="width:11px;height:18px;background:' + col + ';border-radius:1px;display:inline-block;"></span>';
+    });
+    h += '</div>';
+    h += '<div style="margin-top:.8rem;font-family:var(--mono);font-size:11px;color:var(--muted);word-break:break-all;">Protein: ' + esc(r.protein) + '</div>';
+    h += '</div>';
+  }
+  return h;
+}
+
+// ── Optimise tab (unified single-or-many) ────────────────────────────────────
+function _codOptimiseTab() {
+  var o = _cod.optimise;
+  var b = _cod.batch;
+  var h = '<div class="card" style="padding:1rem;margin-bottom:1rem;">';
+  h += '<div style="font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--muted);font-family:var(--mono);margin-bottom:.4rem;">Sequences to optimise</div>';
+  h += '<div style="font-size:12px;color:var(--muted);margin-bottom:.5rem;">One protein or CDS per line. Add a name with <code>name,sequence</code> (or just paste a bare sequence). Output is ready to paste into the gBlock Bin (BsaI avoided by default) and can be saved as parts.</div>';
+  h += '<textarea id="cod-input" rows="6" placeholder="MKAILV\u2026                          (single, auto-named)\n01_design_name   MKAILVRRGSGS\u2026     (name then sequence \u2014 space, tab, or comma)\n02_design,ATGAAA\u2026                 (named CDS to re-optimise)" style="width:100%;box-sizing:border-box;padding:.5rem;border:1px solid var(--border2);border-radius:4px;font-family:var(--mono);font-size:12px;">' + esc(b.text || '') + '</textarea>';
+  h += '<div style="display:flex;gap:.6rem;align-items:center;margin-top:.5rem;flex-wrap:wrap;">';
+  h += '<button class="btn primary" onclick="_codRunOptimise()">' + (b.busy?'Optimising\u2026':'Optimise') + '</button>';
+  h += '<label style="font-size:12px;color:var(--muted);cursor:pointer;">or load from Excel/CSV <input type="file" accept=".xlsx,.xls,.csv,.tsv" onchange="_codUploadOptimise(this)" style="font-size:11px;"></label>';
+  h += '<span style="font-size:11px;color:var(--dim);">columns matched by header: name, sequence</span>';
+  h += '</div>';
+
+  // strategy
+  h += '<div style="margin-top:.9rem;border-top:1px solid var(--border);padding-top:.8rem;">';
+  h += '<div style="font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--muted);font-family:var(--mono);margin-bottom:.3rem;">Strategy</div>';
+  [['sampled','Frequency-matched','codons sampled by host usage \u2014 natural, good default'],
+   ['max','Highest-frequency','always the top codon \u2014 simple, can be repetitive'],
+   ['harmonise','Harmonise','preserve source codon rarity \u2014 needs source organism + input CDS']].forEach(function(s){
+    var on = o.strategy === s[0];
+    h += '<label style="display:block;font-size:12px;margin-bottom:.25rem;cursor:pointer;color:' + (on?'var(--text)':'var(--muted)') + ';">';
+    h += '<input type="radio" name="cod-strat" ' + (on?'checked':'') + ' onchange="_cod.optimise.strategy=\x27' + s[0] + '\x27;_codPreserveInput();_codRerender();"> <b>' + s[1] + '</b> <span style="color:var(--dim);">\u2014 ' + s[2] + '</span></label>';
+  });
+  if (o.strategy === 'harmonise') {
+    h += '<div style="margin-top:.4rem;"><span style="font-size:12px;color:var(--muted);">Source organism: </span>';
+    h += '<select class="tm-select" onchange="_cod.optimise.sourceId=this.value;" style="max-width:240px;">';
+    h += '<option value="">-- select --</option>';
+    _cod.tables.forEach(function(t){ h += '<option value="' + t.id + '"' + (o.sourceId===t.id?' selected':'') + '>' + esc(t.name) + '</option>'; });
+    h += '</select></div>';
+  }
+  h += '</div>';
+
+  // constraints
+  h += '<div style="margin-top:.8rem;border-top:1px solid var(--border);padding-top:.8rem;">';
+  h += '<label style="font-size:13px;cursor:pointer;"><input type="checkbox" ' + (o.enforce?'checked':'') + ' onchange="_cod.optimise.enforce=this.checked;_codPreserveInput();_codRerender();"> Apply sequence constraints</label>';
+  if (o.enforce) {
+    h += '<div style="margin-top:.6rem;display:flex;gap:1.2rem;flex-wrap:wrap;align-items:center;">';
+    h += '<span style="font-size:12px;color:var(--muted);">Avoid sites:</span>';
+    Object.keys(_cod.avoidPresets).forEach(function(name){
+      var on = o.avoid.indexOf(name) >= 0;
+      h += '<label style="font-size:12px;cursor:pointer;color:' + (on?'var(--accent)':'var(--muted)') + ';"><input type="checkbox" ' + (on?'checked':'') + ' onchange="_codToggleAvoid(\x27' + name + '\x27)"> ' + name + '</label>';
+    });
+    h += '</div>';
+    // GC bounds: use oninput (not onchange) so typing then clicking Optimise applies immediately
+    h += '<div style="margin-top:.6rem;display:flex;gap:1rem;align-items:center;font-size:12px;color:var(--muted);">';
+    h += 'GC window <input type="number" value="' + o.gcLo + '" oninput="_cod.optimise.gcLo=parseFloat(this.value)" style="width:54px;padding:.2rem;border:1px solid var(--border2);border-radius:3px;"> to <input type="number" value="' + o.gcHi + '" oninput="_cod.optimise.gcHi=parseFloat(this.value)" style="width:54px;padding:.2rem;border:1px solid var(--border2);border-radius:3px;"> % <span style="color:var(--dim);">(soft \u2014 flags but doesn\x27t block)</span>';
+    h += '</div>';
+  }
+  h += '<label style="display:block;margin-top:.6rem;font-size:13px;cursor:pointer;"><input type="checkbox" id="cod-addstop" ' + (o.addStop?'checked':'') + ' onchange="_cod.optimise.addStop=this.checked;_codPreserveInput();"> Append stop codon</label>';
+  h += '</div>';
+  h += '</div>';
+
+  // ── unified results table ────────────────────────────────────────────────
+  if (b.result) {
+    var br = b.result;
+    h += '<div class="card" style="padding:1rem;">';
+    h += '<div style="display:flex;align-items:center;gap:.8rem;margin-bottom:.6rem;font-size:13px;">';
+    h += '<span style="color:var(--accent);font-weight:600;">' + br.n_ok + ' OK</span>';
+    if (br.n_flagged) h += '<span style="color:var(--red);font-weight:600;">' + br.n_flagged + ' need attention</span>';
+    h += '<span style="color:var(--dim);font-family:var(--mono);font-size:11px;margin-left:auto;">' + esc(br.table?br.table.name:'') + ' \u00b7 ' + esc(br.strategy) + ' \u00b7 avoided: ' + (br.avoided||[]).join(', ') + '</span>';
+    h += '</div>';
+    h += '<div style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:12px;">';
+    h += '<tr style="text-align:left;color:var(--muted);font-family:var(--mono);font-size:10px;text-transform:uppercase;letter-spacing:1px;"><th style="padding:.3rem;">Name</th><th>CAI</th><th>GC</th><th>bp</th><th>Sequence</th><th></th></tr>';
+    br.results.forEach(function(r, i) {
+      // OK = green text; blocked = red; soft-warning-only = normal text with amber note
+      var blocked = r.blocking;
+      var col = blocked ? 'var(--red)' : 'var(--text)';
+      var icon = blocked ? '\ud83d\udd34 ' : (r.warnings && r.warnings.length ? '\ud83d\udfe1 ' : '\ud83d\udfe2 ');
+      h += '<tr style="border-top:1px solid var(--border);color:' + col + ';">';
+      h += '<td style="padding:.3rem;">' + icon + esc(r.name) + '</td>';
+      h += '<td>' + (r.cai!=null?r.cai.toFixed(2):'\u2014') + '</td>';
+      h += '<td>' + (r.gc!=null?r.gc:'\u2014') + '</td>';
+      h += '<td>' + (r.length||'') + '</td>';
+      h += '<td style="font-family:var(--mono);font-size:11px;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(r.dna||'') + '</td>';
+      h += '<td>' + (r.dna?'<button class="btn" style="padding:2px 7px;font-size:11px;" onclick="_codBatchCopyOne(' + i + ')">copy</button>':'') + '</td>';
+      h += '</tr>';
+      if (r.warnings && r.warnings.length) {
+        var wcol = blocked ? 'var(--red)' : 'var(--amber)';
+        h += '<tr style="color:' + wcol + ';"><td></td><td colspan="5" style="font-size:11px;padding-bottom:.3rem;">' + esc(r.warnings.join('; ')) + '</td></tr>';
+      }
+    });
+    h += '</table></div>';
+    h += '<div style="margin-top:.8rem;display:flex;gap:.5rem;flex-wrap:wrap;">';
+    h += '<button class="btn primary" onclick="_codBatchCopyList()">Copy list for gBlock Bin (TSV)</button>';
+    h += '<button class="btn" onclick="_codBatchSaveParts()">Save all as parts</button>';
+    h += '<span id="cod-batch-tsv" style="display:none;">' + esc(br.tsv) + '</span>';
+    h += '</div>';
+    h += '</div>';
+  }
+  return h;
+}
+
+// preserve the textarea contents across re-renders triggered by option toggles
+function _codPreserveInput() {
+  var ta = document.getElementById('cod-input');
+  if (ta) _cod.batch.text = ta.value;
+}
+
+// ── Usage table viewer ───────────────────────────────────────────────────────
+function _codViewerTab() {
+  if (_cod.viewer.busy || !_cod.viewer.table) return '<div style="color:var(--muted);font-size:13px;">Loading usage table\u2026</div>';
+  var t = _cod.viewer.table;
+  var w = t.weights || {};
+  var order = ['F','L','I','M','V','S','P','T','A','Y','*','H','Q','N','K','D','E','C','W','R','G'];
+  var aaName = {F:'Phe',L:'Leu',I:'Ile',M:'Met',V:'Val',S:'Ser',P:'Pro',T:'Thr',A:'Ala',Y:'Tyr','*':'Stop',H:'His',Q:'Gln',N:'Asn',K:'Lys',D:'Asp',E:'Glu',C:'Cys',W:'Trp',R:'Arg',G:'Gly'};
+  var byAa = {};
+  Object.keys(t.codons).forEach(function(c){ var aa=t.codons[c].aa; (byAa[aa]=byAa[aa]||[]).push(c); });
+  var h = '<div class="card" style="padding:1rem;">';
+  h += '<div style="font-size:13px;color:var(--muted);margin-bottom:.8rem;">' + esc(t.name) + (t.coding_gc?(' \u00b7 coding GC ' + t.coding_gc + '%'):'') + '</div>';
+  h += '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:.7rem;">';
+  order.forEach(function(aa){
+    var cods = (byAa[aa]||[]).sort(function(a,b){return t.codons[b].fraction-t.codons[a].fraction;});
+    h += '<div style="border:1px solid var(--border);border-radius:5px;padding:.5rem .6rem;">';
+    h += '<div style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:.3rem;">' + (aaName[aa]||aa) + ' <span style="color:var(--dim);">' + aa + '</span></div>';
+    cods.forEach(function(c){
+      var frac = t.codons[c].fraction;
+      var col = _codWColor(w[c] != null ? w[c] : frac);
+      h += '<div style="display:flex;align-items:center;gap:.4rem;margin-bottom:2px;">';
+      h += '<span style="font-family:var(--mono);font-size:12px;width:34px;">' + c + '</span>';
+      h += '<div style="flex:1;height:9px;background:var(--surface2);border-radius:2px;overflow:hidden;"><div style="width:' + Math.round(frac*100) + '%;height:100%;background:' + col + ';"></div></div>';
+      h += '<span style="font-family:var(--mono);font-size:10px;color:var(--muted);width:30px;text-align:right;">' + Math.round(frac*100) + '%</span>';
+      h += '</div>';
+    });
+    h += '</div>';
+  });
+  h += '</div></div>';
+  return h;
+}
+
+// ── Add organism ─────────────────────────────────────────────────────────────
+function _codOrganismsTab() {
+  var o = _cod.organisms;
+  var h = '<div class="card" style="padding:1rem;margin-bottom:1rem;">';
+  h += '<div style="font-size:13px;color:var(--muted);margin-bottom:.8rem;">Add a host by pasting a Kazusa / CUTG codon usage table. Both the <code>UUU 19.7( 101)</code> and <code>UUU F 0.57 22.2 ( 30462)</code> layouts work.</div>';
+  h += '<div style="display:flex;gap:.6rem;margin-bottom:.6rem;">';
+  h += '<input id="cod-org-name" placeholder="Display name (e.g. S. cerevisiae)" value="' + esc(o.name) + '" style="flex:1;padding:.4rem;border:1px solid var(--border2);border-radius:4px;font-size:13px;">';
+  h += '<input id="cod-org-id" placeholder="short_id" value="' + esc(o.id) + '" style="width:160px;padding:.4rem;border:1px solid var(--border2);border-radius:4px;font-size:13px;font-family:var(--mono);">';
+  h += '</div>';
+  h += '<textarea id="cod-org-text" rows="8" placeholder="Paste the codon usage block here\u2026" style="width:100%;box-sizing:border-box;padding:.5rem;border:1px solid var(--border2);border-radius:4px;font-family:var(--mono);font-size:11px;">' + esc(o.text) + '</textarea>';
+  h += '<div style="margin-top:.6rem;"><button class="btn primary" onclick="_codAddOrganism()">' + (o.busy?'Adding\u2026':'Add organism') + '</button> <span style="font-size:11px;color:var(--dim);margin-left:.6rem;">Source: kazusa.or.jp/codon</span></div>';
+  h += '</div>';
+
+  // existing tables, deletable
+  h += '<div class="card" style="padding:1rem;"><div style="font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--muted);font-family:var(--mono);margin-bottom:.5rem;">Installed hosts</div>';
+  _cod.tables.forEach(function(t){
+    h += '<div style="display:flex;align-items:center;gap:.5rem;padding:.3rem 0;border-bottom:1px solid var(--border);">';
+    h += '<span style="font-size:13px;flex:1;">' + esc(t.name) + ' <span style="color:var(--dim);font-family:var(--mono);font-size:11px;">' + esc(t.id) + '</span></span>';
+    if (t.id !== 'ecoli_w3110') h += '<button class="btn" onclick="_codDeleteOrg(\x27' + t.id + '\x27)" style="color:var(--red);border-color:#e6c4c4;">Remove</button>';
+    else h += '<span style="font-size:11px;color:var(--dim);">built-in</span>';
+    h += '</div>';
+  });
+  h += '</div>';
+  return h;
+}
+
+// ── helpers ──────────────────────────────────────────────────────────────────
+function _codMetric(label, val, col) {
+  return '<div><div style="font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--muted);font-family:var(--mono);">' + label + '</div><div style="font-size:22px;font-family:var(--serif);font-weight:600;color:' + (col||'var(--text)') + ';">' + val + '</div></div>';
+}
+function _codCaiColor(cai) { if (cai==null) return 'var(--text)'; if (cai>=0.8) return 'var(--accent)'; if (cai>=0.6) return 'var(--amber)'; return 'var(--red)'; }
+function _codWColor(w) {
+  // green (high) -> amber -> red (low). w in 0..1
+  if (w == null) return 'var(--surface2)';
+  if (w >= 0.7) return '#3d6b4f';
+  if (w >= 0.4) return '#7a9a5f';
+  if (w >= 0.2) return '#a0622a';
+  return '#b84040';
+}
+function _codToggleAvoid(name) {
+  var i = _cod.optimise.avoid.indexOf(name);
+  if (i>=0) _cod.optimise.avoid.splice(i,1); else _cod.optimise.avoid.push(name);
+}
+function _codCopy(spanId) {
+  var s = document.getElementById(spanId); if (!s) return;
+  navigator.clipboard.writeText(s.textContent).then(function(){ toast('Copied'); });
+}
+
+async function _codAnalyse() {
+  var seq = document.getElementById('cod-an-seq').value;
+  _cod.analyse.seq = seq; _cod.analyse.busy = true; _codRerender();
+  try {
+    _cod.analyse.result = await api('POST', '/api/codon/analyse', { sequence: seq, table_id: _cod.tableId });
+  } catch (e) { toast('Analyse failed: ' + (e.message||e), true); }
+  _cod.analyse.busy = false; _codRerender();
+}
+
+async function _codLoadViewer() {
+  _cod.viewer.busy = true;
+  try { _cod.viewer.table = await api('GET', '/api/codon/tables/' + _cod.tableId); }
+  catch (e) { toast('Could not load table', true); }
+  _cod.viewer.busy = false; _codRerender();
+}
+
+async function _codAddOrganism() {
+  var o = _cod.organisms;
+  o.name = document.getElementById('cod-org-name').value;
+  o.id = document.getElementById('cod-org-id').value;
+  o.text = document.getElementById('cod-org-text').value;
+  if (!o.name || !o.id || !o.text.trim()) { toast('Name, id, and a pasted table are all required', true); return; }
+  o.busy = true; _codRerender();
+  try {
+    var d = await api('POST', '/api/codon/add-table', { name: o.name, table_id: o.id, text: o.text });
+    toast('Added ' + d.name + ' (' + d.n_codons + ' codons)');
+    o.name=''; o.id=''; o.text='';
+    await _codLoadTables();
+  } catch (e) { toast('Add failed: ' + (e.message||e), true); }
+  o.busy = false; _codRerender();
+}
+
+async function _codDeleteOrg(id) {
+  if (!confirm('Remove host ' + id + '?')) return;
+  try { await api('DELETE', '/api/codon/tables/' + id); toast('Removed'); await _codLoadTables(); _codRerender(); }
+  catch (e) { toast('Remove failed: ' + (e.message||e), true); }
+}
+
+function _codBatchOptions() {
+  var o = _cod.optimise;
+  // The stop checkbox is the source of truth: read it from the DOM here so the
+  // payload can never use a stale/default addStop value. Fall back to state only
+  // if the element isn't present.
+  var cb = document.getElementById('cod-addstop');
+  var addStop = cb ? cb.checked : o.addStop;
+  o.addStop = addStop;
+  return {
+    table_id: _cod.tableId, strategy: o.strategy,
+    source_table_id: o.sourceId || null,
+    avoid_sites: o.enforce ? (o.avoid.length ? o.avoid : ['BsaI']) : [],
+    enforce_constraints: o.enforce, gc_lo: o.gcLo, gc_hi: o.gcHi,
+    add_stop: addStop, seed: o.seed,
+  };
+}
+async function _codRunOptimise() {
+  var b = _cod.batch;
+  // Read the checkbox's live DOM state at click time — the _cod.optimise.addStop
+  // variable can drift from the DOM across re-renders, so the DOM is the source
+  // of truth for what the user actually has selected.
+  var cb = document.getElementById('cod-addstop');
+  if (cb) _cod.optimise.addStop = cb.checked;
+  b.text = document.getElementById('cod-input').value;
+  if (!b.text.trim()) { toast('Paste at least one sequence first', true); return; }
+  if (_cod.optimise.strategy === 'harmonise' && !_cod.optimise.sourceId) { toast('Pick a source organism for harmonise', true); return; }
+  b.busy = true; _codRerender();
+  try {
+    var parsed = await api('POST', '/api/codon/parse-paste', { text: b.text, delimiter: ',', has_header: false });
+    b.result = await api('POST', '/api/codon/optimise-batch', Object.assign({ items: parsed.items }, _codBatchOptions()));
+  } catch (e) { toast('Optimise failed: ' + (e.message||e), true); }
+  b.busy = false; _codRerender();
+}
+function _codUploadOptimise(input) {
+  if (!input.files || !input.files[0]) return;
+  var fname = input.files[0].name;
+  var fd = new FormData(); fd.append('file', input.files[0]);
+  toast('Loading ' + fname + '\u2026');
+  fetch('/api/codon/parse-upload', { method: 'POST', body: fd })
+    .then(function(r){ if (!r.ok) return r.text().then(function(t){ throw new Error(t); }); return r.json(); })
+    .then(function(d){
+      if (!d.ok) { toast(d.reason || 'Could not parse', true); return; }
+      if (!d.items || !d.items.length) { toast('No sequences found in file', true); return; }
+      // Load into the input area as name<TAB>sequence lines — do NOT optimise yet.
+      // The user sets strategy/constraints/stop, then clicks Optimise (same as paste).
+      var lines = d.items.map(function(it){ return (it.name || '') + '\t' + it.sequence; });
+      _cod.batch.text = lines.join('\n');
+      var ta = document.getElementById('cod-input');
+      if (ta) ta.value = _cod.batch.text;
+      toast('Loaded ' + d.items.length + ' sequence' + (d.items.length===1?'':'s') + ' \u2014 set your options, then Optimise');
+    })
+    .catch(function(e){ toast('Upload failed: ' + (e.message||e), true); })
+    .finally(function(){ input.value=''; });
+}
+function _codBatchCopyOne(i) {
+  var r = _cod.batch.result.results[i]; if (!r || !r.dna) return;
+  navigator.clipboard.writeText(r.dna).then(function(){ toast('Copied ' + r.name); });
+}
+function _codBatchCopyList() { _codCopy('cod-batch-tsv'); }
+async function _codBatchSaveParts() {
+  var br = _cod.batch.result; if (!br) return;
+  var oks = br.results.filter(function(r){ return r.dna; });
+  if (!confirm('Save ' + oks.length + ' optimised sequences as parts?')) return;
+  var done = 0, fail = 0;
+  for (var i = 0; i < oks.length; i++) {
+    var r = oks[i];
+    try {
+      await api('POST', '/api/parts', {
+        name: r.name, sequence: r.dna,
+        description: 'Codon-optimised (' + br.strategy + ', ' + (br.table?br.table.name:'') + ', CAI ' + (r.cai!=null?r.cai.toFixed(3):'?') + ')',
+        notes: 'Optimised for ' + (br.table?br.table.name:'host') + '; avoided ' + (br.avoided||[]).join(', '),
+        part_type: 'optimised_cds',
+      });
+      done++;
+    } catch (e) { fail++; }
+  }
+  toast('Saved ' + done + ' parts' + (fail?(', ' + fail + ' failed'):''));
+}
+
+registerView('codon', renderCodon);
+// Nav item is registered statically in the DNA section of index.dev.html.
+
+window.renderCodon = renderCodon;
+window._codRerender = _codRerender;
+window._codAnalyse = _codAnalyse;
+window._codToggleAvoid = _codToggleAvoid;
+window._codCopy = _codCopy;
+window._codPreserveInput = _codPreserveInput;
+window._codAddOrganism = _codAddOrganism;
+window._codDeleteOrg = _codDeleteOrg;
+window._codRunOptimise = _codRunOptimise;
+window._codUploadOptimise = _codUploadOptimise;
+window._codBatchCopyOne = _codBatchCopyOne;
+window._codBatchCopyList = _codBatchCopyList;
+window._codBatchSaveParts = _codBatchSaveParts;
+
+
 // ── sanger.js ──
 /* Sanger Sequencing — Benchling-style stacked alignment viewer */
 
@@ -30251,6 +31225,80 @@ if (document.readyState === 'loading') {
 registerView('import_data', renderDnaManager, {wide:true});
 
 
+/* BEGIN (resistance-review) */
+/* ── Review resistance calls (resistance-review) ─────────────────────────────────────────────────────────────────────
+   Next to "Rescan .gb files for resistance": shows, per plasmid, the current resistance label against what the (fixed)
+   detector finds in its .gb file and WHICH FEATURE it came from, so you can apply only the changes you agree with.
+   GET /api/plasmids/resistance-preview, POST /api/plasmids/resistance-apply. */
+(function () {
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function injectStyles() {
+    if (document.getElementById('rr-styles')) return;
+    var st = document.createElement('style'); st.id = 'rr-styles';
+    st.textContent = '.rr-ov{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(40,34,28,.45);z-index:5000;display:flex;align-items:center;justify-content:center;padding:12px}' +
+      '.rr-box{background:#faf8f4;border:1px solid #d5cec0;border-radius:10px;width:min(720px,100%);max-height:92vh;overflow:auto;padding:16px 18px;box-sizing:border-box;color:#4a4139}' +
+      '.rr-row{display:flex;gap:.7rem;align-items:flex-start;padding:.55rem 0;border-top:1px solid #ece6db}.rr-row input{width:18px;height:18px;margin:.15rem 0 0;flex:0 0 auto}' +
+      '.rr-pill{display:inline-block;font-size:.72rem;padding:.05rem .45rem;border-radius:999px;margin:0 .25rem .15rem 0}.rr-del{background:#f6dcd8;color:#8a2a1c;text-decoration:line-through}.rr-add{background:#dcebdd;color:#235a2c}.rr-keep{background:#ece6db;color:#6b6054}' +
+      '.rr-why{font-size:.72rem;color:#8a7f72;margin-top:.1rem;overflow-wrap:anywhere}.rr-act{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.8rem;position:sticky;bottom:-1px;background:#faf8f4;padding:.6rem 0 .1rem;border-top:1px solid #e5dfd4}' +
+      '@media (max-width:640px){.rr-ov{padding:0}.rr-box{width:100%;height:100%;max-height:100%;border-radius:0;border:0;padding:14px}.rr-act .btn{min-height:40px}}';
+    document.head.appendChild(st);
+  }
+  function close() { var o = document.getElementById('rr-ov'); if (o) o.remove(); document.removeEventListener('keydown', onKey); }
+  function onKey(e) { if (e.key === 'Escape') close(); }
+  async function open() {
+    injectStyles(); close();
+    var ov = document.createElement('div'); ov.id = 'rr-ov'; ov.className = 'rr-ov'; ov.innerHTML = '<div class="rr-box"><div style="font-size:.9rem;color:#8a7f72">Reading the .gb files\u2026</div></div>';
+    document.body.appendChild(ov); document.addEventListener('keydown', onKey);
+    ov.addEventListener('click', function (ev) { if (ev.target === ov) close(); });
+    var d; try { d = await api('GET', '/api/plasmids/resistance-preview'); } catch (e) { ov.firstChild.innerHTML = '<div style="color:#c0392b">Could not read the plasmids: ' + E(e.message || e) + '</div><div class="rr-act"><button class="btn btn-sm" data-rr="close">Close</button></div>'; ov.onclick = function (ev) { if (ev.target.getAttribute && ev.target.getAttribute('data-rr') === 'close') close(); }; return; }
+    var box = ov.firstChild, ch = d.changes || [];
+    var h = '<div style="display:flex;justify-content:space-between;align-items:center;gap:.6rem"><div style="font-size:1.1rem;font-weight:600">Review resistance calls</div><button class="btn btn-sm" data-rr="close" aria-label="Close">\u00d7</button></div>' +
+      '<div style="font-size:.78rem;color:#8a7f72;margin:.35rem 0 .5rem;line-height:1.45">Compares each plasmid\u2019s resistance label with what its .gb file actually annotates (marker genes only: not primers, promoters, tags or DNA sequence). ' +
+      d.checked + ' plasmid' + (d.checked === 1 ? '' : 's') + ' with a .gb file checked, ' + d.unchanged + ' already match.</div>';
+    if (!ch.length) h += '<div style="padding:.8rem 0;font-size:.85rem">Nothing to change: every label already matches its .gb file.</div><div class="rr-act"><button class="btn btn-sm" data-rr="close">Close</button></div>';
+    else {
+      h += '<div style="font-size:.78rem;margin-bottom:.2rem">Tick the changes to apply (' + ch.length + ' plasmid' + (ch.length === 1 ? '' : 's') + '):</div><div id="rr-list">';
+      ch.forEach(function (c) {
+        var cur = (c.current || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean), keep = cur.filter(function (x) { return c.removed.indexOf(x.toLowerCase()) < 0; }),
+            gone = cur.filter(function (x) { return c.removed.indexOf(x.toLowerCase()) >= 0; }),
+            came = (c.detected || '').split(',').map(function (x) { return x.trim(); }).filter(function (x) { return x && c.added.indexOf(x.toLowerCase()) >= 0; });   // show the names as written, not the lower-cased comparison keys
+        var why = (c.evidence || []).map(function (e) { return E(e.antibiotic) + ' \u2190 ' + E(e.feature) + ' \u201c' + E(e.label || e.matched) + '\u201d ' + e.start + '..' + e.end; }).join(' \u00b7 ');
+        h += '<label class="rr-row"><input type="checkbox" data-id="' + c.id + '" checked><span style="flex:1;min-width:0"><b>' + E(c.name) + '</b><br>' +
+          keep.map(function (x) { return '<span class="rr-pill rr-keep">' + E(x) + '</span>'; }).join('') +
+          gone.map(function (x) { return '<span class="rr-pill rr-del">' + E(x) + '</span>'; }).join('') + came.map(function (x) { return '<span class="rr-pill rr-add">+ ' + E(x) + '</span>'; }).join('') +
+          (!cur.length ? '<span class="rr-pill rr-keep">(blank)</span>' : '') +
+          '<div class="rr-why">' + (why ? 'found in: ' + why : 'no resistance gene is annotated in this .gb file' + (c.removed.length ? ' (a primer, a tag, or a typed-in value)' : '')) + '</div></span></label>';
+      });
+      h += '</div><div class="rr-act"><button class="btn btn-sm" data-rr="apply" style="background:#5b7a5e;color:#fff;border:none;font-weight:600">Apply selected</button><button class="btn btn-sm" data-rr="close">Close</button></div>';
+    }
+    box.innerHTML = h;
+    var upd = function () { var n = box.querySelectorAll('#rr-list input:checked').length, b = box.querySelector('[data-rr=apply]'); if (b) { b.textContent = 'Apply selected (' + n + ')'; b.disabled = !n; } };
+    upd(); box.addEventListener('change', upd);
+    box.addEventListener('click', async function (ev) {
+      var t = ev.target.closest && ev.target.closest('[data-rr]'); if (!t) return;
+      if (t.getAttribute('data-rr') === 'close') { close(); return; }
+      if (t.getAttribute('data-rr') === 'apply') {
+        var ids = [].map.call(box.querySelectorAll('#rr-list input:checked'), function (i) { return parseInt(i.getAttribute('data-id'), 10); });
+        t.disabled = true;
+        try { var r = await api('POST', '/api/plasmids/resistance-apply', { ids: ids }); toast(r.updated + ' plasmid' + (r.updated === 1 ? '' : 's') + ' updated.'); close(); if (typeof _dnaRefresh === 'function') _dnaRefresh(); }
+        catch (e) { toast('Error: ' + (e.message || e)); t.disabled = false; }
+      }
+    });
+  }
+  function addButton() {
+    var b = document.querySelector('button[onclick="_dnaRescanResistance()"]');
+    if (!b || document.getElementById('dna-rr-btn')) return;
+    var nb = document.createElement('button'); nb.id = 'dna-rr-btn'; nb.className = 'btn btn-sm'; nb.textContent = '\uD83D\uDD0E Review resistance calls'; nb.title = 'See what a rescan would change, and apply only what you agree with';
+    nb.style.cssText = 'font-size:.78rem;color:#8a7f72;margin-right:.4rem'; nb.onclick = open; b.parentNode.insertBefore(nb, b);
+  }
+  var pending = false;
+  function schedule() { if (pending) return; pending = true; requestAnimationFrame(function () { pending = false; try { addButton(); } catch (e) { if (window.console) console.warn('resistance-review:', e && e.message ? e.message : e); } }); }
+  function start() { var c = document.getElementById('content'); if (!c || !window.MutationObserver) return; new MutationObserver(schedule).observe(c, { childList: true, subtree: true }); schedule(); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();
+/* END (resistance-review) */
+
+
 // ── backup.js ──
 /* ── Backup Feature ─────────────────────────────────────────────────────── */
 
@@ -32068,6 +33116,267 @@ window._projMgrShowNew    = _projMgrShowNew;
 window._projMgrHideNew    = _projMgrHideNew;
 window._projMgrCreate     = _projMgrCreate;
 window._projMgrToggleColorFieldEnabled = _projMgrToggleColorFieldEnabled;
+
+
+/* ── Merge projects (project-merge) ───────────────────────────────────────────────────────────
+   Adds a "Merge projects…" dialog to Project settings. Several names that really mean one project can be combined:
+   every workflow block, notebook entry, DNA item, plan, hours entry, reminder... is moved to the final name
+   (POST /api/projects/merge; the server snapshots the database first and does it all-or-nothing). */
+var _pmm = { projects: [], sel: [], filter: '', mode: 'existing', target: '', newName: '', preview: null, previewKey: '', busy: false, done: null };
+
+function _pmmEsc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
+function _pmmNorm(n) { return (n || '').toLowerCase().replace(/[^a-z0-9]+/g, ''); }
+function _pmmUse(p) { return (p.day_count || 0) + (p.entry_count || 0) + (p.dna_count || 0); }
+function _pmmCounts(p) {
+  var bits = [(p.day_count || 0) + ' day' + (p.day_count === 1 ? '' : 's'), (p.entry_count || 0) + ' entr' + (p.entry_count === 1 ? 'y' : 'ies'), (p.dna_count || 0) + ' DNA'];
+  return bits.join(' \u00b7 ');
+}
+function _pmmDupGroups(projs) {
+  var g = {};
+  (projs || []).forEach(function (p) { var k = _pmmNorm(p.name); if (k) (g[k] = g[k] || []).push(p.name); });
+  return Object.keys(g).map(function (k) { return g[k]; }).filter(function (a) { return a.length > 1; });
+}
+function _pmmTarget() { return _pmm.mode === 'new' ? _pmm.newName.trim() : _pmm.target; }
+function _pmmSources() { var t = _pmmTarget(); return _pmm.sel.filter(function (n) { return n !== t; }); }
+function _pmmKey() { return JSON.stringify([_pmmSources().slice().sort(), _pmmTarget()]); }
+function _pmmQ(sel) { return document.querySelector(sel); }
+
+function _pmmInjectStyles() {
+  if (document.getElementById('pmm-styles')) return;
+  var s = document.createElement('style'); s.id = 'pmm-styles';
+  s.textContent = [
+    '.pmm-overlay { position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(40,34,28,.45); z-index:5000; display:flex; align-items:center; justify-content:center; padding:12px; }',
+    '.pmm-box { background:#faf8f4; border:1px solid #d5cec0; border-radius:10px; width:min(700px,100%); max-height:92vh; overflow:auto; padding:16px 18px; box-sizing:border-box; color:#4a4139; }',
+    '.pmm-head { display:flex; justify-content:space-between; align-items:center; gap:10px; }',
+    '.pmm-title { font-size:18px; font-weight:600; }',
+    '.pmm-sub { font-size:12.5px; color:#8a7f72; margin:6px 0 10px; line-height:1.45; }',
+    '.pmm-dups { font-size:12.5px; margin:0 0 10px; display:flex; flex-wrap:wrap; gap:6px; align-items:center; }',
+    '.pmm-list { border:1px solid #e5dfd4; border-radius:6px; max-height:34vh; overflow:auto; background:#fff; margin:8px 0 12px; }',
+    '.pmm-row { display:flex; align-items:center; gap:10px; padding:8px 10px; border-bottom:1px solid #f0ebe3; cursor:pointer; }',
+    '.pmm-row:last-child { border-bottom:0; }',
+    '.pmm-row:hover { background:#f5f0e8; }',
+    '.pmm-row input { width:18px; height:18px; flex:0 0 auto; margin:0; }',
+    '.pmm-name { flex:1; min-width:0; font-weight:600; font-size:13.5px; overflow-wrap:anywhere; font-family:"SF Mono",Monaco,Consolas,monospace; }',
+    '.pmm-counts { font-size:11px; color:#8a7f72; white-space:nowrap; }',
+    '.pmm-target { display:flex; flex-direction:column; gap:8px; margin:0 0 10px; font-size:13px; }',
+    '.pmm-target label { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }',
+    '.pmm-target select, .pmm-target input[type=text] { padding:6px 8px; border:1px solid #d5cec0; border-radius:4px; font-size:13px; min-width:0; max-width:100%; }',
+    '.pmm-result { font-size:13px; margin:8px 0; }',
+    '.pmm-tbl { border-collapse:collapse; width:100%; margin:6px 0; font-size:13px; }',
+    '.pmm-tbl td, .pmm-tbl th { text-align:left; padding:4px 6px; border-bottom:1px solid #e5dfd4; }',
+    '.pmm-tbl td:last-child, .pmm-tbl th:last-child { text-align:right; white-space:nowrap; }',
+    '.pmm-warn { background:#fdf3d8; border:1px solid #ecd68a; color:#6b5200; padding:7px 10px; border-radius:6px; margin:6px 0; font-size:12.5px; }',
+    '.pmm-ok { background:#e3f1e4; border:1px solid #a9d1ad; color:#25562b; padding:8px 10px; border-radius:6px; margin:6px 0; }',
+    '.pmm-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; position:sticky; bottom:-1px; background:#faf8f4; padding:10px 0 2px; border-top:1px solid #e5dfd4; }',
+    '#pm-dup-banner { background:#fdf3d8; border:1px solid #ecd68a; color:#6b5200; padding:8px 12px; border-radius:6px; margin:0 0 14px; font-size:12.5px; display:flex; flex-wrap:wrap; gap:6px 8px; align-items:center; }',
+    '@media (max-width:640px) { .pmm-overlay { padding:0; } .pmm-box { width:100%; height:100%; max-height:100%; border-radius:0; border:0; padding:14px; } .pmm-list { max-height:30vh; } .pmm-actions .pm-btn { min-height:40px; } .pmm-row { padding:11px 10px; } }'
+  ].join('\n');
+  document.head.appendChild(s);
+}
+
+async function _pmmOpen(preselect) {
+  try { var d = await api('GET', '/api/projects'); _pmm.projects = d.projects || []; }
+  catch (e) { toast('Could not load the project list', true); return; }
+  var names = {}; _pmm.projects.forEach(function (p) { names[p.name] = p; });
+  _pmm.sel = (preselect || []).filter(function (n) { return names[n]; });
+  _pmm.filter = ''; _pmm.mode = 'existing'; _pmm.newName = ''; _pmm.preview = null; _pmm.previewKey = ''; _pmm.busy = false; _pmm.done = null;
+  _pmmPickDefaultTarget();
+  _pmmInjectStyles();
+  var old = document.getElementById('pmm-overlay'); if (old) old.remove();
+  var ov = document.createElement('div'); ov.id = 'pmm-overlay'; ov.className = 'pmm-overlay';
+  ov.innerHTML = '<div class="pmm-box" role="dialog" aria-modal="true" aria-label="Merge projects"></div>';
+  document.body.appendChild(ov);
+  ov.addEventListener('click', _pmmClick); ov.addEventListener('change', _pmmChange); ov.addEventListener('input', _pmmInput);
+  document.addEventListener('keydown', _pmmEsc_key);
+  _pmmRender();
+}
+function _pmmEsc_key(e) { if (e.key === 'Escape') _pmmClose(); }
+function _pmmClose() { document.removeEventListener('keydown', _pmmEsc_key); var ov = document.getElementById('pmm-overlay'); if (ov) ov.remove(); }
+
+function _pmmPickDefaultTarget() {
+  var byName = {}; _pmm.projects.forEach(function (p) { byName[p.name] = p; });
+  if (_pmm.sel.indexOf(_pmm.target) >= 0) return;
+  var best = _pmm.sel.slice().sort(function (a, b) { return _pmmUse(byName[b]) - _pmmUse(byName[a]) || (a < b ? -1 : 1); })[0];
+  _pmm.target = best || '';
+}
+
+function _pmmInvalidate() { _pmm.preview = null; _pmm.previewKey = ''; _pmmRenderResult(); }
+
+function _pmmRender() {
+  var box = _pmmQ('#pmm-overlay .pmm-box'); if (!box) return;
+  box.innerHTML =
+    '<div class="pmm-head"><div class="pmm-title">Merge projects</div><button class="pm-btn" data-act="close" aria-label="Close">\u00d7</button></div>' +
+    '<div class="pmm-sub">Tick the projects that are really the same, then choose the final name. Everything tagged with any of them (workflow blocks, notebook entries, DNA items, plans, hours, reminders\u2026) moves to the final project, so it all appears together in that project\u2019s notebook. A backup is saved first.</div>' +
+    '<div id="pmm-dups" class="pmm-dups"></div>' +
+    '<input id="pmm-filter" class="pm-filter" style="width:100%;box-sizing:border-box" placeholder="Filter projects\u2026" value="' + _pmmEsc(_pmm.filter) + '">' +
+    '<div id="pmm-list" class="pmm-list"></div>' +
+    '<div id="pmm-target" class="pmm-target"></div>' +
+    '<div id="pmm-result" class="pmm-result"></div>' +
+    '<div class="pmm-actions"><button class="pm-btn" data-act="preview">Preview</button><button class="pm-btn pm-btn-primary" data-act="merge">Merge</button><button class="pm-btn" data-act="close">Close</button></div>';
+  _pmmRenderDups(); _pmmRenderList(); _pmmRenderTarget(); _pmmRenderResult();
+}
+
+function _pmmRenderDups() {
+  var el = _pmmQ('#pmm-dups'); if (!el) return;
+  var groups = _pmmDupGroups(_pmm.projects);
+  if (!groups.length || _pmm.done) { el.style.display = 'none'; return; }
+  el.style.display = '';
+  el.innerHTML = '<span>Possible duplicates:</span>' + groups.slice(0, 6).map(function (g) {
+    return '<button class="pm-btn pm-btn-mini" data-act="dup" data-names="' + _pmmEsc(JSON.stringify(g)) + '">' + g.map(_pmmEsc).join(' + ') + '</button>';
+  }).join('');
+}
+
+function _pmmRenderList() {
+  var el = _pmmQ('#pmm-list'); if (!el) return;
+  var q = _pmm.filter.toLowerCase(), set = {}; _pmm.sel.forEach(function (n) { set[n] = true; });
+  var rows = _pmm.projects.filter(function (p) { return !q || p.name.toLowerCase().indexOf(q) >= 0 || set[p.name]; })
+    .sort(function (a, b) { return (set[b.name] ? 1 : 0) - (set[a.name] ? 1 : 0) || _pmmUse(b) - _pmmUse(a) || (a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1); });
+  el.innerHTML = rows.length ? rows.map(function (p) {
+    return '<label class="pmm-row"><input type="checkbox" data-name="' + _pmmEsc(p.name) + '"' + (set[p.name] ? ' checked' : '') + '>' +
+      '<span class="pmm-name">' + _pmmEsc(p.name) + '</span><span class="pmm-counts">' + _pmmCounts(p) + '</span></label>';
+  }).join('') : '<div class="pm-empty" style="padding:14px">No projects match.</div>';
+}
+
+function _pmmRenderTarget() {
+  var el = _pmmQ('#pmm-target'); if (!el) return;
+  var byName = {}; _pmm.projects.forEach(function (p) { byName[p.name] = p; });
+  var opts = _pmm.sel.slice().sort(function (a, b) { return _pmmUse(byName[b]) - _pmmUse(byName[a]) || (a < b ? -1 : 1); }).map(function (n) {
+    return '<option value="' + _pmmEsc(n) + '"' + (n === _pmm.target ? ' selected' : '') + '>' + _pmmEsc(n) + '</option>';
+  }).join('');
+  el.innerHTML =
+    '<label><input type="radio" name="pmm-mode" value="existing"' + (_pmm.mode === 'existing' ? ' checked' : '') + '> Final project: one of the ticked ones' +
+      '<select id="pmm-target-sel"' + (_pmm.mode === 'existing' ? '' : ' disabled') + '>' + (opts || '<option value="">(tick some projects first)</option>') + '</select></label>' +
+    '<label><input type="radio" name="pmm-mode" value="new"' + (_pmm.mode === 'new' ? ' checked' : '') + '> Final project: a new name' +
+      '<input type="text" id="pmm-new" placeholder="e.g. Fe-binding miniproteins" value="' + _pmmEsc(_pmm.newName) + '"' + (_pmm.mode === 'new' ? '' : ' disabled') + '></label>';
+}
+
+function _pmmRenderResult() {
+  var el = _pmmQ('#pmm-result'); if (!el) return;
+  var mergeBtn = _pmmQ('#pmm-overlay [data-act="merge"]'), prevBtn = _pmmQ('#pmm-overlay [data-act="preview"]');
+  var t = _pmmTarget(), srcs = _pmmSources(), ready = !!t && srcs.length > 0 && !_pmm.busy && !_pmm.done;
+  if (prevBtn) prevBtn.disabled = !ready;
+  if (mergeBtn) mergeBtn.disabled = !(ready && _pmm.preview && _pmm.previewKey === _pmmKey());
+  var html = '';
+  function table(r) {
+    var rows = (r.changes || []).map(function (c) {
+      return '<tr><td>' + _pmmEsc(c.label) + (c.note ? ' <span style="color:#8a7f72">(' + _pmmEsc(c.note) + ')</span>' : '') + '</td><td>' + c.count + (c.days ? ' in ' + c.days + ' day' + (c.days === 1 ? '' : 's') : '') + '</td></tr>';
+    }).join('');
+    return '<table class="pmm-tbl"><tr><th>Where the name is used</th><th>Changed</th></tr>' + (rows || '<tr><td colspan="2" style="color:#8a7f72">Nothing is tagged with these names.</td></tr>') + '</table>';
+  }
+  if (_pmm.done) {
+    var d = _pmm.done;
+    html += '<div class="pmm-ok"><b>Merged ' + d.sources.length + ' project' + (d.sources.length === 1 ? '' : 's') + ' into \u201c' + _pmmEsc(d.target) + '\u201d.</b><br>Backup saved: <code>' + _pmmEsc(d.backup || '') + '</code></div>' + table(d);
+  } else if (!t || !srcs.length) {
+    html += '<div style="color:#8a7f72">' + (_pmm.sel.length ? 'Choose the final project (or type a new name) to continue.' : 'Tick two or more projects above.') + '</div>';
+  } else if (_pmm.preview && _pmm.previewKey === _pmmKey()) {
+    var isNew = !_pmm.projects.some(function (p) { return p.name === t; });
+    html += '<div>Merging <b>' + srcs.map(_pmmEsc).join('</b>, <b>') + '</b> into <b>\u201c' + _pmmEsc(t) + '\u201d</b>' + (isNew ? ' (new project)' : '') + ':</div>' + table(_pmm.preview);
+    (_pmm.preview.warnings || []).forEach(function (w) { html += '<div class="pmm-warn">' + _pmmEsc(w) + '</div>'; });
+    (_pmm.preview.notes || []).forEach(function (w) { html += '<div class="pmm-warn">' + _pmmEsc(w) + '</div>'; });
+  } else {
+    html += '<div style="color:#8a7f72">Press <b>Preview</b> to see exactly what will change. Nothing is written until you press Merge.</div>';
+  }
+  el.innerHTML = html;
+}
+
+function _pmmClick(ev) {
+  var ov = document.getElementById('pmm-overlay');
+  if (ev.target === ov) { _pmmClose(); return; }
+  var a = ev.target.closest && ev.target.closest('[data-act]'); if (!a) return;
+  var act = a.getAttribute('data-act');
+  if (act === 'close') _pmmClose();
+  else if (act === 'dup') {
+    var names = []; try { names = JSON.parse(a.getAttribute('data-names')); } catch (e) {}
+    _pmm.sel = names.slice(); _pmm.mode = 'existing'; _pmm.target = ''; _pmmPickDefaultTarget(); _pmmInvalidate(); _pmmRenderList(); _pmmRenderTarget(); _pmmRenderResult();
+  }
+  else if (act === 'preview') _pmmDoPreview();
+  else if (act === 'merge') _pmmDoMerge();
+}
+function _pmmChange(ev) {
+  var t = ev.target;
+  if (t.matches && t.matches('#pmm-list input[type=checkbox]')) {
+    var n = t.getAttribute('data-name'), i = _pmm.sel.indexOf(n);
+    if (t.checked && i < 0) _pmm.sel.push(n); else if (!t.checked && i >= 0) _pmm.sel.splice(i, 1);
+    _pmmPickDefaultTarget(); _pmmInvalidate(); _pmmRenderTarget(); _pmmRenderResult();
+  } else if (t.name === 'pmm-mode') {
+    _pmm.mode = t.value; _pmmInvalidate(); _pmmRenderTarget(); _pmmRenderResult();
+    if (_pmm.mode === 'new') { var ni = _pmmQ('#pmm-new'); if (ni) ni.focus(); }
+  } else if (t.id === 'pmm-target-sel') { _pmm.target = t.value; _pmmInvalidate(); }
+}
+function _pmmInput(ev) {
+  var t = ev.target;
+  if (t.id === 'pmm-filter') { _pmm.filter = t.value; _pmmRenderList(); }
+  else if (t.id === 'pmm-new') { _pmm.newName = t.value; _pmmInvalidate(); }
+}
+
+async function _pmmDoPreview() {
+  var t = _pmmTarget(), srcs = _pmmSources(); if (!t || !srcs.length) return;
+  _pmm.busy = true; _pmmRenderResult();
+  try {
+    var r = await api('POST', '/api/projects/merge/preview', { sources: srcs, target: t });
+    _pmm.preview = r; _pmm.previewKey = _pmmKey();
+  } catch (e) { _pmm.preview = null; toast('Preview failed: ' + (e.message || String(e)), true); }
+  _pmm.busy = false; _pmmRenderResult();
+}
+
+async function _pmmDoMerge() {
+  var t = _pmmTarget(), srcs = _pmmSources();
+  if (!t || !srcs.length || !_pmm.preview || _pmm.previewKey !== _pmmKey()) return;
+  if (!confirm('Merge ' + srcs.length + ' project' + (srcs.length === 1 ? '' : 's') + ' into "' + t + '"?\n\nEvery place those names are used is changed. A backup of the database is saved first.')) return;
+  _pmm.busy = true; _pmmRenderResult();
+  try {
+    var r = await api('POST', '/api/projects/merge', { sources: srcs, target: t });
+    _pmm.done = r; _pmm.preview = null;
+    if (typeof _refreshGlobalProjects === 'function') await _refreshGlobalProjects();
+    if (typeof _wfLoadKnownProjects === 'function') await _wfLoadKnownProjects();
+    if (typeof S !== 'undefined') {
+      if (r.sources.indexOf(S.nbBook) >= 0) S.nbBook = r.target;
+      if (r.sources.indexOf(S.filterGroup) >= 0) S.filterGroup = r.target;
+    }
+    try { var d = await api('GET', '/api/projects'); _pmm.projects = d.projects || []; } catch (e) {}
+    var el = document.getElementById('content'); if (el && document.querySelector('.pm-container') && typeof renderProjects === 'function') renderProjects(el);
+    toast('Merged into "' + r.target + '"');
+  } catch (e) { toast('Merge failed: ' + (e.message || String(e)), true); }
+  _pmm.busy = false; _pmmRenderDups(); _pmmRenderResult();
+  _pmmQ('#pmm-overlay [data-act="merge"]') && (_pmmQ('#pmm-overlay [data-act="merge"]').disabled = true);
+}
+
+/* Add the buttons to the Project settings page (it is redrawn often, so this runs whenever its DOM changes). */
+function _pmmDecorate() {
+  var head = document.querySelector('.pm-head-actions'); if (!head) return;
+  if (!document.getElementById('pm-merge-btn')) {
+    var b = document.createElement('button'); b.id = 'pm-merge-btn'; b.className = 'pm-btn'; b.textContent = 'Merge projects\u2026';
+    b.onclick = function () { _pmmOpen([]); };
+    head.insertBefore(b, head.lastElementChild);
+  }
+  [].forEach.call(document.querySelectorAll('.pm-row[data-name]:not(.pm-row-edit) .pm-actions'), function (acts) {
+    if (acts.querySelector('.pm-merge-mini')) return;
+    var row = acts.closest('.pm-row'), m = document.createElement('button');
+    m.className = 'pm-btn pm-btn-mini pm-merge-mini'; m.textContent = 'merge\u2026'; m.title = 'Merge this project with others';
+    m.onclick = function () { _pmmOpen([row.getAttribute('data-name')]); };
+    acts.insertBefore(m, acts.firstChild);
+  });
+  var cont = document.querySelector('.pm-container');
+  if (cont && !document.getElementById('pm-dup-banner') && typeof _projMgr !== 'undefined') {
+    var groups = _pmmDupGroups(_projMgr.projects);
+    if (groups.length) {
+      _pmmInjectStyles();
+      var bn = document.createElement('div'); bn.id = 'pm-dup-banner';
+      bn.innerHTML = '<span>' + groups.length + ' possible duplicate' + (groups.length === 1 ? '' : 's') + ' found:</span>' + groups.slice(0, 4).map(function (g) {
+        return '<button class="pm-btn pm-btn-mini" data-names="' + _pmmEsc(JSON.stringify(g)) + '">' + g.map(_pmmEsc).join(' + ') + '</button>';
+      }).join('');
+      [].forEach.call(bn.querySelectorAll('button'), function (bt) { bt.onclick = function () { _pmmOpen(JSON.parse(bt.getAttribute('data-names'))); }; });
+      var h = cont.querySelector('.pm-head'); if (h && h.nextSibling) cont.insertBefore(bn, h.nextSibling); else cont.appendChild(bn);
+    }
+  }
+}
+(function () {
+  var pending = false;
+  function schedule() { if (pending) return; pending = true; requestAnimationFrame(function () { pending = false; _pmmDecorate(); }); }
+  function start() { var c = document.getElementById('content'); if (!c || !window.MutationObserver) return; new MutationObserver(schedule).observe(c, { childList: true, subtree: true }); schedule(); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();
+window._pmmOpen = _pmmOpen;
 
 
 // ── proto-timer.js ──

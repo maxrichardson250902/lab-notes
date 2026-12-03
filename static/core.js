@@ -909,3 +909,60 @@ window.openGlobalSearch = openGlobalSearch;
 window.closeGlobalSearch = closeGlobalSearch;
 window._setSearchFilter = _setSearchFilter;
 window._openSearchResult = _openSearchResult;
+
+/* ── DNA Manager on phones: cards (dna-phone-cards) ──────────────────────────────────────────
+   style.css ("DNA Manager on phones") lays each table row out as a card. This labels every cell from its column
+   header, tags its role (select / name / sequence / field / tools / actions), hides empty cells, and adds a sort
+   bar (the header row is hidden on phones). It runs whenever the DNA table area is redrawn. */
+(function () {
+  function clean(t) { return (t || '').replace(/[\u25B2\u25BC\u2195]/g, '').replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim(); }
+  function process() {
+    var area = document.getElementById('dna-table-area'); if (!area) return;
+    [].forEach.call(area.querySelectorAll('.dna-table-wrap > table.dna-table:not([data-ph])'), function (t) {
+      t.setAttribute('data-ph', '1');
+      var ths = [].slice.call(t.querySelectorAll('thead th')), labels = ths.map(function (th) { return clean(th.textContent); });
+      [].forEach.call(t.tBodies[0] ? t.tBodies[0].rows : [], function (tr) {
+        if (tr.classList.contains('dna-group-row')) return;
+        [].forEach.call(tr.cells, function (td, i) {
+          var lab = labels[i] || '', txt = (td.textContent || '').trim(), role = 'ph-field';
+          if (td.querySelector('input[type=checkbox]')) role = 'ph-sel';
+          else if (td.classList.contains('dna-cell-name')) role = 'ph-name';
+          else if (td.classList.contains('dna-cell-seq')) role = 'ph-seq';
+          else if (td.querySelector('.dna-info, .dna-del')) role = 'ph-act';
+          else if (/^(\.gb|links)$/i.test(lab)) role = 'ph-tools';
+          td.classList.add(role); if (lab) td.setAttribute('data-label', lab);
+          var hasThing = td.querySelector('input, a, img, svg');
+          if (role === 'ph-field' && (txt === '' || /^[\u2014\u2013-]$/.test(txt)) && !hasThing) td.classList.add('ph-empty');
+          if (role === 'ph-tools' && txt === '' && !hasThing) td.classList.add('ph-empty');
+        });
+      });
+      var sortable = ths.filter(function (th) { return th.classList.contains('dna-th-sort'); }), allBox = t.querySelector('thead input[type=checkbox]');
+      if (!sortable.length && !allBox) return;
+      var bar = document.createElement('div'), active = null; bar.className = 'ph-sortbar';
+      if (sortable.length) {
+        var lab = document.createElement('label'), sel = document.createElement('select'); lab.appendChild(document.createTextNode('Sort by ')); lab.appendChild(sel);
+        sortable.forEach(function (th, k) {
+          var o = document.createElement('option'); o.value = String(k); o.textContent = clean(th.textContent);
+          var ar = th.querySelector('.dna-sort-arrow:not(.dna-sort-neutral)');
+          if (ar) { active = th; o.selected = true; o.textContent += /\u25B2/.test(ar.textContent) ? ' \u25B2' : ' \u25BC'; }
+          sel.appendChild(o);
+        });
+        if (!active) { var ph = document.createElement('option'); ph.value = ''; ph.textContent = '\u2014'; ph.selected = true; sel.insertBefore(ph, sel.firstChild); }
+        sel.onchange = function () { if (sel.value !== '') sortable[+sel.value].click(); };
+        var rev = document.createElement('button'); rev.type = 'button'; rev.textContent = '\u21C5'; rev.title = 'Reverse the order'; rev.disabled = !active;
+        rev.onclick = function () { if (active) active.click(); };
+        bar.appendChild(lab); bar.appendChild(rev);
+      }
+      if (allBox) {
+        var al = document.createElement('label'), cb = document.createElement('input'); al.className = 'ph-all'; cb.type = 'checkbox'; cb.checked = allBox.checked;
+        cb.onchange = function () { allBox.click(); };
+        al.appendChild(cb); al.appendChild(document.createTextNode('All')); bar.appendChild(al);
+      }
+      t.parentNode.parentNode.insertBefore(bar, t.parentNode);
+    });
+  }
+  var pending = false;
+  function schedule() { if (pending) return; pending = true; requestAnimationFrame(function () { pending = false; process(); }); }
+  function start() { var c = document.getElementById('content'); if (!c || !window.MutationObserver) return; new MutationObserver(schedule).observe(c, { childList: true, subtree: true }); schedule(); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();

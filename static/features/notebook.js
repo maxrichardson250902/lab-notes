@@ -114,30 +114,41 @@ async function renderNotebook(el){
   // Books section
   html+='<div class="section-label" style="margin-top:8px">Project books</div>';
 
-  if(!S.entries.length){
-    html+='<div class="empty"><big>&#128221;</big>No entries yet — import from OneNote, or add manually.</div>';
-    el.innerHTML=html;return;
-  }
-
+  /* Project books = the unified project list (the same list as Project settings, the DNA pickers and the
+     Workflow tag picker), plus any legacy-entry group names, so nothing tagged anywhere is missing from here. */
+  var unified=[];
+  try{ var pd=await api('GET','/api/projects'); unified=(pd&&pd.projects)||[]; }catch(err){ unified=[]; }
   var projects={};
+  unified.forEach(function(p){ projects[p.name]={name:p.name,entries:[],dates:new Set(),days:p.day_count||0,dna:p.dna_count||0}; });
   S.entries.forEach(function(e){
     var g=e.group_name||'Ungrouped';
-    if(!projects[g]) projects[g]={name:g,entries:[],dates:new Set()};
+    if(!projects[g]) projects[g]={name:g,entries:[],dates:new Set(),days:0,dna:0};
     projects[g].entries.push(e);
     projects[g].dates.add(e.date);
   });
-
+  var books=Object.values(projects);
+  if(!books.length){
+    html+='<div class="empty"><big>&#128221;</big>No projects yet. Create one in Project settings, or tag a Workflow block with a project.</div>';
+    el.innerHTML=html;return;
+  }
+  books.sort(function(a,b){
+    var sa=a.days+a.entries.length, sb=b.days+b.entries.length;
+    if(sa!==sb) return sb-sa;
+    return a.name.toLowerCase()<b.name.toLowerCase()?-1:1;
+  });
   html+='<div class="nb-books">';
-  Object.values(projects).sort(function(a,b){return b.entries.length-a.entries.length;}).forEach(function(proj){
+  books.forEach(function(proj){
     var dates=Array.from(proj.dates).sort();
     var firstDate=dates[0]||'';
     var lastDate=dates[dates.length-1]||'';
-    html+='<div class="nb-book" data-group="'+esc(proj.name)+'">'+
+    var bits=[proj.days+' workflow day'+(proj.days===1?'':'s')];
+    if(proj.entries.length) bits.push(proj.entries.length+' legacy entr'+(proj.entries.length===1?'y':'ies'));
+    if(proj.dna) bits.push(proj.dna+' DNA');
+    var empty=!(proj.days||proj.entries.length);
+    html+='<div class="nb-book" data-group="'+esc(proj.name)+'"'+(empty?' style="opacity:.6"':'')+'>'+
       '<div class="nb-book-title">'+esc(proj.name)+'</div>'+
-      '<div class="nb-book-meta">'+proj.entries.length+' entries &middot; '+dates.length+' days</div>'+
-      '<div class="nb-book-dates">'+
-        (firstDate?esc(firstDate)+' &#8594; '+esc(lastDate):'')+
-      '</div>'+
+      '<div class="nb-book-meta">'+bits.join(' &middot; ')+'</div>'+
+      '<div class="nb-book-dates">'+(firstDate?esc(firstDate)+' &#8594; '+esc(lastDate):(empty?'nothing tagged yet':''))+'</div>'+
     '</div>';
   });
   html+='</div>';
