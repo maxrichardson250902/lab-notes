@@ -469,3 +469,31 @@ Don't rewrite the whole file — do surgical `str_replace` edits.
 
 ## Workflow table tools (added)
 - The block between BEGIN/END (wf-table-tools) at the end of static/features/wf_editor.js adds a size picker to the Table button, a +Col/-Col/+Row/-Row bar under the active table, and Ctrl+Enter / Ctrl+Shift+Enter. It edits the table DOM directly and fires an `input` event on the .wf-editor-area element so the editor's markDirty/autosave runs. Browser Undo cannot undo these edits.
+
+## Gibson insertion site (added)
+- features/gibson_region/ WRAPS features.cloning.router.design_gibson at startup (assigns a new function onto that module). When the FIRST fragment carries a zero-length annotation of type __gibson_vector_region__ it turns on the vector tag/frame checks, rotates the product back to the plasmid's original numbering and adds `vector_region` to the result. region.py (pure functions) does the cutting; POST /api/cloning/gibson-vector-region returns the vector as one linear piece starting right after the removed region and ending right before it, so the existing primer design amplifies AROUND the region. Coordinates are the map's: 0-based half-open, start > end wraps the origin, start == end is an insertion point.
+- The 'Where the insert goes' panel is the (gibson-region) block at the end of static/features/cloning.js; it wraps _clRenderGibsonTab, _clRenderAssemblyResult, _adGibsonDesign, _adGibsonDesignCombo, _seqVizFP and _clRenderSeqViz (draws the region on the map as a highlight).
+
+## KLD fixed primer (added)
+- features/kld_pin/router.py: POST /api/cloning/design-kld-fixed keeps one primer EXACTLY as given and designs only the other (reverse carries the first sp insert bases RC'd, forward the rest, as in design_kld_primers). The (kld-pin) block at the end of static/features/cloning.js wraps _clRenderKLDResult, _clRenderKLDMode and _pdKldDesign; it is separate from the older position 'Lock' buttons.
+
+## Gibson check + saved designs (added)
+- features/gibson_tools/router.py: POST /api/cloning/gibson-check (in-silico PCR of the designed primers on the templates, then run_gibson_assembly, compared with the design) and /api/cloning/gibson-designs CRUD (table gibson_designs, created lazily, whole page state as JSON). The (gibson-tools) block at the end of static/features/cloning.js wraps _clRenderGibsonTab / _clRenderAssemblyResult; it reads window._gbrApi from the (gibson-region) block (design signature, region apply) and keeps a draft in localStorage key labnotes_gibson_draft.
+
+## Assembly history + Pending DNA (added)
+- features/assembly_log/router.py: tables assembly_history (every design, newest 300 kept) and pending_dna (designed, not ordered), created lazily. /api/pending/release moves items into primers/gblocks/parts through features.cloning.router.bulk_save with overwrite=False and refuses a name that already exists. The (assembly-log) block at the end of static/features/cloning.js wraps _clRender (records a new result per mode), _clRenderAssemblyPanel (history bar) and _clRenderSaveBtn (adds 'Choose parts'); the (pending-dna) block at the end of static/features/import_data.js adds the Pending tab by watching #content. Gibson history reopens through window._gtApi (gibson-tools).
+
+## KLD insert bin + Ends tab (added)
+- features/kld_tools/router.py: POST /api/cloning/design-kld-bin (uses features.kld_pin.design_kld_fixed for the shared primer) and /api/cloning/design-ends (normal PCR on LINEAR DNA: trims and adds bases at both ends via primer tails, verified with in_silico_pcr). The (kld-tools) block at the end of static/features/cloning.js wraps _clRenderKLDMode (adds the Insert bin) and _clRenderPDPanel (adds the Ends tab, mode key "ends"). Both open the Choose parts popup through window._alOpen.
+
+## Gibson Simulate (added)
+- features/dna_sim/router.py: POST /api/cloning/gibson-simulate runs in_silico_pcr per piece, then run_gibson_assembly over orientation/order alternatives and draws each junction. The (gibson-simulate) block at the end of static/features/cloning.js wraps _clRenderGibsonTab to add a Simulate sub-tab (_cl.ad.gibsonSub = "sim", state in _cl.ad.sim) and replaces the two-button Design/Run bar with a three-button one.
+
+## DNA log tab (added)
+- day_documents gets a dna_content column and the workflow tab whitelist (_TAB_COLUMN) a "dna" tab; workflow.js shows a fourth DNA tab (editor and read mode). features/dna_log/router.py writes one entry per save from /api/dna/save (and per Pending release): build_entry/write_entry/log_save. Nothing is written if the column is missing.
+
+## Protocol DNA picker (added)
+- features/protocol_dna/router.py: POST /api/protocol-dna/tm (read-only Tm via features.tm_calc's engine). The (protocol-dna) block at the end of static/features/scratch.js wraps _spRenderMetaField/_spRenderMetaPanel/_spMetaSet/_spRenderMetaForWorkflow: primer and template text fields (recognised by id/label) get a DNA manager picker (window._dlPick) and Tm; choices live in run.metadata.__dna and Tm in run.metadata.__tm (the schema is untouched: the backend drops unknown schema keys).
+
+## Tm calculator: NEB-matching Q5 (added)
+- features/tm_calc/router.py: POLYMERASES["q5"] has tm_model "neb" (Owczarzy 2004 salt at na_eq_mm 150, primer concentration entered directly, default 500 nM) and ta_method plus1_max72 (lower Tm + 1, max 72). Fitted to and validated against NEB's tmapi on 110 primers (rmse 0.03 C). Other polymerases still use the old path (CT/4, Owczarzy 2008). TmRequest.primer_nm defaults to None = the polymerase default; tm_calc.js sets the concentration box from default_primer_nm unless the user typed one.

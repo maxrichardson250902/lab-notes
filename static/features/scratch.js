@@ -2046,3 +2046,182 @@ async function uploadScratchFile(file) {
 }
 
 registerView('scratch', renderScratch);
+
+
+/* BEGIN (protocol-dna) */
+/* ── Protocol runs: choose primers and templates from the DNA manager, and see their Tm (protocol-dna) ───────────────────────────────────
+   In a run's "Run details" panel, a text field that is a PRIMER field (its id or label has primer / fwd / rev / forward / reverse) or a TEMPLATE field
+   (template / plasmid / vector / insert) gets a button that opens the DNA manager table. Typing a name still works, and a name that matches a DNA manager
+   entry is recognised too. When a primer is known, its Tm and (with both) the suggested annealing temperature are shown, worked out with the Tm
+   calculator's own engine (POST /api/protocol-dna/tm, read-only). What was chosen and the Tm values are kept in the run and written into the workflow
+   log. Nothing in the protocol or its schema changes. Wraps _spRenderMetaField, _spRenderMetaPanel, _spMetaSet and _spRenderMetaForWorkflow. */
+(function () {
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function fmt(n) { return Number(n).toLocaleString(); }
+  function errText(e) { var m = (e && e.message) ? e.message : String(e); try { var j = JSON.parse(m); if (j && j.detail) return typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch (x) {} return m; }
+  var needs = ['_spRenderMetaField', '_spRenderMetaPanel', '_spMetaSet', '_spRenderMetaForWorkflow', '_saveRun', '_spParseSchema'], missing = needs.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length) { if (window.console) console.warn('protocol-dna: not installed, missing ' + missing.join(', ')); return; }
+  var TEMPLATE_TYPES = ['plasmid', 'gblock', 'part', 'kitpart'], TYPE_NAME = { primer: 'primer', plasmid: 'plasmid', gblock: 'gBlock', part: 'part', kitpart: 'kit part' };
+  (function css() {
+    if (document.getElementById('sp-dna-css')) return; var st = document.createElement('style'); st.id = 'sp-dna-css';
+    st.textContent = '.sp-dna-row{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:4px}.sp-dna-btn{padding:3px 9px;font-size:11px;border:1px solid #8E44AD;color:#8E44AD;background:#fff;border-radius:4px;cursor:pointer;font-family:inherit}.sp-dna-btn:hover{background:#f4eef8}' +
+      '.sp-dna-st{font-size:11px;color:#4a4139;line-height:1.5;flex:1 1 140px;min-width:0;overflow-wrap:anywhere}.sp-dna-tm{border-top:1px dashed #d5cec0;padding-top:8px;margin-top:6px}.sp-dna-tm select{padding:2px 6px;border:1px solid #d5cec0;border-radius:3px;font-size:11px;background:#fff;max-width:100%}.sp-dna-tmrow{font-size:12px;line-height:1.6;color:#4a4139}' +
+      '@media (max-width:640px){.sp-dna-btn{min-height:34px}.sp-dna-tm select{min-height:32px;font-size:16px}}';
+    document.head.appendChild(st);
+  })();
+  function runNow() { return typeof _scratchProtoRun !== 'undefined' ? _scratchProtoRun : null; }
+  function schemaOf(rs) { return _spParseSchema(rs && rs.protocol && rs.protocol.metadata_schema); }
+  function fieldsOf(rs) { var s = schemaOf(rs); return (s && s.fields) || []; }
+  function dnaRole(f) {
+    if (!f || f.type === 'table' || f.type === 'number') return null;
+    var s = ((f.id || '') + ' ' + (f.label || '')).toLowerCase();
+    if (/polymerase|buffer|enzyme|ladder|stain|strain|medium|media|antibiotic|cycles/.test(s)) return null;
+    if (/primer|fwd|forward|\brev\b|_rev|reverse|oligo/.test(s)) return 'primer';
+    if (/template|plasmid|vector|insert|gblock|construct|\bdna\b/.test(s)) return 'template';
+    return null;
+  }
+  function hasDna(rs) { return fieldsOf(rs).some(function (f) { return !!dnaRole(f); }); }
+  function dnaMap(rs) { if (!rs.metadata) rs.metadata = {}; if (!rs.metadata.__dna) rs.metadata.__dna = {}; return rs.metadata.__dna; }
+  function libReady() { return typeof _cl !== 'undefined' && _cl.sequences && _cl.sequences.length > 0; }
+  var libAsked = false;
+  function ensureLib() { if (libReady() || libAsked || typeof _clLoadSequences !== 'function') return; libAsked = true; Promise.resolve(_clLoadSequences()).then(function () { var rs = runNow(); if (rs) repaintPanel(rs); }, function () { /* typed names are kept */ }); }
+  function findLib(role, name) {
+    var q = String(name || '').trim().toLowerCase(); if (!q || !libReady()) return null; var ok = role === 'primer' ? ['primer'] : TEMPLATE_TYPES, hit = null;
+    _cl.sequences.forEach(function (x) { if (!hit && ok.indexOf(x.type) >= 0 && String(x.name).toLowerCase() === q) hit = x; }); return hit;
+  }
+  function entryFrom(it) { return { type: it.type, id: it.id, name: it.name, seq: it.type === 'primer' ? String(it.sequence || '') : '', length: it.sequence ? String(it.sequence).length : (it.length || null) }; }
+  function resolveField(rs, f) {
+    var role = dnaRole(f), m = dnaMap(rs), v = rs.metadata[f.id], cur = m[f.id];
+    if (v == null || String(v).trim() === '') { if (cur) { delete m[f.id]; return true; } return false; }
+    if (cur && String(cur.name).toLowerCase() === String(v).trim().toLowerCase()) return false;
+    var hit = findLib(role, v); if (hit) { m[f.id] = entryFrom(hit); return true; }
+    if (cur) { delete m[f.id]; return true; } return false;
+  }
+  function resolveAll(rs) { var ch = false; fieldsOf(rs).forEach(function (f) { if (dnaRole(f) && resolveField(rs, f)) ch = true; }); return ch; }
+  function primerSlots(rs) {
+    var fs = fieldsOf(rs).filter(function (f) { return dnaRole(f) === 'primer'; }), fwd = null, rev = null, rest = [];
+    fs.forEach(function (f) { var t = ((f.id || '') + ' ' + (f.label || '')).toLowerCase(); if (!rev && /\brev\b|_rev|reverse/.test(t) && !/fwd|forward/.test(t)) rev = f; else if (!fwd && /fwd|forward/.test(t)) fwd = f; else rest.push(f); });
+    rest.forEach(function (f) { if (!fwd) fwd = f; else if (!rev) rev = f; });
+    return { fwd: fwd, rev: rev };
+  }
+  function polyField(rs) { return fieldsOf(rs).filter(function (f) { return f.type !== 'table' && /polymerase/i.test((f.id || '') + ' ' + (f.label || '')); })[0] || null; }
+  function polyHint(rs) {
+    var m = rs.metadata || {}; if (m.__tm_poly) return m.__tm_poly; var pf = polyField(rs); if (pf && m[pf.id]) return String(m[pf.id]);
+    try { return localStorage.getItem('sp_tm_poly') || ''; } catch (e) { return ''; }
+  }
+  var TMC = {}, TMBUSY = {}, POLYS = null, POLYBUSY = false;
+  function seqOf(rs, f) { var d = f ? dnaMap(rs)[f.id] : null; return d && d.seq ? d.seq : ''; }
+  function tmKey(rs) { var sl = primerSlots(rs); return JSON.stringify([seqOf(rs, sl.fwd), seqOf(rs, sl.rev), polyHint(rs)]); }
+  function tmResult(rs) { return TMC[tmKey(rs)] || null; }
+  function storeTm(rs, r) {
+    if (!r || r.error) return; var sl = primerSlots(rs), d = dnaMap(rs);
+    var tm = { poly: r.polymerase.name, fwd: r.fwd && r.fwd.tm, rev: r.rev && r.rev.tm, ta: r.ta, diff: r.tm_diff, fwd_name: sl.fwd && d[sl.fwd.id] ? d[sl.fwd.id].name : '', rev_name: sl.rev && d[sl.rev.id] ? d[sl.rev.id].name : '' };
+    if (JSON.stringify(tm) !== JSON.stringify(rs.metadata.__tm || null)) { rs.metadata.__tm = tm; _saveRun(rs); }
+  }
+  function ensureTm(rs) {
+    var sl = primerSlots(rs), fwd = seqOf(rs, sl.fwd), rev = seqOf(rs, sl.rev);
+    if (!fwd && !rev) { if (rs.metadata && rs.metadata.__tm) { delete rs.metadata.__tm; _saveRun(rs); } paintDna(rs); return; }
+    var key = tmKey(rs); if (TMC[key]) { storeTm(rs, TMC[key]); paintDna(rs); return; } if (TMBUSY[key]) return; TMBUSY[key] = 1;
+    api('POST', '/api/protocol-dna/tm', { fwd: fwd, rev: rev, polymerase: polyHint(rs) }).then(function (r) { TMC[key] = r; delete TMBUSY[key]; if (runNow() === rs) { storeTm(rs, r); paintDna(rs); } }, function (e) { delete TMBUSY[key]; TMC[key] = { error: errText(e) }; if (runNow() === rs) paintDna(rs); });
+  }
+  function fetchPolys() { if (POLYS || POLYBUSY) return; POLYBUSY = true; api('GET', '/api/tm/polymerases').then(function (r) { POLYS = r.items || []; POLYBUSY = false; var rs = runNow(); if (rs) paintDna(rs); }, function () { POLYBUSY = false; POLYS = []; }); }
+  function tmFor(rs, f) { var r = tmResult(rs); if (!r || r.error) return null; var sl = primerSlots(rs); return (sl.fwd && sl.fwd.id === f.id) ? r.fwd : ((sl.rev && sl.rev.id === f.id) ? r.rev : null); }
+  function statusHtml(rs, f) {
+    var role = dnaRole(f), d = dnaMap(rs)[f.id], v = rs.metadata && rs.metadata[f.id], h = '';
+    if (d) {
+      h = '<b>' + E(d.name) + '</b> <span style="color:#8a7f72;">\u00B7 ' + E(TYPE_NAME[d.type] || d.type) + ' in your DNA manager</span>';
+      if (role === 'primer') {
+        var t = tmFor(rs, f), tmx = tmResult(rs);
+        if (d.seq) h += ' \u00B7 ' + d.seq.length + ' nt';
+        if (t && t.tm != null) h += ' \u00B7 Tm <b>' + t.tm + ' \u00B0C</b>' + (t.overhang_length ? ' <span style="color:#8a7f72;">(binds with ' + t.binding_length + ' nt, tail ' + t.overhang_length + ' nt)</span>' : '');
+        else if (t && t.error) h += ' \u00B7 <span style="color:#a85a0c;">' + E(t.error) + '</span>';
+        else if (tmx && tmx.error) h += ' \u00B7 <span style="color:#a85a0c;">Tm unavailable</span>';
+        else if (primerSlots(rs).fwd && (primerSlots(rs).fwd.id === f.id || (primerSlots(rs).rev && primerSlots(rs).rev.id === f.id))) h += ' \u00B7 <span style="color:#8a7f72;">working out Tm\u2026</span>';
+      } else if (d.length) h += ' \u00B7 ' + fmt(d.length) + ' bp';
+    } else if (v != null && String(v).trim()) {
+      h = '<span style="color:#8a7f72;">' + (libReady() ? 'Not found in your DNA manager' + (role === 'primer' ? ', so no Tm' : '') + ' (what you typed is kept).' : 'Checking your DNA manager\u2026') + '</span>';
+    }
+    return h;
+  }
+  function annealField(rs) { return fieldsOf(rs).filter(function (f) { return f.type === 'number' && /anneal|\bta\b|_ta\b/.test(((f.id || '') + ' ' + (f.label || '')).toLowerCase()); })[0] || null; }
+  function tmBoxHtml(rs) {
+    var sl = primerSlots(rs); if (!sl.fwd && !sl.rev) return '';
+    if (!seqOf(rs, sl.fwd) && !seqOf(rs, sl.rev)) return '<div class="sp-meta-field sp-dna-tm" id="sp-dna-tm"><div class="sp-dna-st">Choose your primers from the DNA manager (the \uD83D\uDCDA buttons) and their Tm appears here.</div></div>';
+    var r = tmResult(rs), d = dnaMap(rs), h = '<div class="sp-meta-field sp-dna-tm" id="sp-dna-tm"><label>Tm (from the Tm calculator)</label>';
+    if (!r) return h + '<div class="sp-dna-st">working out\u2026</div></div>';
+    if (r.error) return h + '<div class="sp-dna-st" style="color:#c0392b;">' + E(r.error) + '</div></div>';
+    var pf = polyField(rs), fromField = r.resolved_from === 'hint' && pf && rs.metadata[pf.id] && !rs.metadata.__tm_poly;
+    h += '<div class="sp-dna-tmrow" style="margin-bottom:3px;">with <select onchange="_spTmPoly(this.value)" aria-label="Polymerase">' + (POLYS || [{ id: r.polymerase.id, name: r.polymerase.name, vendor: r.polymerase.vendor }]).map(function (p) { return '<option value="' + E(p.id) + '"' + (p.id === r.polymerase.id ? ' selected' : '') + '>' + E(p.name) + (p.vendor ? ' (' + E(p.vendor) + ')' : '') + '</option>'; }).join('') + '</select>' +
+      (fromField ? ' <span style="color:#8a7f72;font-size:11px;">chosen from the Polymerase field (\u201C' + E(rs.metadata[pf.id]) + '\u201D)</span>' : '') + '</div>';
+    [['Forward', sl.fwd, r.fwd], ['Reverse', sl.rev, r.rev]].forEach(function (x) {
+      if (!x[1] || !x[2]) return; var e = d[x[1].id];
+      h += '<div class="sp-dna-tmrow"><b>' + x[0] + '</b> ' + E(e ? e.name : '') + ': ' + (x[2].error ? '<span style="color:#a85a0c;">' + E(x[2].error) + '</span>' : 'Tm <b>' + x[2].tm + ' \u00B0C</b> \u00B7 GC ' + x[2].gc + '% \u00B7 ' + x[2].binding_length + ' nt bind' + (x[2].overhang_length ? ' + ' + x[2].overhang_length + ' nt tail' : '')) + '</div>';
+    });
+    if (r.ta != null) {
+      var af = annealField(rs), cur = af ? rs.metadata[af.id] : null;
+      h += '<div class="sp-dna-tmrow" style="margin-top:3px;">Tm difference <b>' + r.tm_diff + ' \u00B0C</b> \u00B7 suggested annealing <b>' + r.ta + ' \u00B0C</b>' + (af && cur != null && Number(cur) === Number(r.ta) ? ' <span style="color:#2f5236;">\u2713 already set</span>' : '') + '</div>';
+      if (af && !(cur != null && Number(cur) === Number(r.ta))) h += '<div class="sp-dna-row"><button type="button" class="sp-dna-btn" onclick="_spTmUse()">Use ' + r.ta + ' \u00B0C as ' + E(af.label || af.id) + '</button></div>';
+    }
+    (r.warnings || []).forEach(function (w) { h += '<div class="sp-dna-st" style="color:#8a6d3b;">\u26A0\uFE0F ' + E(w) + '</div>'; });
+    return h + '</div>';
+  }
+  function paintDna(rs) {
+    if (!rs || runNow() !== rs) return;
+    fieldsOf(rs).forEach(function (f) { if (!dnaRole(f)) return; var el = document.getElementById('sp-dna-st-' + f.id); if (el) el.innerHTML = statusHtml(rs, f); });
+    var box = document.getElementById('sp-dna-tm'); if (box) { var h = tmBoxHtml(rs); if (h) { var t = document.createElement('div'); t.innerHTML = h; if (t.firstChild) box.replaceWith(t.firstChild); } }
+  }
+  function repaintPanel(rs) { var el = document.getElementById('sp-meta-panel'); if (el && runNow() === rs) el.innerHTML = _spRenderMetaPanel(rs); }
+
+  window._spDnaPick = function (fieldId) {
+    var rs = runNow(); if (!rs) return; var f = fieldsOf(rs).filter(function (x) { return x.id === fieldId; })[0]; if (!f) return; var role = dnaRole(f);
+    if (typeof window._dlPick !== 'function') { if (typeof toast === 'function') toast('The DNA manager table needs the \u201CChoose parts\u201D update', true); return; }
+    window._dlPick({ title: (role === 'primer' ? 'Choose a primer for \u201C' : 'Choose the template for \u201C') + (f.label || f.id) + '\u201D', types: role === 'primer' ? ['primer'] : TEMPLATE_TYPES, multi: false, okLabel: 'Use', onPick: async function (items) {
+      var it = items[0], e = entryFrom(it);
+      try { var d = await window._dlLoad(it); if (it.type === 'primer') e.seq = String(it.sequence || d.seq || ''); else e.length = (d.seq || '').length || e.length; } catch (x) { /* the name still goes in */ }
+      if (!rs.metadata) rs.metadata = {}; rs.metadata[f.id] = it.name; dnaMap(rs)[f.id] = e; _saveRun(rs); repaintPanel(rs); ensureTm(rs);
+    } });
+  };
+  window._spTmPoly = function (id) { var rs = runNow(); if (!rs) return; rs.metadata.__tm_poly = id; try { localStorage.setItem('sp_tm_poly', id); } catch (e) { /* only a convenience */ } _saveRun(rs); ensureTm(rs); };
+  window._spTmUse = function () {
+    var rs = runNow(), r = rs && tmResult(rs), af = rs && annealField(rs); if (!r || r.ta == null || !af) return;
+    rs.metadata[af.id] = r.ta; _saveRun(rs); repaintPanel(rs); ensureTm(rs);
+  };
+
+  var oField = _spRenderMetaField;
+  _spRenderMetaField = function (f, values) {
+    var h = oField(f, values), role = dnaRole(f); if (!role) return h; var rs = runNow();
+    var tail = '<div class="sp-dna-row"><button type="button" class="sp-dna-btn" onclick="_spDnaPick(\'' + E(f.id) + '\')" title="Choose from your DNA manager">\uD83D\uDCDA ' + (role === 'primer' ? 'Choose a primer' : 'Choose the template') + '</button><span class="sp-dna-st" id="sp-dna-st-' + E(f.id) + '">' + (rs ? statusHtml(rs, f) : '') + '</span></div>';
+    var i = h.lastIndexOf('</div>'); return i >= 0 ? h.slice(0, i) + tail + h.slice(i) : h + tail;
+  };
+  var oPanel = _spRenderMetaPanel;
+  _spRenderMetaPanel = function (rs) {
+    try { if (hasDna(rs)) { if (libReady()) { if (resolveAll(rs)) _saveRun(rs); } else ensureLib(); } } catch (e) { if (window.console) console.warn('protocol-dna:', e && e.message ? e.message : e); }
+    var h = oPanel(rs);
+    try { if (hasDna(rs)) { h += tmBoxHtml(rs); setTimeout(function () { ensureTm(rs); fetchPolys(); }, 0); } } catch (e) { if (window.console) console.warn('protocol-dna:', e && e.message ? e.message : e); }
+    return h;
+  };
+  var oSet = _spMetaSet, timers = {};
+  _spMetaSet = function (fieldId, value, inputType) {
+    oSet(fieldId, value, inputType);
+    try {
+      var rs = runNow(); if (!rs) return; var f = fieldsOf(rs).filter(function (x) { return x.id === fieldId; })[0], pf = polyField(rs); if (!f) return;
+      if (dnaRole(f) || (pf && pf.id === fieldId)) { clearTimeout(timers[fieldId]); timers[fieldId] = setTimeout(function () { if (dnaRole(f) && resolveField(rs, f)) _saveRun(rs); paintDna(rs); ensureTm(rs); }, 600); }
+    } catch (e) { /* the value itself is already saved */ }
+  };
+  var oLog = _spRenderMetaForWorkflow;
+  _spRenderMetaForWorkflow = function (rs) {
+    var h = oLog(rs); if (!h) return h;
+    try {
+      var m = rs.metadata || {}, d = m.__dna || {}, bits = [], tm = m.__tm;
+      if (tm && (tm.fwd != null || tm.rev != null)) {
+        var p = []; if (tm.fwd != null) p.push('forward ' + (tm.fwd_name ? E(tm.fwd_name) + ' ' : '') + tm.fwd + ' \u00B0C'); if (tm.rev != null) p.push('reverse ' + (tm.rev_name ? E(tm.rev_name) + ' ' : '') + tm.rev + ' \u00B0C');
+        if (tm.diff != null) p.push('difference ' + tm.diff + ' \u00B0C'); if (tm.ta != null) p.push('suggested annealing ' + tm.ta + ' \u00B0C');
+        bits.push('<strong style="color:#6a5f52;">Tm (' + E(tm.poly || '') + '):</strong> ' + p.join(' \u00B7 '));
+      }
+      fieldsOf(rs).forEach(function (f) { var e = d[f.id]; if (e && dnaRole(f) === 'template') bits.push('<strong style="color:#6a5f52;">' + E(f.label || f.id) + ' from the DNA manager:</strong> ' + E(e.name) + ' (' + E(TYPE_NAME[e.type] || e.type) + (e.length ? ', ' + fmt(e.length) + ' bp' : '') + ')'); });
+      if (bits.length) { var i = h.lastIndexOf('</div>'); h = h.slice(0, i) + '<div style="font-size:12px;line-height:1.7;margin-top:2px;">' + bits.join('<br>') + '</div>' + h.slice(i); }
+    } catch (e) { /* the log keeps its normal content */ }
+    return h;
+  };
+})();
+/* END (protocol-dna) */

@@ -59,7 +59,7 @@ async function renderTmCalc(el) {
   html += '</div>';
   html += '<div>';
   html += '<label class="tm-label">Primer conc. (nM)</label>';
-  html += '<input id="tm-primer-nm" class="dna-input" value="250" style="width:5rem">';
+  html += '<input id="tm-primer-nm" class="dna-input" value="' + esc(String((_tm.polymerases[0] && _tm.polymerases[0].default_primer_nm) || 250)) + '" oninput="this.dataset.touched=1" style="width:5rem">';
   html += '</div>';
   html += '<button class="btn" onclick="_tmCalculate()" style="background:#5b7a5e;color:#fff;height:2.2rem">Calculate Tm</button>';
   html += '</div>';
@@ -140,6 +140,8 @@ function _tmPolyChanged() {
   for (var i = 0; i < _tm.polymerases.length; i++) {
     if (_tm.polymerases[i].id === id) {
       notes.textContent = _tm.polymerases[i].notes || '';
+      var cin = document.getElementById('tm-primer-nm');          // the concentration follows the polymerase (NEB: 500 nM) unless you typed your own
+      if (cin && !cin.dataset.touched && _tm.polymerases[i].default_primer_nm) cin.value = _tm.polymerases[i].default_primer_nm;
       return;
     }
   }

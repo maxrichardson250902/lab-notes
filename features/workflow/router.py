@@ -61,6 +61,10 @@ register_seed(lambda conn: ensure_column(conn, "day_documents",
 register_seed(lambda conn: ensure_column(conn, "day_documents",
                                          "analysis_content",
                                          "TEXT NOT NULL DEFAULT ''"))
+# DNA tab: a log of the DNA saved from the Cloning page, kept off the lab-notes tabs.
+register_seed(lambda conn: ensure_column(conn, "day_documents",
+                                         "dna_content",
+                                         "TEXT NOT NULL DEFAULT ''"))
 
 # Tracks which dates have been migrated from workflow_entries → day_documents
 # so the migration runs at most once per date.
@@ -529,16 +533,17 @@ def delete_workflow_entry(entry_id: int):
 def get_document(date: str):
     with get_db() as conn:
         row = conn.execute(
-            "SELECT content, planning_content, analysis_content, updated "
+            "SELECT content, planning_content, analysis_content, dna_content, updated "
             "FROM day_documents WHERE date=?", (date,)
         ).fetchone()
     if not row:
         return {"date": date, "content": "", "planning_content": "",
-                "analysis_content": "", "updated": None}
+                "analysis_content": "", "dna_content": "", "updated": None}
     return {"date": date,
             "content": row["content"],
             "planning_content": row["planning_content"] or "",
             "analysis_content": row["analysis_content"] or "",
+            "dna_content": row["dna_content"] or "",
             "updated": row["updated"]}
 
 
@@ -632,7 +637,7 @@ def dates_with_content(start: str, end: str):
         dd = conn.execute(
             "SELECT date FROM day_documents "
             "WHERE date >= ? AND date <= ? AND "
-            "(content != '' OR planning_content != '' OR analysis_content != '')",
+            "(content != '' OR planning_content != '' OR analysis_content != '' OR dna_content != '')",
             (start, end),
         ).fetchall()
         we = conn.execute(
@@ -746,6 +751,7 @@ _TAB_COLUMN = {
     "workflow": "content",
     "planning": "planning_content",
     "analysis": "analysis_content",
+    "dna": "dna_content",
 }
 
 
@@ -869,7 +875,7 @@ def replace_run_block(body: ReplaceBlock):
     with get_db() as conn:
         # Search each tab column of each day_document. Stop at first match.
         rows = conn.execute(
-            "SELECT date, content, planning_content, analysis_content FROM day_documents"
+            "SELECT date, content, planning_content, analysis_content, dna_content FROM day_documents"
         ).fetchall()
         for row in rows:
             for tab_key, col_name in _TAB_COLUMN.items():

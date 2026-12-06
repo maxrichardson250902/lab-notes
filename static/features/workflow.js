@@ -499,6 +499,7 @@ async function renderWorkflow(el) {
         '<div class="wf-doc-tab' + (_wfActiveTab === 'workflow' ? ' active' : '') + '" onclick="_wfSwitchTab(\'workflow\')">Workflow</div>' +
         '<div class="wf-doc-tab' + (_wfActiveTab === 'planning' ? ' active' : '') + '" onclick="_wfSwitchTab(\'planning\')">Planning</div>' +
         '<div class="wf-doc-tab' + (_wfActiveTab === 'analysis' ? ' active' : '') + '" onclick="_wfSwitchTab(\'analysis\')">Analysis</div>' +
+        '<div class="wf-doc-tab' + (_wfActiveTab === 'dna' ? ' active' : '') + '" onclick="_wfSwitchTab(\'dna\')">DNA</div>' +
       '</div>' +
       '<div id="wf-doc" data-placeholder="' + _wfDocPlaceholderFor(_wfActiveTab) + '"></div>' +
       '<div class="wf-doc-toolbar">' +
@@ -810,7 +811,8 @@ var _wfCurrentBlock = null;
    swapping. Tab choice is NOT persisted across page loads — always
    defaults to 'workflow'.                                              */
 var _wfActiveTab = 'workflow';
-var _wfTabContent = { workflow: '', planning: '', analysis: '' };
+(function () { if (!document.getElementById('wf-dna-tab-style')) { var st = document.createElement('style'); st.id = 'wf-dna-tab-style'; st.textContent = '@media (max-width:380px){.wf-doc-tab{padding-left:6px !important;padding-right:6px !important;font-size:12px !important}}'; document.head.appendChild(st); } })();   /* four tabs must fit a small phone */
+var _wfTabContent = { workflow: '', planning: '', analysis: '', dna: '' };
 var _wfTabsForRead = 'workflow';   // Read-mode's independent tab state
 async function _wfLoadDoc() {
   try {
@@ -819,7 +821,8 @@ async function _wfLoadDoc() {
     _wfTabContent = {
       workflow: data.content || '',
       planning: data.planning_content || '',
-      analysis: data.analysis_content || ''
+      analysis: data.analysis_content || '',
+      dna: data.dna_content || ''
     };
     if (window._wfDocApi) {
       window._wfDocApi.setHtml(_wfTabContent[_wfActiveTab] || '');
@@ -876,7 +879,7 @@ async function _wfSwitchTab(nextTab) {
   // Re-render just the tab pills (highlight moves) and the protocol
   // picker button (Run vs Plan vs hidden). Cheap; no full renderWorkflow.
   document.querySelectorAll('.wf-doc-tab').forEach(function(el, i) {
-    var name = ['workflow','planning','analysis'][i];
+    var name = ['workflow','planning','analysis','dna'][i];
     el.classList.toggle('active', name === nextTab);
   });
   var pickerWrap = document.getElementById('wf-proto-picker-wrap');
@@ -898,6 +901,9 @@ function _wfProtoPickerButton(tab) {
 function _wfDocPlaceholderFor(tab) {
   if (tab === 'planning') {
     return 'What are you planning to do? Type "[]" at the start of a line to send it to Today\u2019s plan in Reminders (unfinished items roll over to tomorrow). Use "Plan a protocol" to insert a filled-in metadata block.';
+  }
+  if (tab === 'dna') {
+    return 'A log of the DNA you save from the Cloning page: what was made, what happened and where it went. It is kept here, away from your lab notes, and you can edit or delete entries like any note.';
   }
   if (tab === 'analysis') {
     return 'Notes on results — attach gels, images, and text. Same tools as Workflow.';
@@ -2313,6 +2319,7 @@ async function _wfRenderReadMode(el) {
     '<div class="wf-doc-tab' + (_wfTabsForRead === 'workflow' ? ' active' : '') + '" onclick="_wfSwitchReadTab(\'workflow\')">Workflow</div>' +
     '<div class="wf-doc-tab' + (_wfTabsForRead === 'planning' ? ' active' : '') + '" onclick="_wfSwitchReadTab(\'planning\')">Planning</div>' +
     '<div class="wf-doc-tab' + (_wfTabsForRead === 'analysis' ? ' active' : '') + '" onclick="_wfSwitchReadTab(\'analysis\')">Analysis</div>' +
+    '<div class="wf-doc-tab' + (_wfTabsForRead === 'dna' ? ' active' : '') + '" onclick="_wfSwitchReadTab(\'dna\')">DNA</div>' +
     '</div>';
 
   html += '<div id="wf-read-status" style="font-size:12px;color:#8a7f72;margin:6px 2px">Loading&hellip;</div>';
@@ -2332,7 +2339,7 @@ async function _wfRenderReadMode(el) {
 
   var docs = resp.documents || [];
   var status = document.getElementById('wf-read-status');
-  var tabLabel = _wfTabsForRead.charAt(0).toUpperCase() + _wfTabsForRead.slice(1);
+  var tabLabel = _wfTabsForRead === 'dna' ? 'DNA' : _wfTabsForRead.charAt(0).toUpperCase() + _wfTabsForRead.slice(1);
   if (docs.length === 0) {
     status.innerHTML = 'No ' + tabLabel.toLowerCase() + ' content in this 30-day window (' + esc(start) + ' &ndash; ' + esc(end) + '). ' +
       'Try an earlier window with the Older button, or switch tabs.';

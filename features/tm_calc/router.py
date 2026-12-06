@@ -54,8 +54,11 @@ POLYMERASES = {
         "monovalent_mm": 70,
         "mg_mm": 2.0,
         "dntp_mm": 0.8,
-        "ta_method": "lowest",
-        "notes": "Use lowest Tm of the pair. For large Tm differences consider a 2-step protocol.",
+        "tm_model": "neb",             # NEB's method: matches the NEB Tm Calculator for Q5 to within 0.05 C (checked on 110 primers)
+        "na_eq_mm": 150,
+        "default_primer_nm": 500,      # NEB's default, 0.5 uM
+        "ta_method": "plus1_max72",
+        "notes": "NEB method, 0.5 \u00b5M primers. Annealing = lower Tm + 1 \u00b0C (maximum 72 \u00b0C), as NEB suggests. For large Tm differences consider a 2-step protocol.",
     },
     "phusion": {
         "name": "Phusion High-Fidelity",
@@ -124,8 +127,9 @@ POLYMERASES = {
 
 
 def _calc_nn_tm(seq: str, monovalent_mm: float, mg_mm: float, dntp_mm: float,
-                primer_nm: float = 250.0) -> float:
-    """Nearest-neighbor Tm with Owczarzy salt/Mg2+ correction."""
+                primer_nm: float = 250.0, model: Optional[str] = None,
+                na_eq_mm: Optional[float] = None) -> float:
+    """Nearest-neighbor Tm with Owczarzy salt/Mg2+ correction. model="neb" is NEB's method (see POLYMERASES["q5"])."""
     seq = "".join(c for c in seq.upper() if c in "ACGT")
     if len(seq) < 6:
         raise ValueError("Sequence too short (need >= 6 bases)")
@@ -143,6 +147,15 @@ def _calc_nn_tm(seq: str, monovalent_mm: float, mg_mm: float, dntp_mm: float,
     dh_cal = dh * 1000.0
     ct = primer_nm * 1e-9
     R = 1.987
+
+    if model == "neb":
+        # NEB's method. The primer concentration goes into the equation directly (in PCR the primer is in large excess over the template, so it is not
+        # divided by 4 as for equal strands), and the salt effect is Owczarzy's 2004 monovalent correction at an effective Na+ of na_eq_mm.
+        tm_neb = dh_cal / (ds + R * math.log(ct)) - 273.15
+        gc_n = sum(1 for c in seq if c in "GC") / len(seq)
+        ln_na = math.log((na_eq_mm or 150.0) / 1000.0)
+        inv_neb = 1.0 / (tm_neb + 273.15) + (4.29 * gc_n - 3.95) * 1e-5 * ln_na + 9.40e-6 * ln_na * ln_na
+        return round(1.0 / inv_neb - 273.15, 1)
 
     # basic Tm (1M salt)
     tm_basic = dh_cal / (ds + R * math.log(ct / 4.0)) - 273.15
@@ -176,6 +189,8 @@ def _calc_nn_tm(seq: str, monovalent_mm: float, mg_mm: float, dntp_mm: float,
 
 def _calc_ta(tm_fwd: float, tm_rev: float, method: str) -> float:
     low = min(tm_fwd, tm_rev)
+    if method == "plus1_max72":
+        return round(min(low + 1.0, 72.0), 1)
     if method == "lowest":
         return round(low, 1)
     elif method == "minus3":
@@ -190,7 +205,7 @@ def _calc_ta(tm_fwd: float, tm_rev: float, method: str) -> float:
 def list_polymerases():
     result = []
     for key, p in POLYMERASES.items():
-        result.append({"id": key, "name": p["name"], "vendor": p["vendor"], "notes": p["notes"]})
+        result.append({"id": key, "name": p["name"], "vendor": p["vendor"], "notes": p["notes"], "default_primer_nm": p.get("default_primer_nm", 250)})
     return {"items": result}
 
 
@@ -200,7 +215,7 @@ class TmRequest(BaseModel):
     seq_fwd: Optional[str] = None
     seq_rev: Optional[str] = None
     polymerase: str
-    primer_nm: Optional[float] = 250.0
+    primer_nm: Optional[float] = None      # blank = the polymerase's own default (NEB: 500 nM)
 
 
 @router.post("/tm/calculate")
@@ -246,10 +261,11 @@ def calculate_tm(body: TmRequest):
         raise HTTPException(400, "Annealing region must be at least 6 uppercase bases. Use lowercase for overhangs.")
 
     try:
+        nm = body.primer_nm or poly.get("default_primer_nm", 250.0)
         tm_fwd = _calc_nn_tm(fwd_clean, poly["monovalent_mm"], poly["mg_mm"],
-                             poly["dntp_mm"], body.primer_nm or 250.0)
+                             poly["dntp_mm"], nm, poly.get("tm_model"), poly.get("na_eq_mm"))
         tm_rev = _calc_nn_tm(rev_clean, poly["monovalent_mm"], poly["mg_mm"],
-                             poly["dntp_mm"], body.primer_nm or 250.0)
+                             poly["dntp_mm"], nm, poly.get("tm_model"), poly.get("na_eq_mm"))
     except ValueError as e:
         raise HTTPException(400, str(e))
 

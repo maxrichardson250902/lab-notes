@@ -3775,3 +3775,209 @@ registerView('import_data', renderDnaManager, {wide:true});
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
 })();
 /* END (resistance-review) */
+
+
+/* BEGIN (pending-dna) */
+/* ── DNA manager: the Pending tab (pending-dna) ───────────────────────────────────────────────────────────────────────────
+   Pending = DNA you have designed but not ordered yet (for example everything except the critical primers, until those are tested).
+   Parts arrive here from "Choose parts" in the Assembly Designer. They are grouped by the design they came from. Release moves them into
+   the real Primers / gBlocks / Parts lists (a name that already exists is never overwritten); Copy gives a name<TAB>sequence list for
+   ordering. Added to the tab bar by watching the page, so the original DNA manager code is untouched. */
+(function () {
+  var P = { items: null, loading: false, q: '', sel: {}, msg: '', last: '', editing: null, draft: null, info: null };
+  var KIND = { primer: 'primer', gblock: 'gBlock', part: 'part' };
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function errText(e) { var m = (e && e.message) ? e.message : String(e); try { var j = JSON.parse(m); if (j && j.detail) return typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch (x) {} return m; }
+  function toast2(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  function when(s) { s = String(s || ''); return s.length >= 16 ? s.slice(5, 16).replace('-', '/') : s; }
+  function styles() {
+    if (document.getElementById('pn-styles')) return;
+    var st = document.createElement('style'); st.id = 'pn-styles';
+    st.textContent = '.pn-card{display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;padding:.5rem .6rem;border:1px solid #e5dfd4;border-radius:6px;background:#fff;margin-bottom:.35rem}.pn-card input[type=text]{min-width:0;padding:.28rem .4rem;border:1px solid #d5cec0;border-radius:3px;font-size:.78rem;box-sizing:border-box}' +
+      '.pn-seq{flex-basis:100%;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.7rem;color:#4a4139;overflow-wrap:anywhere;line-height:1.4}.pn-btn{padding:.25rem .6rem;font-size:.72rem;border-radius:4px;cursor:pointer;background:#fff;font-family:inherit}' +
+      '.pn-grp{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin:.8rem 0 .35rem;padding:.4rem .6rem;border-radius:6px;background:#f1ece2}' +
+      '.pn-edit{box-sizing:border-box;flex:1 1 100%;min-width:0;max-width:100%;margin-top:.3rem;padding:.55rem .65rem;background:#faf8f4;border:1px solid #e5dfd4;border-radius:5px}.pn-edit textarea{width:100%;box-sizing:border-box;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.76rem;padding:.4rem;border:1px solid #d5cec0;border-radius:3px;line-height:1.4}' +
+      '.pn-lab{font-size:.66rem;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;font-weight:600;margin-bottom:.2rem}.pn-tools{display:flex;gap:.3rem;flex-wrap:wrap;margin:.3rem 0}.pn-info{font-size:.74rem;color:#4a4139;line-height:1.5;min-height:1.1rem}.pn-row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;margin-top:.4rem}.pn-row label{font-size:.74rem;display:flex;align-items:center;gap:.3rem;flex:1 1 180px;min-width:0}.pn-row input[type=text]{flex:1;min-width:0;padding:.28rem .4rem;border:1px solid #d5cec0;border-radius:3px;font-size:.78rem}' +
+      '@media (max-width:640px){.pn-btn{min-height:34px}.pn-card input[type=text],.pn-card select,.pn-edit input[type=text]{min-height:34px;font-size:16px}.pn-edit textarea{font-size:16px}}';
+    document.head.appendChild(st);
+  }
+  async function load() {
+    if (P.loading) return; P.loading = true;
+    try { P.items = (await api('GET', '/api/pending')).items || []; P.msg = P.msg; } catch (e) { P.items = P.items || []; P.msg = errText(e); }
+    P.loading = false; decorate(true);
+  }
+  function groups(items) {
+    var g = {}, order = [];
+    items.forEach(function (it) { var k = (it.source_title || '(no design)') + '|' + (it.source_mode || '') + '|' + (it.history_id || ''); if (!g[k]) { g[k] = { key: k, title: it.source_title || 'Not from a design', mode: it.source_mode || '', when: it.created, items: [] }; order.push(k); } g[k].items.push(it); });
+    return order.map(function (k) { return g[k]; });
+  }
+  function selIds() { return Object.keys(P.sel).filter(function (k) { return P.sel[k]; }).map(Number); }
+  function visible() { var q = P.q.toLowerCase(); return (P.items || []).filter(function (it) { return !q || (it.name + ' ' + it.source_title + ' ' + it.kind + ' ' + (it.notes || '')).toLowerCase().indexOf(q) >= 0; }); }
+  function listHtml() {
+    var vis = visible();
+    if (P.items === null) return '<div style="padding:1rem;color:#8a7f72;">Loading\u2026</div>';
+    if (!P.items.length) return '<div style="padding:1.2rem;color:#8a7f72;border:1px dashed #d5cec0;border-radius:6px;line-height:1.5;">Nothing pending. In the Cloning page, after a design, press <b>Choose parts</b> and send the parts you are not ordering yet here. They wait in this tab until you release them.</div>';
+    if (!vis.length) return '<div style="padding:1rem;color:#8a7f72;">No pending parts match \u201c' + E(P.q) + '\u201d.</div>';
+    var h = '';
+    groups(vis).forEach(function (gr, gi) {
+      var ids = gr.items.map(function (i) { return i.id; }), allOn = ids.every(function (i) { return P.sel[i]; });
+      h += '<div class="pn-grp"><input type="checkbox" ' + (allOn ? 'checked' : '') + ' onchange="_pnGroup(' + gi + ',this.checked)" aria-label="Select this design\u2019s parts"><span style="flex:1 1 180px;min-width:0;overflow-wrap:anywhere;"><b>' + E(gr.title) + '</b><br><span style="font-size:.7rem;color:#8a7f72;">' + E(gr.mode || '') + (gr.mode ? ' \u00B7 ' : '') + gr.items.length + ' part' + (gr.items.length === 1 ? '' : 's') + ' \u00B7 ' + E(when(gr.when)) + '</span></span>' +
+        '<button type="button" class="pn-btn" onclick="_pnRelease([' + ids.join(',') + '])" style="color:#fff;background:#5b7a5e;border:none;font-weight:600;" title="Move all of these into the real lists">Release these ' + ids.length + '</button>' +
+        '<button type="button" class="pn-btn" onclick="_pnCopy([' + ids.join(',') + '])" style="color:#4682B4;border:1px solid #4682B4;">Copy</button>' +
+        '<button type="button" class="pn-btn" onclick="_pnDelete([' + ids.join(',') + '])" style="color:#c0392b;border:1px solid #e8b4b0;" aria-label="Delete this design\u2019s pending parts">\u2715</button></div>';
+      gr.items.forEach(function (it) {
+        h += '<div class="pn-card"><input type="checkbox" ' + (P.sel[it.id] ? 'checked' : '') + ' onchange="_pnSel(' + it.id + ',this.checked)" aria-label="Select">' +
+          '<input type="text" value="' + E(it.name) + '" onchange="_pnEdit(' + it.id + ',\'name\',this.value)" style="flex:1 1 140px;" aria-label="Name">' +
+          '<select onchange="_pnEdit(' + it.id + ',\'kind\',this.value)" style="padding:.25rem .3rem;border:1px solid #d5cec0;border-radius:3px;font-size:.76rem;background:#fff;"><option value="primer"' + (it.kind === 'primer' ? ' selected' : '') + '>primer</option><option value="gblock"' + (it.kind === 'gblock' ? ' selected' : '') + '>gBlock</option><option value="part"' + (it.kind === 'part' ? ' selected' : '') + '>part</option></select>' +
+          '<span style="font-size:.72rem;color:#8a7f72;">' + it.sequence.length + ' nt</span>' +
+          '<input type="text" value="' + E(it.notes || '') + '" placeholder="note" onchange="_pnEdit(' + it.id + ',\'notes\',this.value)" style="flex:1 1 120px;" aria-label="Note">' +
+          '<button type="button" class="pn-btn" onclick="_pnOpenEdit(' + it.id + ')" style="' + (P.editing === it.id ? 'color:#fff;background:#8E44AD;border:1px solid #8E44AD;' : 'color:#8E44AD;border:1px solid #8E44AD;') + '" title="Edit this ' + E(it.kind) + '\u2019s sequence and details">\u270E Edit</button>' +
+          '<button type="button" class="pn-btn" onclick="_pnRelease([' + it.id + '])" style="color:#5b7a5e;border:1px solid #5b7a5e;">Release</button>' +
+          '<button type="button" class="pn-btn" onclick="_pnDelete([' + it.id + '])" style="color:#c0392b;border:1px solid #e8b4b0;" aria-label="Delete">\u2715</button>' +
+          '<div class="pn-seq">' + E(it.sequence) + '</div>' + (P.editing === it.id ? editorHtml(it) : '') + '</div>';
+      });
+    });
+    return h;
+  }
+  function root() {
+    var n = selIds().length;
+    return '<div id="pn-root"><div style="display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;margin:.2rem 0 .5rem;"><input id="pn-q" type="text" value="' + E(P.q) + '" placeholder="search name, design, note\u2026" oninput="_pnSearch(this.value)" style="flex:1 1 180px;min-width:0;padding:.3rem .5rem;border:1px solid #d5cec0;border-radius:4px;font-size:.8rem;box-sizing:border-box;">' +
+      '<button type="button" class="pn-btn" id="pn-rel" onclick="_pnRelease(null)" style="color:#fff;background:#5b7a5e;border:none;font-weight:600;">Release selected</button>' +
+      '<button type="button" class="pn-btn" onclick="_pnCopy(null)" style="color:#4682B4;border:1px solid #4682B4;">Copy selected (name \u21E5 sequence)</button>' +
+      '<button type="button" class="pn-btn" onclick="_pnDelete(null)" style="color:#c0392b;border:1px solid #e8b4b0;">Delete selected</button></div>' +
+      '<div style="font-size:.74rem;color:#8a7f72;margin-bottom:.2rem;">Designed but not ordered. Release a design\u2019s parts into the real lists once the critical one has worked. Release never overwrites a name that already exists.</div>' +
+      '<div id="pn-msg" style="font-size:.76rem;color:#4a4139;min-height:1.1rem;">' + E(P.msg) + '</div><div id="pn-list">' + listHtml() + '</div></div>';
+  }
+  function decorate(force) {
+    var bar = document.querySelector('.dna-tabs'); if (!bar || typeof _dna === 'undefined') return;
+    styles();
+    var tab = document.getElementById('pn-tab'), n = P.items ? P.items.length : '\u2026';
+    if (!tab) { tab = document.createElement('span'); tab.id = 'pn-tab'; tab.onclick = function () { _dnaSetTab('pending'); }; bar.appendChild(tab); }
+    var cls = 'dna-tab' + (_dna.tab === 'pending' ? ' active' : ''), html = '\u23F3 Pending <small class="muted">(' + n + ')</small>';
+    if (tab.className !== cls) tab.className = cls; if (tab.innerHTML !== html) tab.innerHTML = html;
+    if (P.items === null && !P.loading) load();
+    if (_dna.tab === 'pending') {
+      var area = document.getElementById('dna-table-area'); if (!area) return;
+      var existing = document.getElementById('pn-root');
+      if (!existing || force) { var h = root(); if (area.innerHTML !== h && (!existing || document.activeElement === null || !existing.contains(document.activeElement) || force)) area.innerHTML = h; }
+    }
+  }
+  function paintList() { var el = document.getElementById('pn-list'); if (el) el.innerHTML = listHtml(); var m = document.getElementById('pn-msg'); if (m) m.textContent = P.msg; var t = document.getElementById('pn-tab'); if (t) t.innerHTML = '\u23F3 Pending <small class="muted">(' + (P.items ? P.items.length : '\u2026') + ')</small>'; }
+
+  window._pnSearch = function (v) { P.q = v; paintList(); };
+  window._pnSel = function (id, on) { P.sel[id] = !!on; };
+  window._pnGroup = function (gi, on) { var gr = groups(visible())[gi]; if (!gr) return; gr.items.forEach(function (i) { P.sel[i.id] = !!on; }); paintList(); };
+
+  /* ---- editing a pending item's sequence and details ---- */
+  var COMP = { A: 'T', T: 'A', G: 'C', C: 'G', U: 'A', R: 'Y', Y: 'R', K: 'M', M: 'K', B: 'V', V: 'B', D: 'H', H: 'D', S: 'S', W: 'W', N: 'N' };
+  var OKSEQ = /^[ACGTUNRYKMSWBDHVacgtunrykmswbdhv]*$/;
+  function cleanSeq(s) { return String(s || '').replace(/\s+/g, ''); }
+  function rcSeq(s) { return s.split('').reverse().map(function (c) { var u = c.toUpperCase(), k = COMP[u] || u; return c === u ? k : k.toLowerCase(); }).join(''); }
+  function itemOf(id) { return (P.items || []).filter(function (i) { return i.id === id; })[0]; }
+  function dirty(it) { var d = P.draft; return !!(d && it && (cleanSeq(d.sequence) !== it.sequence || (d.description || '') !== (it.description || '') || (d.project || '') !== (it.project || ''))); }
+  function infoHtml(it) {
+    var s = cleanSeq(P.draft.sequence);
+    if (!s) return '<span style="color:#c0392b;">The sequence cannot be empty.</span>';
+    if (!OKSEQ.test(s)) return '<span style="color:#c0392b;">Only DNA letters are allowed (A, C, G, T and the ambiguity codes such as N, R, Y).</span>';
+    var up = s.toUpperCase(), gc = Math.round(1000 * (up.match(/[GC]/g) || []).length / up.length) / 10, h = '<b>' + s.length + ' ' + (it.kind === 'primer' ? 'nt' : 'bp') + '</b> \u00B7 GC ' + gc + '%', d = P.info && P.info.seq === s ? P.info.data : null;
+    if (it.kind === 'primer') {
+      if (d) {
+        if (d.tm != null) h += ' \u00B7 Tm (Q5) <b>' + d.tm + ' \u00B0C</b>';
+        if (d.binding_tm != null) h += ' \u00B7 binding part (the upper case, ' + d.binding_length + ' nt) Tm (Q5) <b>' + d.binding_tm + ' \u00B0C</b>';
+        if (d.ambiguous) h += ' \u00B7 <span style="color:#8a7f72;">Tm is not worked out with ambiguity codes</span>';
+        var extra = []; if (d.homodimer_tm != null && d.homodimer_tm >= 40) extra.push('self-dimer melts at ' + d.homodimer_tm + ' \u00B0C'); if (d.hairpin_tm != null && d.hairpin_tm >= 40) extra.push('hairpin melts at ' + d.hairpin_tm + ' \u00B0C');
+        if (extra.length) h += '<br><span style="color:#8a6d3b;">' + extra.join(' \u00B7 ') + ' (it matters if that is near your annealing temperature)</span>';
+      } else if (s.length >= 8) h += ' \u00B7 <span style="color:#8a7f72;">working out Tm\u2026</span>';
+    }
+    return h;
+  }
+  function paintInfo() { var el = document.getElementById('pn-ed-info'), it = itemOf(P.editing); if (el && it && P.draft) el.innerHTML = infoHtml(it); }
+  var infoTimer = null;
+  function schedInfo() {
+    clearTimeout(infoTimer);
+    infoTimer = setTimeout(async function () {
+      if (!P.draft) return; var s = cleanSeq(P.draft.sequence);
+      if (s.length < 8 || !OKSEQ.test(s)) { P.info = { seq: s, data: null }; paintInfo(); return; }
+      try { var d = await api('POST', '/api/dna/primer-info', { seq: s }); if (P.draft && cleanSeq(P.draft.sequence) === s) { P.info = { seq: s, data: d }; paintInfo(); } } catch (e) { /* the local length and GC still show */ }
+    }, 350);
+  }
+  function editorHtml(it) {
+    var d = P.draft || {};
+    return '<div class="pn-edit">' +
+      '<div class="pn-lab">Sequence <span style="text-transform:none;letter-spacing:0;font-weight:400;">\u00B7 a lower-case start marks a tail that does not bind</span></div>' +
+      '<textarea id="pn-ed-seq" rows="3" spellcheck="false" autocapitalize="off" autocomplete="off" oninput="_pnDraft(\'sequence\',this.value)" onkeydown="_pnEdKey(event,' + it.id + ')" aria-label="Sequence">' + E(d.sequence) + '</textarea>' +
+      '<div class="pn-tools"><button type="button" class="pn-btn" onclick="_pnSeqTool(\'upper\')" style="color:#4a4139;border:1px solid #d5cec0;">UPPER</button><button type="button" class="pn-btn" onclick="_pnSeqTool(\'lower\')" style="color:#4a4139;border:1px solid #d5cec0;">lower</button><button type="button" class="pn-btn" onclick="_pnSeqTool(\'rc\')" style="color:#4682B4;border:1px solid #4682B4;" title="Reverse complement, keeping upper and lower case">Reverse complement</button></div>' +
+      '<div class="pn-info" id="pn-ed-info">' + infoHtml(it) + '</div>' +
+      '<div class="pn-row"><label>Description <input type="text" value="' + E(d.description || '') + '" oninput="_pnDraft(\'description\',this.value)" onkeydown="_pnEdKey(event,' + it.id + ')" aria-label="Description"></label><label>Project <input type="text" value="' + E(d.project || '') + '" oninput="_pnDraft(\'project\',this.value)" onkeydown="_pnEdKey(event,' + it.id + ')" aria-label="Project"></label></div>' +
+      '<div class="pn-row"><button type="button" class="pn-btn" onclick="_pnSaveEdit(' + it.id + ')" style="color:#fff;background:#5b7a5e;border:none;font-weight:600;">Save changes</button><button type="button" class="pn-btn" onclick="_pnCancelEdit()" style="color:#4a4139;border:1px solid #d5cec0;">Cancel</button><span id="pn-ed-msg" style="font-size:.74rem;color:#c0392b;flex:1 1 160px;"></span></div></div>';
+  }
+  window._pnOpenEdit = function (id) {
+    var cur = itemOf(P.editing);
+    if (P.editing === id) { if (dirty(cur)) { toast2('Save or cancel your changes first', true); return; } P.editing = null; P.draft = null; paintList(); return; }
+    if (cur && dirty(cur)) { toast2('Save or cancel the open edit first (' + cur.name + ')', true); return; }
+    var it = itemOf(id); if (!it) return;
+    P.editing = id; P.draft = { sequence: it.sequence, description: it.description || '', project: it.project || '' }; P.info = null; paintList(); schedInfo();
+    setTimeout(function () { var ta = document.getElementById('pn-ed-seq'); if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } }, 40);
+  };
+  window._pnCancelEdit = function () { P.editing = null; P.draft = null; P.info = null; paintList(); };
+  window._pnDraft = function (k, v) { if (!P.draft) return; P.draft[k] = v; var m = document.getElementById('pn-ed-msg'); if (m) m.textContent = ''; if (k === 'sequence') { paintInfo(); schedInfo(); } };
+  window._pnEdKey = function (e, id) { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); window._pnSaveEdit(id); } else if (e.key === 'Escape') { e.preventDefault(); window._pnCancelEdit(); } };
+  window._pnSeqTool = function (t) {
+    var ta = document.getElementById('pn-ed-seq'); if (!ta || !P.draft) return; var s = cleanSeq(ta.value);
+    if (!OKSEQ.test(s)) { toast2('Fix the letters first: only DNA letters are allowed', true); return; }
+    s = t === 'upper' ? s.toUpperCase() : (t === 'lower' ? s.toLowerCase() : rcSeq(s)); ta.value = s; P.draft.sequence = s; paintInfo(); schedInfo();
+  };
+  window._pnSaveEdit = async function (id) {
+    var it = itemOf(id), d = P.draft; if (!it || !d) return; var seq = cleanSeq(d.sequence), body = {}, msg = document.getElementById('pn-ed-msg');
+    if (!seq) { if (msg) msg.textContent = 'The sequence cannot be empty.'; return; }
+    if (!OKSEQ.test(seq)) { if (msg) msg.textContent = 'Only DNA letters are allowed.'; return; }
+    if (seq !== it.sequence) body.sequence = seq; if ((d.description || '') !== (it.description || '')) body.description = d.description || ''; if ((d.project || '') !== (it.project || '')) body.project = d.project || '';
+    if (!Object.keys(body).length) { window._pnCancelEdit(); return; }
+    try {
+      var r = await api('PATCH', '/api/pending/' + id, body);
+      Object.keys(body).forEach(function (k) { it[k] = body[k]; });
+      P.msg = r.annotations_cleared ? 'Saved. The length changed, so this item\u2019s features (which would no longer line up) were removed.' : ''; toast2(r.annotations_cleared ? 'Saved (features removed: the length changed)' : 'Saved');
+      P.editing = null; P.draft = null; P.info = null;
+    } catch (e) { if (msg) msg.textContent = errText(e); return; }
+    paintList(); var m = document.getElementById('pn-msg'); if (m) m.textContent = P.msg;
+  };
+
+  window._pnEdit = async function (id, field, val) {
+    var body = {}; body[field] = val;
+    try { await api('PATCH', '/api/pending/' + id, body); (P.items || []).forEach(function (i) { if (i.id === id) i[field] = field === 'name' ? val.trim() : val; }); P.msg = ''; }
+    catch (e) { P.msg = errText(e); await load(); }
+    paintList();
+  };
+  function pick(ids) { return (ids && ids.length) ? ids : (selIds().length ? selIds() : null); }
+  window._pnTsv = function (ids) { var set = {}; (ids || []).forEach(function (i) { set[i] = 1; }); return (P.items || []).filter(function (i) { return set[i.id]; }).map(function (i) { return i.name + '\t' + i.sequence; }).join('\n'); };
+  window._pnCopy = function (ids) {
+    ids = pick(ids); if (!ids) { toast2('Tick some parts first, or use a design\u2019s Copy button', true); return; }
+    var t = window._pnTsv(ids); try { navigator.clipboard.writeText(t).then(function () { toast2('Copied ' + ids.length + ' part' + (ids.length === 1 ? '' : 's') + ' (name, tab, sequence)'); }, function () { toast2('Copying was blocked by the browser', true); }); } catch (e) { toast2('Copying is not available here', true); }
+  };
+  window._pnDelete = async function (ids) {
+    ids = pick(ids); if (!ids) { toast2('Tick some parts first', true); return; }
+    if (!confirm('Delete ' + ids.length + ' pending part' + (ids.length === 1 ? '' : 's') + '? This does not touch your real lists.')) return;
+    try { var r = await api('POST', '/api/pending/delete', { ids: ids }); ids.forEach(function (i) { delete P.sel[i]; }); P.msg = 'Deleted ' + r.deleted + '.'; } catch (e) { P.msg = errText(e); }
+    await load(); paintList();
+  };
+  window._pnRelease = async function (ids) {
+    ids = pick(ids); if (!ids) { toast2('Tick some parts first, or use a design\u2019s Release button', true); return; }
+    try {
+      var _now = new Date(), r = await api('POST', '/api/pending/release', { ids: ids, date: (typeof todayLocal === 'function' ? todayLocal() : _now.toISOString().slice(0, 10)), time: String(_now.getHours()).padStart(2, '0') + ':' + String(_now.getMinutes()).padStart(2, '0') }), bits = [];
+      if (r.released) bits.push('Released ' + r.released + ' into your lists.');
+      if (r.logged) bits.push('Logged on the DNA page.');
+      if (r.renamed && r.renamed.length) bits.push('Spaces became underscores: ' + r.renamed.map(function (x) { return x.from + ' \u2192 ' + x.to; }).join(', ') + '.');
+      if (r.conflicts && r.conflicts.length) bits.push('Left pending, the name already exists in your lists: ' + r.conflicts.map(function (c) { return c.name; }).join(', ') + ' (rename it here first).');
+      if (r.failed && r.failed.length) bits.push('Could not release: ' + r.failed.map(function (f) { return f.name + ' (' + f.error + ')'; }).join('; ') + '.');
+      P.msg = bits.join(' ') || 'Nothing was released.'; ids.forEach(function (i) { delete P.sel[i]; }); toast2(r.released ? 'Released ' + r.released : 'Nothing released', !r.released);
+    } catch (e) { P.msg = errText(e); }
+    await load(); paintList();
+    if (typeof _dnaLoadAll === 'function') { try { await _dnaLoadAll(); } catch (e) { /* the tab counts catch up on the next visit */ } }
+  };
+
+  var pending = false;
+  function schedule() { if (pending) return; pending = true; requestAnimationFrame(function () { pending = false; try { decorate(false); } catch (e) { if (window.console) console.warn('pending-dna:', e && e.message ? e.message : e); } }); }
+  function start() { var c = document.getElementById('content'); if (!c || !window.MutationObserver) return; new MutationObserver(schedule).observe(c, { childList: true, subtree: true }); schedule(); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();
+/* END (pending-dna) */

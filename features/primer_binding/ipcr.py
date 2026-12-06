@@ -89,7 +89,14 @@ def in_silico_pcr_v2(template_seq, primer1, primer2, circular=True, max_mismatch
                 continue                                   # prefer different primers for fwd / rev
             fwd_start, rev_end = fwd["pos"], rev["end"]
             if circular:
-                amplicon_len = rev_end - fwd_start if fwd_start <= rev_end else (tpl_len - fwd_start) + rev_end
+                # Distance from the forward primer's 5' end round to the reverse primer's 5' end. If that is shorter than a real
+                # product can be (<20 bp, which includes 0), the primers face AWAY from each other on the short side: they sit
+                # back to back (whole-plasmid inverse PCR) and the product is the whole circle plus the overlap between them.
+                # (A base of the overhang that happens to match the template widens the annealing part by a base, so back to
+                # back can look like 1-3 bp the short way round, not only exactly 0.)
+                amplicon_len = (rev_end - fwd_start) % tpl_len
+                if amplicon_len < 20:
+                    amplicon_len += tpl_len
             else:
                 if fwd_start >= rev_end:
                     continue
@@ -100,7 +107,7 @@ def in_silico_pcr_v2(template_seq, primer1, primer2, circular=True, max_mismatch
             rev_name, rev_full = prim[rev_pid]
             f_tail, rev_tail = fwd_full[:fwd["tail_len"]], rev_full[:rev["tail_len"]]
             f_ann, r_ann = fwd_full[fwd["tail_len"]:], rev_full[rev["tail_len"]:]
-            amplicon = (template + template)[fwd_start:fwd_start + amplicon_len] if circular else template[fwd_start:rev_end]
+            amplicon = (template * 3)[fwd_start:fwd_start + amplicon_len] if circular else template[fwd_start:rev_end]
             if amplicon_len >= len(f_ann) + len(r_ann):    # put each primer's own bases at the two ends (mismatches included)
                 core = f_ann + amplicon[len(f_ann):amplicon_len - len(r_ann)] + anneal.revcomp(r_ann)
             else:

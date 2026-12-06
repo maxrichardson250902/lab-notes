@@ -301,8 +301,8 @@ function _clRenderSeqViz() {
 
           // Forward primer: annealing = template forward strand → search for ann
           // Reverse primer: annealing = complement of template → search for complement(ann)
-          var bindSeq = isRev ? _clCompSeq(ann) : ann;
-          var otherSeq = isRev ? ann : _clCompSeq(ann);
+          var _rcAnn = _clCompSeq(ann).split('').reverse().join(''); var bindSeq = isRev ? _rcAnn : ann;   /* (gibson-region fix) reverse complement */
+          var otherSeq = isRev ? ann : _rcAnn;
           var primaryDir = isRev ? -1 : 1;
 
           var primaryHits = [];
@@ -7079,7 +7079,7 @@ registerView('cloning', renderCloning, {wide:true});
 /* BEGIN (annotations-primers) */
 /* ── Annotation visibility + primers that can bind (annotations-primers) ──────────────────────────────────────────
    1. Every feature can be shown or hidden on the map one by one (Features table, "On map" column), not just by type.
-   2. The circular map folds crowded labels into one tag such as "ori, +4" (a SeqViz rule). Click that tag to see exactly
+   2. The circular map folds crowded labels into one tag such as "ori, +4" (a SeqViz rule). Shift+click that tag to see exactly
       which annotations are inside it, and hide any of them.
    3. "Primers that bind": scans the whole primer library against the loaded sequence (both strands, circular aware,
       POST /api/cloning/primer-binding) and draws the ones that anneal. Show/hide all, or one by one.
@@ -7193,7 +7193,7 @@ registerView('cloning', renderCloning, {wide:true});
            '<span style="flex:1;overflow-wrap:anywhere"><b>' + E(a.name) + '</b> <span style="color:#8a7f72;font-family:monospace;font-size:.7rem">' + a.start + '..' + a.end + ' ' + (a.direction === -1 ? '\u2190' : '\u2192') + '</span></span>' +
            '<button data-i="' + i + '" style="font-size:.68rem;border:1px solid #d5cec0;background:#fff;border-radius:4px;padding:.05rem .4rem;cursor:pointer">hide</button></div>';
     });
-    h += '<div style="margin-top:.35rem;font-size:.68rem;color:#8a7f72">The map folds labels that would overlap. Hide a few to give the rest room, or use the Features table.</div>';
+    h += '<div style="margin-top:.35rem;font-size:.68rem;color:#8a7f72">The map folds labels that would overlap. Hide a few to give the rest room, or use the Features table. (Shift+click a folded label to open this.)</div>';
     p.innerHTML = h; document.body.appendChild(p); popAt = Date.now();
     p.onclick = function (ev) {
       var b = ev.target.closest && ev.target.closest('button[data-i]'); if (!b) return;
@@ -7206,11 +7206,13 @@ registerView('cloning', renderCloning, {wide:true});
      and mouse-up (so a plain click never lands on the label). Listen on pointerdown instead: it works for touch too. */
   function isGroupLabel(t) { return /,\s*\+\d+$/.test((t.textContent || '').trim()) || t.querySelectorAll('tspan').length >= 2; }
   function onMapDown(ev) {
+    if (!ev.shiftKey) return;                       // Shift+click only: a plain click or drag must always reach the map (it selects DNA)
     var t = ev.target; while (t && t !== this && t.tagName !== 'text') t = t.parentNode;
     if (!t || t === this || !isGroupLabel(t)) return;
+    if (!t.closest || !t.closest('svg.la-vz-viewer-circular')) return;   // folded labels only exist on the circular map, never on the sequence letters
     var labelled = {}; [].forEach.call(this.querySelectorAll('text'), function (x) { if (!x.querySelector('tspan')) labelled[(x.textContent || '').trim()] = true; });
     var seen = {}, rest = visibleAnnotations().filter(function (a) { var k = a.name + '|' + a.start; if (labelled[a.name] || seen[k]) return false; seen[k] = true; return true; });
-    if (rest.length) showGroupPop(ev.clientX, ev.clientY, rest);
+    if (rest.length) showGroupPop(ev.clientX + 12, ev.clientY + 12, rest);   // beside the pointer, not under it
   }
   function mapHooks() {
     var mount = document.getElementById('cl-seqviz-mount'); if (!mount || mount.__apClick) return;
@@ -7326,3 +7328,1702 @@ registerView('cloning', renderCloning, {wide:true});
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
 })();
 /* END (annotations-primers) */
+
+
+/* BEGIN (gibson-region) */
+/* ── Gibson: choose WHERE in the vector the insert goes (gibson-region) ───────────────────────────────────────────────
+   Until now the whole plasmid was the vector and the insert always landed at its origin. Under "Vector (backbone)" there is
+   now a "Where the insert goes" panel:  At origin (as before)  |  Replace a region  |  At a point.
+   Replace a region: type the first and last base to remove (1-based, both included, like the Features table; first > last wraps
+   the origin) or use the map selection. At a point: the plasmid is just opened after a base, nothing is removed.
+   The vector is then built as ONE piece that starts right after the region and runs round to right before it (POST
+   /api/cloning/gibson-vector-region), so the existing primer design makes the vector primers amplify AROUND the region, and the
+   insert tails join the two flanks. The product comes back in the plasmid's original numbering. Works for the single and the
+   combinatorial design. The region is highlighted on the map when the vector is the plasmid that is open.
+   It works by wrapping existing functions (_clRenderGibsonTab, _clRenderAssemblyResult, _adGibsonDesign*, _seqVizFP). */
+(function () {
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function fmt(n) { return Number(n).toLocaleString(); }
+  function G() { return _cl.ad.gibson; }
+  function vec() { return G().vector; }
+  function slim(a) { var o = { name: a.name, start: a.start, end: a.end, direction: a.direction, color: a.color, type: a.type }; if (a.parts && a.parts.length > 1) o.parts = a.parts.map(function (p) { return [p[0], p[1]]; }); return o; }
+  function copyAnns(list) { return (list || []).map(function (a) { var o = {}; for (var k in a) o[k] = a[k]; return o; }); }
+  function sameSource(v) { return !!(_cl.parsed && _cl.selected && v && v._sourceId && v._sourceId === _cl.selected.type + '_' + _cl.selected.id); }
+  function errText(e) { var m = (e && e.message) ? e.message : String(e); try { var j = JSON.parse(m); if (j && j.detail) return typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch (x) {} return m; }
+  function selection() {
+    var s = _cl.lastSelection; if (!s || !_cl.parsed || !_cl.parsed.seq) return null;
+    var L = _cl.parsed.seq.length, n = (typeof _clSelLen === 'function') ? _clSelLen(s.start, s.end) : Math.abs(s.end - s.start);
+    return (n > 0 && n < L) ? { start: s.start, end: s.end, len: n } : null;
+  }
+  /* The untouched plasmid this vector came from; everything is always recomputed from it. */
+  function full(v) {
+    if (v._full) return v._full;
+    var same = sameSource(v), had = v.annotations && v.annotations.length;
+    var src = had ? v.annotations : (same ? (_cl.parsed.annotations || []) : []);
+    v._full = { seq: v.seq, annotations: src.map(slim), circular: same ? String(_cl.parsed.topology || '').toLowerCase() !== 'linear' : true };
+    v._rin = { mode: 'origin', from: '', to: '', at: '' }; v._rsig = '';
+    if (!had && v._full.annotations.length) v.annotations = copyAnns(v._full.annotations);      // the vector's features now reach the product map in every mode
+    return v._full;
+  }
+  /* Features to choose a site by (primers are left out: there are hundreds and nobody replaces one). */
+  function featList(v) {
+    var f = full(v), seen = {}, out = [];
+    (f.annotations || []).forEach(function (a) {
+      if (a.type === 'primer' || a.type === 'primer_bind') return;
+      var s = a.start, e = a.end, ps = a.parts && a.parts.length > 1 ? a.parts : null;
+      if (ps) { if (ps[0][0] > ps[ps.length - 1][1]) { s = ps[0][0]; e = ps[ps.length - 1][1]; } else { s = Math.min.apply(null, ps.map(function (p) { return p[0]; })); e = Math.max.apply(null, ps.map(function (p) { return p[1]; })); } }   // joined across the origin: starts late, ends early
+      var key = (a.name || '') + '|' + s + '|' + e; if (seen[key]) return; seen[key] = 1;
+      out.push({ name: a.name || a.type || 'feature', from: s + 1, to: e, wraps: s >= e });
+    });
+    out.sort(function (x, y) { return x.from - y.from; });
+    return out;
+  }
+  function featLabel(x) { return x.name + '  (' + fmt(x.from) + '\u2013' + fmt(x.to) + ')'; }
+  function num(s) { s = String(s == null ? '' : s).replace(/[,\s]/g, ''); return /^\d+$/.test(s) ? parseInt(s, 10) : NaN; }
+  function wanted(v) {
+    var f = full(v), L = f.seq.length, r = v._rin;
+    if (r.mode === 'replace') {
+      var a = num(r.from), b = num(r.to);
+      if (isNaN(a) || isNaN(b)) return { wait: 'Enter the first and last base to remove (1 to ' + fmt(L) + '), or use the map selection.' };
+      if (a < 1 || a > L || b < 1 || b > L) return { err: 'Positions must be between 1 and ' + fmt(L) + '.' };
+      if (a - 1 === b) return { err: 'That would remove the whole plasmid. To insert without removing anything use \u201cAt a point\u201d.' };
+      return { start: a - 1, end: b };
+    }
+    if (r.mode === 'point') {
+      var p = num(r.at);
+      if (isNaN(p)) return { wait: 'Enter the base after which the insert goes (0 to ' + fmt(L) + '), or use the map selection.' };
+      if (p > L) return { err: 'The plasmid is ' + fmt(L) + ' bp long.' };
+      return { start: p, end: p };
+    }
+    return null;
+  }
+  function invalidate() { var g = G(); g.result = null; g.comboResult = null; g.orderSheet = null; }
+  /* A design belongs to one particular region. Clear it only when the region REALLY changed: re-applying the same one (e.g. the field
+     blurring as Design is pressed) must never wipe a result that was just made. */
+  function setSig(v, sig) { if (v._rsig !== sig) invalidate(); v._rsig = sig; }
+  function apply(v) {
+    var w = wanted(v), tok = v._rtok = (v._rtok || 0) + 1, f = full(v);
+    v._rbusy = false; v._rdirty = false;
+    if (!w) { v.seq = f.seq; v.annotations = copyAnns(f.annotations); v.region = null; v._rerr = ''; v._rmsg = ''; setSig(v, ''); return Promise.resolve(); }
+    if (w.wait) { v.region = null; v._rerr = ''; v._rmsg = w.wait; setSig(v, 'incomplete'); return Promise.resolve(); }
+    if (w.err) { v.region = null; v._rerr = w.err; v._rmsg = ''; setSig(v, 'invalid'); return Promise.resolve(); }
+    v._rbusy = true; v._rerr = ''; v._rmsg = '';
+    v._rp = api('POST', '/api/cloning/gibson-vector-region', { name: v.name, seq: f.seq, annotations: f.annotations, start: w.start, end: w.end }).then(function (d) {
+      if (v._rtok !== tok) return;
+      v.seq = d.vector.seq; v.annotations = d.vector.annotations; v.region = d.region; v._rerr = ''; setSig(v, d.region.start + ':' + d.region.end + ':' + d.region.kept_len);
+    }).catch(function (e) { if (v._rtok !== tok) return; v.region = null; v._rerr = errText(e); }).then(function () { if (v._rtok === tok) v._rbusy = false; });
+    return v._rp;
+  }
+
+  /* ---- what a design was made from: anything that changes it makes the shown result out of date ---- */
+  function frPart(f) { var s = f.seq || ''; return [f.name, s.length, s.slice(0, 10), s.slice(-10), !!f.no_overlap, !!f.remove_stop, !!f.remove_start, !!f.gblock].join('~'); }
+  function designParts() {
+    var g = G(), v = g.vector, crit = '';
+    try { crit = JSON.stringify(_pdCriteriaPayload()); } catch (e) { /* no criteria panel */ }
+    var vs = v ? (v._full ? v._full.seq : v.seq) : '';
+    return {
+      'vector': v ? [v.name, vs.length, vs.slice(0, 10)].join('~') : '',
+      'vector reusable (OL)': v ? String(!!v.no_overlap) : '',
+      'insertion site': v && v.region ? v.region.start + ':' + v.region.end : (v && v._rin && v._rin.mode !== 'origin' ? 'not set' : ''),
+      'inserts': JSON.stringify((g.fragments || []).map(frPart)),
+      'bins': g.useBins ? JSON.stringify((g.bins || []).map(function (b) { return [b.name, (b.fragments || []).map(frPart)]; })) : '',
+      'overlap / Tm': g.overlapLen + '/' + g.tmTarget, 'primer criteria': crit
+    };
+  }
+  function designSig() { return JSON.stringify(designParts()); }
+  function whatChanged() { var a = G()._rparts || {}, b = designParts(); return Object.keys(b).filter(function (k) { return a[k] !== b[k]; }); }
+  function staleNote() {
+    var ch = whatChanged();
+    return '<div style="margin-top:.8rem;padding:.55rem .75rem;border:1px dashed #d5cec0;border-radius:5px;background:#faf8f4;font-size:.78rem;color:#6b6054;line-height:1.5;">\u21bb The ' + (ch.length ? ch.map(E).join(', ') + ' changed' : 'settings changed') + ' since the last design, so that result was hidden (it no longer matches what is set above). Press <b>Design Gibson Assembly</b> to update it.</div>';
+  }
+
+  /* ---- the panel ---- */
+  function seg(m, label, cur) {
+    var on = m === cur;
+    return '<button type="button" onclick="_gbrMode(\'' + m + '\')" style="padding:.22rem .6rem;font-size:.72rem;border:1px solid ' + (on ? '#5b7a5e' : '#d5cec0') + ';background:' + (on ? '#5b7a5e' : '#fff') + ';color:' + (on ? '#fff' : '#4a4139') + ';border-radius:4px;cursor:pointer;font-weight:' + (on ? '600' : '400') + ';">' + label + '</button>';
+  }
+  function inp(id, field, val, ph, w) {
+    return '<input id="' + id + '" type="text" inputmode="numeric" value="' + E(val) + '" placeholder="' + E(ph || '') + '" oninput="_gbrInput(\'' + field + '\',this.value)" onchange="_gbrCommit()" onkeydown="if(event.key===\'Enter\'){this.blur();}" style="width:' + (w || 90) + 'px;max-width:100%;padding:.25rem .4rem;border:1px solid #d5cec0;border-radius:3px;font-size:.78rem;font-family:ui-monospace,Menlo,Consolas,monospace;box-sizing:border-box;">';
+  }
+  function chips(list, cls, max) {
+    max = max || 6; var names = list.map(function (f) { return f.name; }), shown = names.slice(0, max), more = names.length - shown.length;
+    return shown.map(function (n) { return '<span class="' + cls + '" style="display:inline-block;margin:0 .25rem .2rem 0;padding:.05rem .4rem;border-radius:999px;font-size:.68rem;">' + E(n) + '</span>'; }).join('') + (more > 0 ? '<span style="font-size:.68rem;color:#8a7f72;">+' + more + ' more</span>' : '');
+  }
+  function summary(v) {
+    if (v._rerr) return '<div style="font-size:.74rem;color:#c0392b;margin-top:.4rem;">' + E(v._rerr) + '</div>';
+    if (v._rmsg) return '<div style="font-size:.74rem;color:#8a7f72;margin-top:.4rem;">' + E(v._rmsg) + '</div>';
+    if (v._rbusy) return '<div style="font-size:.74rem;color:#8a7f72;margin-top:.4rem;">Working it out\u2026</div>';
+    var r = v.region; if (!r) return '';
+    var h = '<div style="font-size:.76rem;color:#4a4139;margin-top:.45rem;line-height:1.5;">';
+    if (r.removed_len) h += 'Removes bases <b>' + fmt(r.start + 1) + '\u2013' + fmt(r.end) + '</b> (' + fmt(r.removed_len) + ' bp)' + (r.wraps ? ', which spans the origin' : '') + '. ';
+    else h += 'Opens the plasmid ' + (r.start ? 'after base <b>' + fmt(r.start) + '</b> (between ' + fmt(r.start) + ' and ' + fmt(r.start + 1) + ')' : 'at the origin') + '; nothing is removed. ';
+    h += 'Vector fragment: <b>' + fmt(r.kept_len) + ' bp</b> of ' + fmt(r.plasmid_length) + '.</div>';
+    h += '<div style="font-size:.72rem;color:#6b6054;margin-top:.25rem;line-height:1.5;">Vector primers: <b>Fwd</b> anneals from base ' + fmt(r.vector_start + 1) + ' \u2192, <b>Rev</b> anneals up to base ' + fmt(r.vector_end) + ' \u2190, so the PCR product leaves out the ' + (r.removed_len ? 'removed region' : 'cut point') + (r.vector_start >= r.vector_end ? ' and runs past the plasmid\u2019s origin' : '') + '.</div>';
+    h += '<div style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.7rem;margin-top:.3rem;overflow-wrap:anywhere;color:#4a4139;">\u2026' + E(r.left_flank) + '<span style="color:#c0392b;font-weight:600;">' + (r.removed_len ? ' \u27e8' + fmt(r.removed_len) + ' bp removed\u27e9 ' : ' | insert here | ') + '</span>' + E(r.right_flank) + '\u2026</div>';
+    if ((r.removed_features || []).length) h += '<div style="margin-top:.3rem;font-size:.7rem;color:#8a7f72;">Removed features: ' + chips(r.removed_features, 'gbr-rem', 6) + '</div>';
+    if ((r.cut_features || []).length) h += '<div style="margin-top:.2rem;font-size:.7rem;color:#8a7f72;">Cut through (left broken): ' + chips(r.cut_features, 'gbr-cut', 6) + '</div>';
+    (r.warnings || []).forEach(function (w) { if (/^The removed region cuts through/.test(w)) return; h += '<div style="font-size:.72rem;color:#8a6d3b;margin-top:.2rem;">\u26a0\ufe0f ' + E(w) + '</div>'; });   // the cut features are already shown just above
+    if (r.wraps) h += '<div style="font-size:.7rem;color:#8a7f72;margin-top:.2rem;">The region spans the origin, so the product is numbered from the first kept base instead of keeping the original numbering.</div>';
+    return h;
+  }
+  function panel(v) {
+    var f = full(v), r = v._rin, L = f.seq.length, sel = (sameSource(v) ? selection() : null);
+    var h = '<div id="gbr-card" style="border:1px solid #d5cec0;border-radius:5px;padding:.55rem .7rem;margin:0 0 .7rem;background:#faf8f4;">';
+    h += '<div style="display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;"><span style="font-size:.68rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600;">Where the insert goes</span>';
+    if (f.circular) h += '<span style="display:inline-flex;gap:.25rem;flex-wrap:wrap;">' + seg('origin', 'At origin', r.mode) + seg('replace', 'Replace a region', r.mode) + seg('point', 'At a point', r.mode) + '</span>';
+    h += '</div>';
+    if (!f.circular) {
+      h += '<div style="font-size:.74rem;color:#8a7f72;margin-top:.35rem;">This sequence is linear, so its two ends are used. Choosing a site inside it needs a circular plasmid.</div>';
+    } else if (r.mode === 'origin') {
+      h += '<div style="font-size:.74rem;color:#8a7f72;margin-top:.35rem;line-height:1.45;">The insert goes where the plasmid\u2019s numbering starts (the end of the sequence joins the first insert, the start joins the last). To put it somewhere else, choose <b>Replace a region</b> (cut out a stretch, e.g. a dropout cassette) or <b>At a point</b>.</div>';
+    } else if (r.mode === 'replace') {
+      h += '<div style="display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;margin-top:.4rem;font-size:.76rem;color:#4a4139;">Remove bases ' + inp('gbr-from', 'from', r.from, 'first', 84) + ' to ' + inp('gbr-to', 'to', r.to, 'last', 84) + '<span style="color:#8a7f72;font-size:.7rem;">of ' + fmt(L) + '</span>';
+      h += '<button type="button" onclick="_gbrUseSel(\'replace\')" ' + (sel ? '' : 'disabled ') + 'title="' + (sel ? 'Use the stretch selected on the map' : 'Select a stretch on the map first') + '" style="padding:.22rem .55rem;font-size:.7rem;border:1px solid #4682B4;color:#4682B4;background:#fff;border-radius:3px;cursor:' + (sel ? 'pointer' : 'default') + ';opacity:' + (sel ? 1 : .45) + ';">Use map selection' + (sel ? ' (' + fmt(sel.start + 1) + '\u2013' + fmt(sel.end) + ')' : '') + '</button></div>';
+      var fl = v._flist = featList(v);
+      if (fl.length) h += '<div style="display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;margin-top:.4rem;font-size:.76rem;color:#4a4139;">or replace a feature <select id="gbr-feat" onchange="_gbrPickFeature(this.value)" style="max-width:100%;padding:.25rem .3rem;border:1px solid #d5cec0;border-radius:3px;font-size:.76rem;background:#fff;"><option value="">choose\u2026</option>' + fl.map(function (x, i) { return '<option value="' + i + '">' + E(featLabel(x)) + '</option>'; }).join('') + '</select></div>';
+      h += '<div style="font-size:.68rem;color:#8a7f72;margin-top:.2rem;">Both ends are removed (1-based, like the Features table). A first base larger than the last wraps past the end of the plasmid.</div>';
+    } else {
+      h += '<div style="display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;margin-top:.4rem;font-size:.76rem;color:#4a4139;">Insert after base ' + inp('gbr-at', 'at', r.at, '0\u2013' + L, 90) + '<span style="color:#8a7f72;font-size:.7rem;">of ' + fmt(L) + '</span>';
+      var fl2 = v._flist = featList(v);
+      if (fl2.length) h += '<span style="color:#8a7f72;font-size:.7rem;">or</span><select id="gbr-pf" onchange="_gbrPickPoint(this.value)" style="max-width:100%;padding:.25rem .3rem;border:1px solid #d5cec0;border-radius:3px;font-size:.76rem;background:#fff;"><option value="">before / after a feature\u2026</option><optgroup label="Insert BEFORE">' + fl2.map(function (x, i) { return '<option value="b:' + i + '">' + E(featLabel(x)) + '</option>'; }).join('') + '</optgroup><optgroup label="Insert AFTER">' + fl2.map(function (x, i) { return '<option value="a:' + i + '">' + E(featLabel(x)) + '</option>'; }).join('') + '</optgroup></select>';
+      if (sel) h += '<button type="button" onclick="_gbrUseSel(\'pointStart\')" style="padding:.22rem .55rem;font-size:.7rem;border:1px solid #4682B4;color:#4682B4;background:#fff;border-radius:3px;cursor:pointer;">Before the map selection</button><button type="button" onclick="_gbrUseSel(\'pointEnd\')" style="padding:.22rem .55rem;font-size:.7rem;border:1px solid #4682B4;color:#4682B4;background:#fff;border-radius:3px;cursor:pointer;">After the map selection</button>';
+      h += '</div>';
+    }
+    h += '<div id="gbr-summary">' + summary(v) + '</div></div>';
+    return h;
+  }
+  function styles() {
+    if (document.getElementById('gbr-styles')) return;
+    var st = document.createElement('style'); st.id = 'gbr-styles';
+    st.textContent = '.gbr-rem{background:#f6dcd8;color:#8a2a1c}.gbr-cut{background:#fbecd0;color:#8a6d3b}#gbr-card input:focus{outline:2px solid #5b7a5e;outline-offset:0}@media (max-width:640px){#gbr-card button{min-height:34px}#gbr-card input,#gbr-card select{min-height:34px;font-size:16px}}';
+    document.head.appendChild(st);
+  }
+  function decorate(h) {
+    styles();
+    var v = vec();
+    var sel = (_cl.parsed && !(v && sameSource(v))) ? selection() : null;
+    if (sel && String(_cl.parsed.topology || '').toLowerCase() !== 'linear') {
+      var tag = '>Use as Vector</button>', i = h.indexOf(tag);
+      if (i >= 0) h = h.slice(0, i + tag.length) + '<button onclick="_gbrUseAsVecReplace()" style="padding:.25rem .55rem;font-size:.7rem;font-weight:600;color:#5b7a5e;border:1px solid #5b7a5e;border-radius:3px;background:#fff;cursor:pointer;" title="Use this plasmid as the vector and remove the stretch selected on the map">Use as Vector, replace selection</button>' + h.slice(i + tag.length);
+    }
+    if (v && v.region) {                                           // the chip next to "Vector (backbone)": say it is a part of the plasmid
+      var chipTail = ' (' + v.seq.length + ' bp)</span>', ci = h.indexOf(chipTail);
+      if (ci >= 0) h = h.slice(0, ci) + ' (' + fmt(v.seq.length) + ' of ' + fmt(v.region.plasmid_length) + ' bp)</span>' + h.slice(ci + chipTail.length);
+    }
+    if (v && v.seq) {
+      var mark = 'Insert Fragments</div>', j = h.indexOf(mark), k = j >= 0 ? h.lastIndexOf('<div', j) : -1;
+      if (k >= 0) h = h.slice(0, k) + panel(v) + h.slice(k);
+    }
+    return h;
+  }
+
+  /* ---- actions ---- */
+  var timer = null;
+  function refresh() {
+    var el = document.getElementById('gbr-summary'); if (el && vec()) el.innerHTML = summary(vec());
+    try { if (typeof _seqVizForceRefresh === 'function' && document.getElementById('cl-seqviz-mount')) { _seqVizForceRefresh(); _clRenderSeqViz(); } } catch (e) { /* the map just stays as it was */ }   // redraw the map only: replacing the panel would lose the cursor
+  }
+  window._gbrApi = { full: full, apply: apply, sig: designSig, parts: designParts };
+  window._gbrMode = function (m) {
+    var v = vec(); if (!v) return; full(v); var r = v._rin, sel = selection();
+    r.mode = m;
+    if (m === 'replace' && !r.from && !r.to && sel && sameSource(v)) { r.from = String(sel.start + 1); r.to = String(sel.end); }
+    if (m === 'point' && !r.at && sel && sameSource(v)) r.at = String(sel.start);
+    apply(v).then(function () { _clRender(); }); _clRender();
+  };
+  window._gbrInput = function (field, value) {
+    var v = vec(); if (!v) return; full(v); v._rin[field] = value; v.region = null; v._rbusy = true; v._rdirty = true; v._rerr = ''; v._rmsg = '';
+    clearTimeout(timer); timer = setTimeout(function () { apply(v).then(refresh); refresh(); }, 350);
+    refresh();
+  };
+  /* Leaving a field fires `change` BEFORE the click on whatever was tapped (e.g. Design). Re-rendering the panel here would replace
+     that button between the press and the release and swallow the click, so only the summary and the map are refreshed. */
+  window._gbrCommit = function () { var v = vec(); if (!v) return; clearTimeout(timer); apply(v).then(refresh); refresh(); };
+  window._gbrUseSel = function (which) {
+    var v = vec(), s = selection(); if (!v || !s) { if (typeof toast === 'function') toast('Select a stretch on the map first', true); return; }
+    full(v); var r = v._rin;
+    if (which === 'replace') { r.mode = 'replace'; r.from = String(s.start + 1); r.to = String(s.end); }
+    else { r.mode = 'point'; r.at = String(which === 'pointStart' ? s.start : s.end); }
+    apply(v).then(function () { _clRender(); }); _clRender();
+  };
+  window._gbrPickFeature = function (i) {
+    var v = vec(); if (!v || i === '' || !v._flist || !v._flist[+i]) return; var f = v._flist[+i], r = v._rin;
+    r.mode = 'replace'; r.from = String(f.from); r.to = String(f.to); apply(v).then(function () { _clRender(); }); _clRender();
+  };
+  window._gbrPickPoint = function (val) {
+    var v = vec(); if (!v || !val || !v._flist) return; var m = String(val).split(':'), f = v._flist[+m[1]]; if (!f) return;
+    var r = v._rin; r.mode = 'point'; r.at = String(m[0] === 'b' ? f.from - 1 : f.to); apply(v).then(function () { _clRender(); }); _clRender();
+  };
+  window._gbrUseAsVecReplace = function () {
+    var s = selection(); if (!s) { if (typeof toast === 'function') toast('Select a stretch on the map first', true); return; }
+    _adGibsonUseAsVec(); var v = vec(); if (!v) return; full(v);
+    v._rin.mode = 'replace'; v._rin.from = String(s.start + 1); v._rin.to = String(s.end);
+    apply(v).then(function () { _clRender(); }); _clRender();
+  };
+
+  /* ---- never design against a missing, half-typed or out-of-date site ---- */
+  function guard(orig) {
+    return function () {
+      var self = this, args = arguments, v = vec();
+      if (v && v._rin && v._rin.mode !== 'origin') {
+        clearTimeout(timer);
+        var go = function () { if (v._rerr || !v.region) { if (typeof toast === 'function') toast(v._rerr || v._rmsg || 'Set where the insert goes first (or choose \u201cAt origin\u201d)', true); _clRender(); return; } return orig.apply(self, args); };
+        if (v._rdirty || (!v.region && !v._rerr && !v._rmsg)) return apply(v).then(go);   // typed but not worked out yet: do it now
+        if (v._rbusy && v._rp) return v._rp.then(go);                                      // already being worked out: wait for that, do not ask again
+        return go();
+      }
+      return orig.apply(self, args);
+    };
+  }
+
+  /* ---- the result ---- */
+  function resultCard(r) {
+    var g = r.vector_region, nm = g.name || 'vector', insLen = r.product_length - (g.plasmid_length - g.removed_len), shift = insLen - g.removed_len;
+    var h = '<div style="border:1px solid #d5cec0;border-left:3px solid #5b7a5e;border-radius:5px;padding:.45rem .7rem;margin-bottom:.5rem;background:#f6f9f6;font-size:.78rem;color:#4a4139;line-height:1.5;">';
+    h += '<b>Where it goes:</b> ' + (g.removed_len ? 'replaces bases ' + fmt(g.start + 1) + '\u2013' + fmt(g.end) + ' of ' + E(nm) + ' (' + fmt(g.removed_len) + ' bp) with ' + fmt(insLen) + ' bp' : 'inserted after base ' + fmt(g.start) + ' of ' + E(nm) + ' (' + fmt(insLen) + ' bp)');
+    if (g.product_numbering === 'original') h += ' \u2192 ' + fmt(r.product_length) + ' bp product, original numbering kept' + (shift ? ' (everything after the site shifts ' + (shift > 0 ? '+' : '\u2212') + fmt(Math.abs(shift)) + ' bp)' : '') + '.';
+    else h += ' \u2192 ' + fmt(r.product_length) + ' bp product, numbered from base ' + fmt(g.vector_start + 1) + ' (the region spans the origin).';
+    var nw = (g.warnings || []).length;
+    if (nw) h += ' <span style="font-size:.72rem;color:#8a6d3b;">\u26a0\ufe0f ' + nw + ' note' + (nw === 1 ? '' : 's') + ' about removed or cut features are in the panel above.</span>';
+    return h + '</div>';
+  }
+  function reusableNote() { return '<div style="font-size:.74rem;color:#6b6054;margin-bottom:.5rem;padding:.35rem .6rem;border:1px solid #e8e2d8;border-radius:5px;background:#faf8f4;">\u267b\ufe0f <b>Reusable vector:</b> its primers carry no overlap tails, so one vector PCR serves every insert. The overlaps are on the insert primers.</div>'; }
+  function tidyWarnings(ws) {                                        // the removed-region notes are already in the panel above; drop repeats
+    var seen = {}, out = [];
+    (ws || []).forEach(function (w) { if (/^The removed region (cuts through|deletes)/.test(w) || seen[w]) return; seen[w] = 1; out.push(w); });
+    return out;
+  }
+
+  /* the combinatorial design: every combination uses the same cut vector, so say where the inserts go once */
+  function comboCard(r, c) {
+    var lens = c.combinations.map(function (x) { return x.product_length; }).filter(function (n) { return n > 0; }), lo = Math.min.apply(null, lens), hi = Math.max.apply(null, lens);
+    var h = '<div style="border:1px solid #d5cec0;border-left:3px solid #5b7a5e;border-radius:5px;padding:.5rem .7rem;margin-bottom:.6rem;background:#f6f9f6;font-size:.78rem;color:#4a4139;line-height:1.5;">';
+    h += '<b>Where the inserts go in ' + E(r.name || 'the vector') + ':</b> ' + (r.removed_len ? 'every combination replaces bases ' + fmt(r.start + 1) + '\u2013' + fmt(r.end) + ' (' + fmt(r.removed_len) + ' bp)' : 'every combination is inserted after base ' + fmt(r.start)) + '.<br>';
+    h += '<span style="font-size:.72rem;color:#6b6054;">The vector is cut the same way for all ' + c.combinations.length + ' combinations (Fwd primer anneals from base ' + fmt(r.vector_start + 1) + ' \u2192, Rev up to base ' + fmt(r.vector_end) + ' \u2190); only the primer tails differ with each insert option. ' +
+      (r.wraps ? 'The region spans the origin, so products are numbered from the first kept base.' : 'Each product keeps the plasmid\u2019s own numbering') + ' (' + (lo === hi ? fmt(lo) : fmt(lo) + '\u2013' + fmt(hi)) + ' bp).</span></div>';
+    return h;
+  }
+
+  /* ---- the map: show the region ---- */
+  function mapHighlights() {
+    try {
+      var v = vec(); if (!v || !v.region || !_cl.parsed || !sameSource(v)) return [];
+      var r = v.region, L = r.plasmid_length;
+      if (!r.removed_len) { var a = Math.max(0, r.start - 1), b = Math.min(L, r.start + 1); return b > a ? [{ start: a, end: b, color: '#f1c40f' }] : []; }
+      return r.wraps ? [{ start: r.start, end: L, color: '#e74c3c' }, { start: 0, end: r.end, color: '#e74c3c' }] : [{ start: r.start, end: r.end, color: '#e74c3c' }];
+    } catch (e) { return []; }
+  }
+  function addHL(props) {
+    try {
+      var hl = mapHighlights(); if (!props || !hl.length) return props;
+      var p2 = {}; for (var k in props) p2[k] = props[k];
+      p2.highlights = (props.highlights || []).concat(hl); return p2;
+    } catch (e) { return props; }
+  }
+  function hookViewer() {
+    var sv = window.seqviz; if (!sv || sv.__gbrHooked) return;
+    try {
+      if (typeof sv.Viewer === 'function') { var o = sv.Viewer; sv.Viewer = function (el, props) { return o.call(this, el, addHL(props)); }; }
+      if (typeof sv.SeqViz === 'function' && window.React) { var O = sv.SeqViz; sv.SeqViz = function (props) { return window.React.createElement(O, addHL(props)); }; }
+      sv.__gbrHooked = true;
+    } catch (e) { /* the map just will not show the region */ }
+  }
+
+  /* ---- wire it in ---- */
+  var needs = ['_clRenderGibsonTab', '_clRenderAssemblyResult', '_adGibsonDesign', '_adGibsonDesignCombo', '_seqVizFP', '_clRenderSeqViz'];
+  var missing = needs.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length) { if (window.console) console.warn('gibson-region: not installed, missing ' + missing.join(', ')); return; }
+  var oTab = _clRenderGibsonTab;
+  _clRenderGibsonTab = function () {
+    var g = G(), saved = { r: g.result, c: g.comboResult }, note = '';
+    try {
+      var stale = (g.result || g.comboResult) && g._rsig !== undefined && g._rsig !== designSig();
+      if (stale) { note = staleNote(); g.result = null; g.comboResult = null; }
+      else if (g.useBins && g.bins && g.bins.length) g.result = null; else g.comboResult = null;       // single OR combinatorial, not both
+    } catch (e) { /* show everything */ }
+    var h; try { h = oTab.apply(this, arguments); } finally { g.result = saved.r; g.comboResult = saved.c; }
+    try { h = decorate(h); } catch (e) { if (window.console) console.warn('gibson-region:', e && e.message ? e.message : e); }
+    return h + note;
+  };
+  var oRes = _clRenderAssemblyResult;
+  _clRenderAssemblyResult = function (r, mode) {
+    var r2 = r;
+    if (mode === 'gibson' && r && r.warnings) { r2 = {}; for (var k in r) r2[k] = r[k]; r2.warnings = tidyWarnings(r.warnings); }
+    var h = oRes.call(this, r2, mode);
+    try {
+      if (mode === 'gibson' && r) {
+        var v = vec(), pieces = (r.vector_region ? resultCard(r) : '') + (v && v.no_overlap ? reusableNote() : '');
+        if (pieces) { var open = '<div style="margin-top:.8rem;">'; h = h.indexOf(open) === 0 ? open + pieces + h.slice(open.length) : pieces + h; }
+      }
+    } catch (e) { /* result still shows */ }
+    return h;
+  };
+  if (typeof window._clRenderGibsonComboResult === 'function') {
+    var oCombo = _clRenderGibsonComboResult;
+    _clRenderGibsonComboResult = function () {
+      var h = oCombo.apply(this, arguments);
+      try { var v = vec(), c = G().comboResult; if (v && v.region && c && c.combinations && c.combinations.length) h = comboCard(v.region, c) + h; } catch (e) { /* the results still show */ }
+      return h;
+    };
+  }
+  /* remember what each design was made from, at the moment it really starts (after any wait for the site to be worked out) */
+  function rec(orig) { return function () { var g = G(), parts = designParts(), r = orig.apply(this, arguments); if (g.designing) { g._rparts = parts; g._rsig = JSON.stringify(parts); } return r; }; }
+  _adGibsonDesign = guard(rec(_adGibsonDesign)); _adGibsonDesignCombo = guard(rec(_adGibsonDesignCombo));
+  if (typeof _clRenderOrderSheet === 'function') {                    // the order sheet is long and rarely needed straight away: closed until you open it
+    var oOS = _clRenderOrderSheet;
+    _clRenderOrderSheet = function (os) {
+      var h = oOS.apply(this, arguments);
+      return '<details ' + (G()._osOpen ? 'open ' : '') + 'ontoggle="_cl.ad.gibson._osOpen=this.open" style="margin-top:.5rem;"><summary style="cursor:pointer;font-size:.78rem;color:#5b7a5e;font-weight:600;padding:.4rem .1rem;">\uD83D\uDCCB Order sheet: ' + (os ? os.length : 0) + ' parts (names, types, save to library)</summary>' + h + '</details>';
+    };
+  }
+  window._adGibsonDesign = _adGibsonDesign; window._adGibsonDesignCombo = _adGibsonDesignCombo;
+  var oFP = _seqVizFP; _seqVizFP = function () { var s = oFP.apply(this, arguments), v = vec(); return s + (v && v.region ? '|gbr:' + v.region.start + '-' + v.region.end + (sameSource(v) ? 'm' : '') : ''); };
+  var oRSV = _clRenderSeqViz; _clRenderSeqViz = function () { hookViewer(); return oRSV.apply(this, arguments); };
+})();
+/* END (gibson-region) */
+
+
+/* BEGIN (kld-pin) */
+/* ── KLD: keep ONE primer fixed (kld-pin) ──────────────────────────────────────────────────────────────────────────────
+   For "one reverse, a different forward for each insert": after a KLD design press "Keep this reverse" (or forward). From then on
+   Design leaves that primer exactly as it is and redesigns only the other one for whatever insert is in the box
+   (POST /api/cloning/design-kld-fixed). A kept reverse that carries insert bases (the designer sometimes splits the insert) needs
+   new inserts to start with those bases: the page says so when it refuses. "Annealing-only reverse" designs a reverse with NO insert
+   bases, which fits every insert. Separate from the older position "Lock" buttons, which only freeze Start/End.
+   Works by wrapping _clRenderKLDResult, _clRenderKLDMode and _pdKldDesign. */
+(function () {
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function K() { return _cl.pd.kld; }
+  function strip(p) { var o = {}; for (var k in p) if (k !== 'alternatives') o[k] = p[k]; return o; }
+  function errText(e) { var m = (e && e.message) ? e.message : String(e); try { var j = JSON.parse(m); if (j && j.detail) return typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch (x) {} return m; }
+  function sideName(s) { return s === 'rev' ? 'reverse' : 'forward'; }
+  function seqHtml(p) {
+    var t = p.tail || '', f = p.full_seq || '';
+    return '<span style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.72rem;overflow-wrap:anywhere;">5\u2032-<span style="color:#8a7f72;">' + E(f.slice(0, t.length)) + '</span><b>' + E(f.slice(t.length)) + '</b>-3\u2032</span>';
+  }
+  var BTN = 'padding:.25rem .6rem;font-size:.72rem;border-radius:4px;cursor:pointer;';
+  function pinBtn(side, label, on) { return '<button type="button" onclick="_kldPin(\'' + side + '\')" style="' + BTN + 'color:' + (side === 'rev' ? '#8e44ad' : '#2980b9') + ';border:1px solid ' + (side === 'rev' ? '#8e44ad' : '#2980b9') + ';background:#fff;" title="Leave this ' + sideName(side) + ' primer exactly as it is; only the other primer is redesigned when you change the insert">\uD83D\uDCCC ' + label + '</button>'; }
+
+  window._kldPin = function (side) {
+    var k = K(), r = k.result; if (!r) return;
+    var p = _pdKldGetSelected(side); if (!p) return;
+    k.pin = { side: side, primer: strip(p), plasmid: _cl.parsed && _cl.parsed.name };
+    if (side === 'rev') k.startPos = String(r.start_used); else k.endPos = String(r.end_used);
+    k.optimize = false; k.exhaustive = false;
+    var n = side === 'rev' ? (p.tail || '').length : (p.tail || '').length;
+    if (typeof toast === 'function') toast('The ' + sideName(side) + ' primer is now fixed.' + (n ? ' It carries ' + n + ' insert bases, so new inserts must ' + (side === 'rev' ? 'start' : 'end') + ' with them.' : ' It carries no insert bases, so it fits any insert.'));
+    _clRender();
+  };
+  window._kldPlain = function (side) {                       // design an annealing-only primer on this side and keep it
+    var k = K(); if (!_cl.parsed) { if (typeof toast === 'function') toast('Load a plasmid first', true); return; }
+    k.pin = { side: side, primer: null, plasmid: _cl.parsed.name }; k.optimize = false; k.exhaustive = false; _pdKldDesign();
+  };
+  window._kldUnpin = function () { K().pin = null; _clRender(); };
+
+  /* ---- design: while a primer is fixed, only the other one is designed ---- */
+  var oDesign = _pdKldDesign;
+  _pdKldDesign = function () {
+    var k = K(), pin = k.pin;
+    if (!pin) return oDesign.apply(this, arguments);
+    if (!_cl.parsed) { if (typeof toast === 'function') toast('Load a plasmid first', true); return; }
+    if (pin.plasmid && _cl.parsed.name && pin.plasmid !== _cl.parsed.name) { if (typeof toast === 'function') toast('The fixed primer belongs to ' + pin.plasmid + ', so it was released', true); k.pin = null; _clRender(); return; }
+    var L = _cl.parsed.length, s = parseInt(k.startPos, 10), e = parseInt(k.endPos || k.startPos, 10);
+    if (isNaN(s) || s < 0 || s >= L) { toast('Enter a valid Start Position', true); return; }
+    if (isNaN(e) || e < 0 || e >= L) { toast('Enter a valid End Position', true); return; }
+    k.designing = true; k.result = null; k._lastError = null; k.selectedFwdIdx = 0; k.selectedRevIdx = 0; _clRender();
+    api('POST', '/api/cloning/design-kld-fixed', {
+      template_seq: _cl.parsed.sequence || _cl.parsed.seq, insert_seq: _clCleanSeq(k.insertSeq || ''), start_pos: s, end_pos: e,
+      fixed_side: pin.side === 'rev' ? 'reverse' : 'forward', fixed_primer: pin.primer,
+      annealing_tm_target: parseInt(k.tmTarget, 10) || 62, max_primer_length: parseInt(k.maxLen, 10) || 60, mg_conc: parseFloat(k.mgConc) || 1.5, criteria: _pdCriteriaPayload()
+    }).then(function (data) {
+      k.designing = false; k.result = data;
+      if (!pin.primer) { pin.primer = strip(pin.side === 'rev' ? data.reverse : data.forward); if (pin.side === 'rev') k.startPos = String(data.start_used); else k.endPos = String(data.end_used); }
+      _clRender(); setTimeout(function () { _clRenderSeqViz(); }, 50);
+    }).catch(function (err) {
+      k.designing = false; k._lastError = errText(err); if (typeof toast === 'function') toast(k._lastError, true); _clRender();
+    });
+  };
+  window._pdKldDesign = _pdKldDesign;
+
+  /* ---- what you see ---- */
+  var oRes = _clRenderKLDResult;
+  _clRenderKLDResult = function (r) {
+    var h = oRes.apply(this, arguments);
+    try {
+      var k = K(), row = '<div style="display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;margin:0 0 .6rem;padding:.4rem .6rem;border:1px solid #d5cec0;border-radius:5px;background:#faf8f4;font-size:.74rem;color:#4a4139;">';
+      if (r && r.pinned) {
+        row += '<span>\uD83D\uDCCC The <b>' + sideName(k.pin ? k.pin.side : (r.pinned === 'reverse' ? 'rev' : 'fwd')) + '</b> primer is fixed and unchanged. Change the insert and press Design: only the other primer is redesigned.</span>' +
+          '<button type="button" onclick="_kldUnpin()" style="' + BTN + 'color:#c0392b;border:1px solid #e8b4b0;background:#fff;">Release it</button>';
+      } else if (r && r.forward && r.reverse) {
+        var f = _pdKldGetSelected('fwd') || r.forward, v = _pdKldGetSelected('rev') || r.reverse, nR = (v.tail || '').length, nF = (f.tail || '').length;
+        row += '<span><b>Different inserts, same primer?</b> Keep one primer fixed and only the other is redesigned for each new insert.</span>' + pinBtn('rev', 'Keep this reverse') + pinBtn('fwd', 'Keep this forward') +
+          '<span style="flex-basis:100%;font-size:.68rem;color:#8a7f72;">This reverse ' + (nR ? 'carries ' + nR + ' insert bases, so new inserts must start with them.' : 'carries no insert bases: it fits any insert.') + ' This forward ' + (nF ? 'carries ' + nF + ' insert bases (the end of the insert).' : 'carries no insert bases.') + '</span>';
+      } else row = '';
+      if (row) h = row + '</div>' + h;
+    } catch (e) { /* the result still shows */ }
+    return h;
+  };
+  var oMode = _clRenderKLDMode;
+  _clRenderKLDMode = function () {
+    var h = oMode.apply(this, arguments);
+    try {
+      var k = K(), box = '';
+      if (k.pin) {
+        var p = k.pin.primer, nm = sideName(k.pin.side);
+        box = '<div style="margin:0 0 .6rem;padding:.45rem .65rem;border:1px solid ' + (k.pin.side === 'rev' ? '#8e44ad' : '#2980b9') + ';border-radius:5px;background:#faf8f4;font-size:.76rem;color:#4a4139;">' +
+          '<div style="display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;"><b>\uD83D\uDCCC Fixed ' + nm + ' primer</b>' + (p ? '' : '<span style="color:#8a7f72;">(an annealing-only one will be designed with the next Design)</span>') +
+          '<button type="button" onclick="_kldUnpin()" style="' + BTN + 'margin-left:auto;color:#c0392b;border:1px solid #e8b4b0;background:#fff;">Release</button></div>' +
+          (p ? '<div style="margin-top:.25rem;">' + seqHtml(p) + ' <span style="color:#8a7f72;font-size:.7rem;">(' + (p.full_seq || '').length + ' nt' + ((p.tail || '').length ? ', carries ' + p.tail.length + ' insert bases' : ', annealing only') + ')</span></div>' : '') +
+          '<div style="margin-top:.2rem;font-size:.7rem;color:#8a7f72;">Type a new insert and press Design: only the ' + (k.pin.side === 'rev' ? 'forward' : 'reverse') + ' primer is redesigned. ' + (k.pin.side === 'rev' ? 'Start' : 'End') + ' stays at the fixed primer\u2019s position.</div></div>';
+      } else {
+        box = '<div style="display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;margin:0 0 .6rem;font-size:.72rem;color:#8a7f72;">Reuse a primer across inserts: ' +
+          '<button type="button" onclick="_kldPlain(\'rev\')" style="' + BTN + 'color:#8e44ad;border:1px solid #8e44ad;background:#fff;" title="Design a reverse that carries no insert bases and keep it: every insert then goes on its own forward primer">\uD83D\uDCCC Annealing-only reverse</button>' +
+          '<button type="button" onclick="_kldPlain(\'fwd\')" style="' + BTN + 'color:#2980b9;border:1px solid #2980b9;background:#fff;" title="Design a forward that carries no insert bases and keep it: every insert then goes on its own reverse primer">\uD83D\uDCCC Annealing-only forward</button></div>';
+      }
+      var i = h.indexOf('</p>'); h = i >= 0 ? h.slice(0, i + 4) + box + h.slice(i + 4) : box + h;
+    } catch (e) { /* the panel still shows */ }
+    return h;
+  };
+})();
+/* END (kld-pin) */
+
+
+/* BEGIN (gibson-tools) */
+/* ── Gibson: run an assembly check, and keep designs (gibson-tools) ────────────────────────────────────────────────────
+   * "Run assembly check" under a design: runs the designed primers on the templates in silico (PCR), assembles the products with the
+     app's Gibson simulator and says whether they join into exactly the designed product, with the overlap at each junction.
+     (POST /api/cloning/gibson-check; nothing is stored.)
+   * "Save design": keeps the whole design (vector, insertion site, inserts, settings and the result) on the server, so you can close
+     the tab, come back on another device, load it and run the check again. Saved designs are listed above the vector.
+   * An unsaved draft is also kept in this browser; if you reopen the page with nothing set up you are offered to restore it.
+   Works by wrapping _clRenderGibsonTab and _clRenderAssemblyResult. */
+(function () {
+  var DRAFT = 'labnotes_gibson_draft';
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function fmt(n) { return Number(n).toLocaleString(); }
+  function G() { return _cl.ad.gibson; }
+  function GT() { var g = G(); if (!g._gt) g._gt = { name: '', id: null, list: null, open: false, msg: '' }; return g._gt; }
+  function errText(e) { var m = (e && e.message) ? e.message : String(e); try { var j = JSON.parse(m); if (j && j.detail) return typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch (x) {} return m; }
+  function toast2(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  function api2() { return window._gbrApi || null; }
+  function isStale() { var g = G(), a = api2(); return !!(a && (g.result || g.comboResult) && g._rsig !== undefined && g._rsig !== a.sig()); }
+  function slimAnn(list) { return (list || []).map(function (a) { var o = { name: a.name, start: a.start, end: a.end, direction: a.direction, color: a.color, type: a.type }; if (a.parts && a.parts.length > 1) o.parts = a.parts; return o; }); }
+  function fragSnap(f) { return { name: f.name, seq: f.seq, annotations: slimAnn(f.annotations), no_overlap: !!f.no_overlap, remove_stop: !!f.remove_stop, remove_start: !!f.remove_start, gblock: !!f.gblock }; }
+  function slimResult(r) {                                           // keep it saveable: a few alternatives per primer are enough
+    var c = JSON.parse(JSON.stringify(r));
+    (c.primers || []).forEach(function (p) { if (p && p.alternatives) p.alternatives = p.alternatives.slice(0, 6); });
+    (c.junctions || []).forEach(function (j) { ['fwd_primer', 'rev_primer'].forEach(function (k) { if (j[k] && j[k].alternatives) j[k].alternatives = j[k].alternatives.slice(0, 6); }); });
+    return c;
+  }
+
+  function styles() {
+    if (document.getElementById('gt-styles')) return;
+    var st = document.createElement('style'); st.id = 'gt-styles';
+    st.textContent = '@media (max-width:640px){.gt-b{min-height:34px}#gt-name{min-height:34px;font-size:16px}}';
+    document.head.appendChild(st);
+  }
+
+  /* ---- snapshot / restore ---- */
+  function snapshot(withResult) {
+    var g = G(), v = g.vector, s = { v: 1, vector: null, fragments: (g.fragments || []).map(fragSnap), useBins: !!g.useBins, overlapLen: g.overlapLen, tmTarget: g.tmTarget,
+      bins: (g.bins || []).map(function (b) { return { name: b.name, fragments: (b.fragments || []).map(fragSnap) }; }) };
+    if (v) {
+      var f = v._full || { seq: v.seq, annotations: v.annotations || [], circular: true };
+      s.vector = { name: v.name, sourceId: v._sourceId || null, no_overlap: !!v.no_overlap, full: { seq: f.seq, annotations: slimAnn(f.annotations), circular: f.circular !== false }, rin: v._rin ? { mode: v._rin.mode, from: v._rin.from, to: v._rin.to, at: v._rin.at } : null };
+    }
+    if (withResult && !isStale()) { if (g.result) { s.result = slimResult(g.result); s.sig = g._rsig; } if (g.comboResult) { s.comboResult = slimResult(g.comboResult); s.sig = g._rsig; } }
+    return s;
+  }
+  function isEmpty() { var g = G(); return !g.vector && !(g.fragments || []).length && !(g.bins || []).length; }
+  async function restore(s) {
+    var g = G(), a = api2();
+    g.result = null; g.comboResult = null; g.orderSheet = null; g._check = null; g._rsig = undefined; g._rparts = undefined;
+    g.fragments = (s.fragments || []).map(function (f) { return JSON.parse(JSON.stringify(f)); });
+    g.useBins = !!s.useBins; g.bins = (s.bins || []).map(function (b) { return JSON.parse(JSON.stringify(b)); });
+    if (s.overlapLen) g.overlapLen = s.overlapLen; if (s.tmTarget) g.tmTarget = s.tmTarget;
+    g.vector = null;
+    if (s.vector) {
+      var sv = s.vector; g.vector = { name: sv.name, seq: sv.full.seq, annotations: JSON.parse(JSON.stringify(sv.full.annotations || [])), _sourceId: sv.sourceId, no_overlap: !!sv.no_overlap };
+      if (a) { a.full(g.vector); if (g.vector._full) g.vector._full.circular = sv.full.circular !== false; if (sv.rin && sv.rin.mode && sv.rin.mode !== 'origin') { g.vector._rin = sv.rin; try { await a.apply(g.vector); } catch (e) { /* shows its own message */ } } }
+    }
+    if (a && s.sig && (s.result || s.comboResult) && a.sig() === s.sig) {            // the result still belongs to exactly this setup
+      g.result = s.result || null; g.comboResult = s.comboResult || null; g._rsig = s.sig; g._rparts = JSON.parse(s.sig);
+    }
+    _clRender();
+  }
+
+  /* ---- a draft in this browser ---- */
+  var dTimer = null;
+  function saveDraft() {
+    try {
+      if (isEmpty()) return;
+      localStorage.setItem(DRAFT, JSON.stringify({ at: Date.now(), snap: snapshot(true) }));
+    } catch (e) { /* storage full or blocked: the saved designs still work */ }
+  }
+  function scheduleDraft() { clearTimeout(dTimer); dTimer = setTimeout(saveDraft, 600); }
+  function readDraft() { try { var d = JSON.parse(localStorage.getItem(DRAFT) || 'null'); return d && d.snap ? d : null; } catch (e) { return null; } }
+  window._gtRestoreDraft = function () { var d = readDraft(); if (d) restore(d.snap); };
+  window._gtDiscardDraft = function () { try { localStorage.removeItem(DRAFT); } catch (e) {} _clRender(); };
+
+  /* ---- saved designs ---- */
+  function when(s) { return s ? String(s).slice(0, 16).replace('T', ' ') : ''; }
+  async function refreshList() { try { GT().list = (await api('GET', '/api/cloning/gibson-designs')).designs || []; } catch (e) { GT().list = []; GT().msg = errText(e); } }
+  window._gtSet = function (k, v) { GT()[k] = v; };
+  window._gtToggle = async function () { var t = GT(); t.open = !t.open; if (t.open) { t.msg = ''; await refreshList(); } _clRender(); };
+  window._gtSave = async function () {
+    var t = GT(), g = G(), v = g.vector;
+    if (isEmpty()) { toast2('Nothing to save yet: set a vector and add an insert', true); return; }
+    var name = (t.name || '').trim() || (((v && v.name) || 'design') + ' + ' + ((g.fragments || []).map(function (f) { return f.name; }).slice(0, 2).join(', ') || 'inserts'));
+    var body = { name: name, data: snapshot(true) }; if (t.id && t.loadedName === name) body.id = t.id;
+    try { var r = await api('POST', '/api/cloning/gibson-designs', body); t.id = r.id; t.name = name; t.loadedName = name; t.msg = 'Saved \u201c' + name + '\u201d.'; toast2('Saved \u201c' + name + '\u201d'); await refreshList(); }
+    catch (e) { t.msg = errText(e); toast2(t.msg, true); }
+    _clRender();
+  };
+  window._gtLoad = async function (id, thenCheck) {
+    var t = GT();
+    try { var d = await api('GET', '/api/cloning/gibson-designs/' + id); await restore(d.data); var t2 = GT(); t2.id = d.id; t2.name = d.name; t2.loadedName = d.name; t2.open = false; t2.msg = 'Loaded \u201c' + d.name + '\u201d.'; _clRender(); if (thenCheck) { if (G().result) window._gtCheck(); else toast2('This design was saved without a result: press Design Gibson Assembly first', true); } }
+    catch (e) { t.msg = errText(e); toast2(t.msg, true); _clRender(); }
+  };
+  window._gtDelete = async function (id, name) {
+    if (!confirm('Delete the saved design \u201c' + name + '\u201d?')) return;
+    try { await api('DELETE', '/api/cloning/gibson-designs/' + id); if (GT().id === id) GT().id = null; await refreshList(); } catch (e) { GT().msg = errText(e); }
+    _clRender();
+  };
+  function bar() {
+    styles(); var t = GT(), n = t.list ? t.list.length : null, d = isEmpty() ? readDraft() : null, h = '';
+    if (d) {
+      var s = d.snap, nm = (s.vector && s.vector.name) || 'design', ni = (s.fragments || []).length + (s.useBins ? (s.bins || []).length : 0);
+      h += '<div style="display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin:0 0 .5rem;padding:.45rem .65rem;border:1px solid #d5cec0;border-radius:5px;background:#fffbea;font-size:.76rem;color:#4a4139;">\u21ba Your last design (' + E(nm) + ', ' + ni + ' insert' + (ni === 1 ? '' : 's') + (s.result ? ', with its result' : '') + ', ' + E(new Date(d.at).toLocaleString()) + ') was kept in this browser.' +
+        '<button type="button" class="gt-b" onclick="_gtRestoreDraft()" style="padding:.25rem .6rem;font-size:.72rem;font-weight:600;color:#fff;background:#5b7a5e;border:none;border-radius:4px;cursor:pointer;">Restore it</button>' +
+        '<button type="button" class="gt-b" onclick="_gtDiscardDraft()" style="padding:.25rem .6rem;font-size:.72rem;color:#8a7f72;border:1px solid #d5cec0;border-radius:4px;background:#fff;cursor:pointer;">Discard</button></div>';
+    }
+    h += '<div id="gt-bar" style="margin:0 0 .6rem;border:1px solid #d5cec0;border-radius:5px;padding:.4rem .65rem;background:#faf8f4;"><div style="display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;font-size:.76rem;color:#4a4139;">' +
+      '<span style="font-size:.68rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600;">\uD83D\uDCBE Designs</span>' +
+      '<input id="gt-name" type="text" value="' + E(t.name) + '" placeholder="name this design" oninput="_gtSet(\'name\',this.value)" onkeydown="if(event.key===\'Enter\'){_gtSave();}" style="flex:1 1 150px;min-width:0;padding:.25rem .4rem;border:1px solid #d5cec0;border-radius:3px;font-size:.78rem;box-sizing:border-box;">' +
+      '<button type="button" class="gt-b" onclick="_gtSave()" style="padding:.25rem .65rem;font-size:.72rem;font-weight:600;color:#fff;background:#5b7a5e;border:none;border-radius:4px;cursor:pointer;">' + (t.id && t.loadedName === (t.name || '').trim() ? 'Update' : 'Save') + '</button>' +
+      '<button type="button" class="gt-b" onclick="_gtToggle()" style="padding:.25rem .65rem;font-size:.72rem;color:#4682B4;border:1px solid #4682B4;border-radius:4px;background:#fff;cursor:pointer;">Saved' + (n != null ? ' (' + n + ')' : '') + (t.open ? ' \u25b2' : ' \u25bc') + '</button></div>';
+    if (t.msg) h += '<div style="font-size:.72rem;color:#6b6054;margin-top:.3rem;">' + E(t.msg) + '</div>';
+    if (t.open) {
+      h += '<div style="margin-top:.4rem;">';
+      if (!t.list || !t.list.length) h += '<div style="font-size:.74rem;color:#8a7f72;padding:.3rem 0;">No saved designs yet. Set one up, give it a name and press Save.</div>';
+      else t.list.forEach(function (d) {
+        var sm = d.summary || {}, line = (sm.vector ? E(sm.vector) : '') + (sm.inserts && sm.inserts.length ? ' + ' + sm.inserts.map(E).join(', ') : '') + (sm.bin_options ? ' + ' + sm.bin_options + ' bin options' : '') + (sm.product_length ? ' \u00b7 ' + fmt(sm.product_length) + ' bp' : '') + ' \u00b7 ' + E(when(d.updated));
+        h += '<div style="display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;padding:.35rem 0;border-top:1px solid #ece6db;"><span style="flex:1 1 180px;min-width:0;overflow-wrap:anywhere;font-size:.76rem;"><b>' + E(d.name) + '</b><br><span style="font-size:.7rem;color:#8a7f72;">' + line + '</span></span>' +
+          '<button type="button" class="gt-b" onclick="_gtLoad(' + d.id + ')" style="padding:.22rem .55rem;font-size:.7rem;color:#5b7a5e;border:1px solid #5b7a5e;border-radius:4px;background:#fff;cursor:pointer;">Load</button>' +
+          (sm.has_result ? '<button type="button" class="gt-b" onclick="_gtLoad(' + d.id + ',true)" style="padding:.22rem .55rem;font-size:.7rem;color:#8E44AD;border:1px solid #8E44AD;border-radius:4px;background:#fff;cursor:pointer;" title="Load it and run the assembly check">\u25b6 Check</button>' : '') +
+          '<button type="button" class="gt-b" onclick="_gtDelete(' + d.id + ',' + E(JSON.stringify(d.name)).replace(/'/g, '&#39;') + ')" style="padding:.22rem .45rem;font-size:.7rem;color:#c0392b;border:1px solid #e8b4b0;border-radius:4px;background:#fff;cursor:pointer;" aria-label="Delete">\u2715</button></div>';
+      });
+      h += '</div>';
+    }
+    return h + '</div>';
+  }
+
+  /* ---- the assembly check ---- */
+  function buildCheck() {
+    var g = G(), r = g.result, v = g.vector; if (!r || !v) return null;
+    var pm = {}, ef = {}; (r.primers || []).forEach(function (p) { if (p) pm[p.name] = p; }); (r.extended_fragments || []).forEach(function (e) { ef[e.name] = e; });
+    function need(n) { var f = pm[n + '_Fwd'], rv = pm[n + '_Rev']; if (!f || !rv) throw new Error('The primers for ' + n + ' are not in this result'); return { fwd: f.full_seq, rev: rv.full_seq }; }
+    var full = v._full || { seq: v.seq, circular: true }, frs = [], p0 = need(v.name);
+    frs.push({ name: v.name, kind: 'pcr', template_seq: full.seq, template_circular: full.circular !== false, fwd: p0.fwd, rev: p0.rev });
+    (g.fragments || []).forEach(function (f) {
+      if (ef[f.name]) frs.push({ name: f.name, kind: 'seq', seq: ef[f.name].extended_seq });
+      else { var p = need(f.name); frs.push({ name: f.name, kind: 'pcr', template_seq: f.seq, template_circular: false, fwd: p.fwd, rev: p.rev }); }
+    });
+    return { fragments: frs, expected_seq: r.product_seq, circular: true, min_overlap: 15 };
+  }
+  window._gtCheck = async function () {
+    var g = G(), body; try { body = buildCheck(); } catch (e) { g._check = { sig: g._rsig, data: { ok: false, stage: 'input', error: e.message } }; _clRender(); return; }
+    if (!body) { toast2('Design first', true); return; }
+    g._check = { sig: g._rsig, running: true }; _clRender();
+    try { var d = await api('POST', '/api/cloning/gibson-check', body); g._check = { sig: g._rsig, data: d }; }
+    catch (e) { g._check = { sig: g._rsig, data: { ok: false, stage: 'request', error: errText(e) } }; }
+    _clRender();
+  };
+  function checkCard() {
+    var g = G(), c = g._check; if (!c || c.sig !== g._rsig) return '';
+    var box = function (col, bg, inner) { return '<div style="border:1px solid ' + col + ';border-left:3px solid ' + col + ';border-radius:5px;padding:.5rem .75rem;margin-bottom:.5rem;background:' + bg + ';font-size:.78rem;color:#4a4139;line-height:1.5;">' + inner + '</div>'; };
+    if (c.running) return box('#8E44AD', '#f9f4fb', '\u23f3 Running the assembly in silico\u2026');
+    var d = c.data || {}, rows = '';
+    (d.fragments || []).forEach(function (f) { rows += '<tr><td style="padding:.1rem .6rem .1rem 0;"><b>' + E(f.name) + '</b></td><td style="padding:.1rem .6rem .1rem 0;color:#8a7f72;">' + E(f.method) + '</td><td style="padding:.1rem .6rem .1rem 0;">' + fmt(f.length) + ' bp</td><td style="color:#8a7f72;">' + (f.method === 'PCR' ? '+' + (f.fwd_tail_len || 0) + ' / +' + (f.rev_tail_len || 0) + ' nt overhang' : '') + '</td></tr>'; });
+    var jn = (d.junctions || []).map(function (j) { return '<div style="font-size:.72rem;color:#6b6054;">' + E(j.name || 'junction') + ': ' + (j.found === false ? '<b style="color:#c0392b;">no overlap found</b>' : fmt(j.overlap_len) + ' bp overlap, ' + (j.identity != null ? j.identity + '% identity' : '') + (j.tm ? ', Tm ' + j.tm + ' \u00b0C' : '')) + '</div>'; }).join('');
+    var det = (rows ? '<table style="font-size:.72rem;margin-top:.3rem;border-collapse:collapse;">' + rows + '</table>' : '') + jn + (d.notes || []).map(function (n) { return '<div style="font-size:.72rem;color:#8a6d3b;">\u26a0\ufe0f ' + E(n) + '</div>'; }).join('');
+    if (d.ok && d.matches_design) return box('#5b7a5e', '#f3f8f3', '<b style="color:#2f5236;">\u2713 Assembly check passed.</b> Run on your templates, the designed primers make fragments that assemble into a <b>' + fmt(d.product_length) + ' bp</b> circular product identical to the design.' + det);
+    if (d.ok) return box('#e67e22', '#fff8ef', '<b style="color:#a85a0c;">\u2717 It assembles, but not into the design.</b> ' + E(d.difference || '') + det);
+    return box('#c0392b', '#fdf2f1', '<b style="color:#a52a1f;">\u2717 Assembly check failed.</b> ' + E(d.error || 'Unknown problem') + det);
+  }
+  function actions() {
+    var g = G(), run = g._check && g._check.running;
+    return '<div style="display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;margin-bottom:.5rem;">' +
+      '<button type="button" class="gt-b" onclick="_gtCheck()" ' + (run ? 'disabled ' : '') + 'style="padding:.3rem .7rem;font-size:.74rem;font-weight:600;color:#fff;background:#8E44AD;border:none;border-radius:4px;cursor:pointer;" title="Run the designed primers on the templates in silico and assemble the products">\u25b6 Run assembly check</button>' +
+      '<button type="button" class="gt-b" onclick="_gtSave()" style="padding:.3rem .7rem;font-size:.74rem;color:#5b7a5e;border:1px solid #5b7a5e;border-radius:4px;background:#fff;cursor:pointer;" title="Keep this design (and its result) so you can come back to it">\uD83D\uDCBE Save design</button></div>' + checkCard();
+  }
+
+  /* ---- wire in ---- */
+  var needs = ['_clRenderGibsonTab', '_clRenderAssemblyResult'], missing = needs.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length) { if (window.console) console.warn('gibson-tools: not installed, missing ' + missing.join(', ')); return; }
+  var oTab = _clRenderGibsonTab;
+  _clRenderGibsonTab = function () {
+    var h = oTab.apply(this, arguments);
+    try { if (_cl.ad.gibsonSub !== 'run') { var i = h.indexOf('</p>'); if (i >= 0) h = h.slice(0, i + 4) + bar() + h.slice(i + 4); scheduleDraft(); } } catch (e) { if (window.console) console.warn('gibson-tools:', e && e.message ? e.message : e); }
+    return h;
+  };
+  var oRes = _clRenderAssemblyResult;
+  _clRenderAssemblyResult = function (r, mode) {
+    var h = oRes.apply(this, arguments);
+    try { if (mode === 'gibson' && r && r.primers) { var open = '<div style="margin-top:.8rem;">'; var a = actions(); h = h.indexOf(open) === 0 ? open + a + h.slice(open.length) : a + h; } } catch (e) { /* result still shows */ }
+    return h;
+  };
+  window.addEventListener('pagehide', saveDraft);
+  window._gtApi = { snapshot: snapshot, restore: restore };          // used by the assembly history to reopen a Gibson design exactly
+})();
+/* END (gibson-tools) */
+
+
+/* BEGIN (assembly-log) */
+/* ── Assembly history + "choose which parts go where" (assembly-log) ──────────────────────────────────────────────────────
+   * History: every design made in the Assembly Designer (Gibson, Golden Gate, Digest-Ligate, and the two Run simulators) is recorded
+     automatically. A "History" bar at the top of the designer lists them; Reopen puts the design back exactly as it was, "Parts" sends its
+     primers / gBlocks on without reopening it.
+   * Choose parts: next to the existing Save buttons (every assembly mode and the primer panels) a "Choose parts" step lets you decide,
+     part by part, what goes in the real DNA lists ("Library"), what is kept as "Pending" (designed but not ordered yet, e.g. until the
+     critical one is tested) and what is skipped. Pending parts live in the DNA manager's new Pending tab.
+   Works by wrapping _clRender (to notice a new result), _clRenderAssemblyPanel and _clRenderSaveBtn. */
+(function () {
+  var MODES = {
+    'gibson': { icon: '\uD83E\uDDE9', label: 'Gibson', fam: 'gibson' }, 'run-gibson': { icon: '\u25B6\uFE0F', label: 'Run Gibson', fam: 'gibson' },
+    'goldengate': { icon: '\u2728', label: 'Golden Gate', fam: 'goldengate' }, 'run-gg': { icon: '\u25B6\uFE0F', label: 'Run Golden Gate', fam: 'goldengate' },
+    'digestligate': { icon: '\u2702\uFE0F', label: 'Digest-Ligate', fam: 'digestligate' }
+  };
+  var seen = {}, HIDS = {}, TITLES = {}, TOK = {}, tokN = 0, CTX = null, H = { open: false, all: false, list: null, loading: false, msg: '' }, CH = null;
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function fmt(n) { return Number(n).toLocaleString(); }
+  function errText(e) { var m = (e && e.message) ? e.message : String(e); try { var j = JSON.parse(m); if (j && j.detail) return typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch (x) {} return m; }
+  function toast2(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  function san(n) { return String(n || '').trim().replace(/\s+/g, '_'); }
+  function when(s) { s = String(s || ''); return s.length >= 16 ? s.slice(5, 16).replace('-', '/') : s; }
+  function styles() {
+    if (document.getElementById('al-styles')) return;
+    var st = document.createElement('style'); st.id = 'al-styles';
+    st.textContent = '.al-ov{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(40,34,28,.45);z-index:4000;display:flex;align-items:center;justify-content:center;padding:12px}' +
+      '.al-box{background:#faf8f4;border:1px solid #d5cec0;border-radius:10px;width:min(820px,100%);max-height:92vh;overflow:auto;padding:14px 16px;box-sizing:border-box;color:#4a4139}' +
+      '.al-part{display:flex;gap:.45rem;align-items:center;flex-wrap:wrap;padding:.45rem 0;border-top:1px solid #ece6db}.al-part input[type=text]{min-width:0}' +
+      '.al-b{font-family:inherit}.al-sel{padding:.25rem .3rem;border:1px solid #d5cec0;border-radius:3px;font-size:.76rem;background:#fff}' +
+      '@media (max-width:640px){.al-ov{padding:0}.al-box{width:100%;height:100%;max-height:100%;border-radius:0;border:0;padding:12px}.al-b,.al-sel{min-height:34px}.al-part input[type=text],#al-proj{min-height:34px;font-size:16px}}';
+    document.head.appendChild(st);
+  }
+
+  /* ---- what a result contains ---- */
+  function partsOf(mode, res) {
+    var out = [], dup = {};
+    function add(name, seq, kind) { if (!seq) return; seq = String(seq).replace(/\s+/g, ''); var k = kind + ':' + seq.toUpperCase(); if (dup[k]) return; dup[k] = 1; out.push({ name: name || kind, seq: seq, kind: kind }); }
+    if (!res) return out;
+    (res.primers || []).forEach(function (p) { if (p) add(p.name, p.full_seq, 'primer'); });
+    (res.extended_fragments || []).forEach(function (e) { if (e) add((e.name || 'fragment') + '_gBlock', e.extended_seq, 'gblock'); });
+    (res.parts_list || []).forEach(function (p) { if (p) add(p.name, p.seq, p.type === 'gblock' ? 'gblock' : 'primer'); });
+    return out;
+  }
+  function resultOf(m) {
+    var ad = _cl.ad;
+    if (m === 'gibson') return ad.gibson.designing ? null : (ad.gibson.result || ad.gibson.comboResult);
+    if (m === 'goldengate') return ad.goldengate.designing ? null : ad.goldengate.result;
+    if (m === 'digestligate') return ad.digestligate.designing ? null : ad.digestligate.result;
+    if (m === 'run-gibson') return ad.runGibson.running ? null : ad.runGibson.result;
+    if (m === 'run-gg') return ad.runGG.running ? null : ad.runGG.result;
+    return null;
+  }
+  function names(list, n) { var a = (list || []).map(function (f) { return f.name; }).filter(Boolean); return a.slice(0, n || 3).join(', ') + (a.length > (n || 3) ? '\u2026' : ''); }
+  function titleOf(m) {
+    var ad = _cl.ad, g = ad.gibson, gg = ad.goldengate, dl = ad.digestligate;
+    if (m === 'gibson') {
+      var ins = g.useBins && g.bins && g.bins.length ? g.bins.map(function (b) { return b.name; }).join(' | ') : names(g.fragments);
+      var site = g.vector && g.vector.region ? ' @ ' + fmt(g.vector.region.start + 1) + (g.vector.region.removed_len ? '\u2013' + fmt(g.vector.region.end) : '') : '';
+      return ((g.vector ? g.vector.name : '') + (ins ? ' + ' + ins : '') + site).trim() || 'Gibson design';
+    }
+    if (m === 'goldengate') return (gg.enzyme || 'GG') + ': ' + ((gg.vector ? gg.vector.name + ' + ' : '') + (gg.bins || []).map(function (b) { return b.name; }).join(' | '));
+    if (m === 'digestligate') return (dl.enzyme1 || '') + (dl.enzyme2 ? '+' + dl.enzyme2 : '') + ': ' + (dl.vectorName || 'vector') + ' + ' + (dl.insertName || 'insert');
+    if (m === 'run-gibson') return 'Run: ' + (names(ad.runGibson.fragments, 4) || 'fragments');
+    if (m === 'run-gg') return 'Run (' + (ad.runGG.enzyme || 'GG') + '): ' + (names(ad.runGG.fragments, 4) || 'fragments');
+    return m;
+  }
+  function slim(r) {
+    var c = JSON.parse(JSON.stringify(r));
+    (c.primers || []).forEach(function (p) { if (p && p.alternatives) p.alternatives = p.alternatives.slice(0, 6); });
+    (c.junctions || []).forEach(function (j) { ['fwd_primer', 'rev_primer'].forEach(function (k) { if (j[k] && j[k].alternatives) j[k].alternatives = j[k].alternatives.slice(0, 6); }); });
+    return c;
+  }
+  function copyState(o) { var skip = { designing: 1, running: 1, _libPicker: 1, orderSheet: 1, _gt: 1, _check: 1 }; var c = JSON.parse(JSON.stringify(o, function (k, v) { return skip[k] ? undefined : v; })); if (c.result) c.result = slim(c.result); if (c.comboResult) c.comboResult = slim(c.comboResult); return c; }
+  function snapshotState(m) {
+    var ad = _cl.ad;
+    if (m === 'gibson' && window._gtApi) return { kind: 'gt', snap: window._gtApi.snapshot(true) };
+    var key = { gibson: 'gibson', goldengate: 'goldengate', digestligate: 'digestligate', 'run-gibson': 'runGibson', 'run-gg': 'runGG' }[m];
+    return { kind: 'copy', state: copyState(ad[key]) };
+  }
+
+  /* ---- recording ---- */
+  async function record(m, res) {
+    try {
+      var title = titleOf(m), parts = partsOf(m, res);
+      var key = [m, title, res.product_length || res.num_combinations || 0, parts.map(function (p) { return p.seq.slice(0, 14) + p.seq.length; }).join(',')].join('|');
+      var r = await api('POST', '/api/assembly-history', { mode: m, title: title, summary: { product_length: res.product_length || null, combos: res.num_combinations || null, parts: parts.length }, data: snapshotState(m), dedupe_key: key });
+      HIDS[m] = r.id; TITLES[m] = title; if (H.list) { H.list = null; loadHistory(); }
+    } catch (e) { /* the history is a convenience: it must never get in the way of a design */ }
+  }
+  function scan() { Object.keys(MODES).forEach(function (m) { var res = resultOf(m); if (res && seen[m] !== res) { seen[m] = res; record(m, res); } else if (!res) seen[m] = null; }); }
+  async function loadHistory() {
+    if (H.loading) return; H.loading = true;
+    try { H.list = (await api('GET', '/api/assembly-history')).items || []; } catch (e) { H.list = []; H.msg = errText(e); }
+    H.loading = false; _clRender();
+  }
+
+  /* ---- the History bar ---- */
+  function family() { var ad = _cl.ad; return ad.mode === 'gibson' ? ['gibson', 'run-gibson'] : (ad.mode === 'goldengate' ? ['goldengate', 'run-gg'] : [ad.mode]); }
+  function histBar() {
+    styles();
+    var fam = family(), list = H.list, shown = list ? (H.all ? list : list.filter(function (x) { return fam.indexOf(x.mode) >= 0; })) : [], n = list ? shown.length : null;
+    var h = '<div id="al-hbar" style="margin:0 0 .6rem;border:1px solid #d5cec0;border-radius:5px;padding:.35rem .65rem;background:#faf8f4;"><div style="display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;font-size:.76rem;color:#4a4139;">' +
+      '<span style="font-size:.68rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600;">\uD83D\uDD58 History</span>' +
+      '<button type="button" class="al-b" onclick="_alHistToggle()" style="padding:.22rem .6rem;font-size:.72rem;color:#4682B4;border:1px solid #4682B4;border-radius:4px;background:#fff;cursor:pointer;">' + (n != null ? n + ' design' + (n === 1 ? '' : 's') : 'Show') + (H.open ? ' \u25B2' : ' \u25BC') + '</button>';
+    if (H.open) h += '<label style="font-size:.72rem;color:#6b6054;display:flex;align-items:center;gap:.25rem;"><input type="checkbox" ' + (H.all ? 'checked' : '') + ' onchange="_alHistAll(this.checked)"> all modes</label>';
+    h += '</div>';
+    if (H.msg) h += '<div style="font-size:.72rem;color:#c0392b;margin-top:.25rem;">' + E(H.msg) + '</div>';
+    if (H.open) {
+      if (!shown.length) h += '<div style="font-size:.74rem;color:#8a7f72;padding:.4rem 0;">Nothing here yet. Every design you make in the Assembly Designer is kept automatically.</div>';
+      else shown.slice(0, 40).forEach(function (x) {
+        var md = MODES[x.mode] || { icon: '', label: x.mode }, sm = x.summary || {};
+        h += '<div class="al-part" style="justify-content:space-between;"><span style="flex:1 1 190px;min-width:0;overflow-wrap:anywhere;font-size:.76rem;"><span title="' + E(md.label) + '">' + md.icon + '</span> <b>' + E(x.title) + '</b><br><span style="font-size:.7rem;color:#8a7f72;">' + E(md.label) + (sm.product_length ? ' \u00B7 ' + fmt(sm.product_length) + ' bp' : '') + (sm.combos ? ' \u00B7 ' + sm.combos + ' combinations' : '') + (sm.parts ? ' \u00B7 ' + sm.parts + ' parts' : '') + ' \u00B7 ' + E(when(x.created)) + '</span></span>' +
+          '<button type="button" class="al-b" onclick="_alReopen(' + x.id + ')" style="padding:.22rem .55rem;font-size:.7rem;color:#5b7a5e;border:1px solid #5b7a5e;border-radius:4px;background:#fff;cursor:pointer;">Reopen</button>' +
+          (sm.parts ? '<button type="button" class="al-b" onclick="_alChooseHistory(' + x.id + ')" style="padding:.22rem .55rem;font-size:.7rem;color:#8E44AD;border:1px solid #8E44AD;border-radius:4px;background:#fff;cursor:pointer;" title="Send this design\u2019s primers and gBlocks to the library or Pending">Parts\u2026</button>' : '') +
+          '<button type="button" class="al-b" onclick="_alHistDelete(' + x.id + ')" style="padding:.22rem .45rem;font-size:.7rem;color:#c0392b;border:1px solid #e8b4b0;border-radius:4px;background:#fff;cursor:pointer;" aria-label="Delete">\u2715</button></div>';
+      });
+      if (shown.length > 40) h += '<div style="font-size:.7rem;color:#8a7f72;">Showing the newest 40 of ' + shown.length + '.</div>';
+    }
+    return h + '</div>';
+  }
+  window._alHistToggle = function () { H.open = !H.open; if (H.open && !H.list) loadHistory(); else _clRender(); };
+  window._alHistAll = function (v) { H.all = !!v; _clRender(); };
+  window._alHistDelete = async function (id) { if (!confirm('Remove this design from the history? (Parts already sent to the library or Pending stay there.)')) return; try { await api('DELETE', '/api/assembly-history/' + id); H.list = null; await loadHistory(); } catch (e) { H.msg = errText(e); _clRender(); } };
+  function replaceState(target, src) { Object.keys(target).forEach(function (k) { delete target[k]; }); Object.keys(src).forEach(function (k) { target[k] = JSON.parse(JSON.stringify(src[k])); }); }
+  window._alReopen = async function (id) {
+    try {
+      var e = await api('GET', '/api/assembly-history/' + id), ad = _cl.ad, d = e.data, m = e.mode;
+      ad.expanded = true;
+      if (m === 'gibson') { ad.mode = 'gibson'; ad.gibsonSub = 'design'; if (d.kind === 'gt' && window._gtApi) await window._gtApi.restore(d.snap); else { replaceState(ad.gibson, d.state); } }
+      else if (m === 'goldengate') { ad.mode = 'goldengate'; ad.ggSub = 'design'; replaceState(ad.goldengate, d.state); ad.goldengate.designing = false; }
+      else if (m === 'digestligate') { ad.mode = 'digestligate'; replaceState(ad.digestligate, d.state); ad.digestligate.designing = false; }
+      else if (m === 'run-gibson') { ad.mode = 'gibson'; ad.gibsonSub = 'run'; replaceState(ad.runGibson, d.state); ad.runGibson.running = false; }
+      else if (m === 'run-gg') { ad.mode = 'goldengate'; ad.ggSub = 'run'; replaceState(ad.runGG, d.state); ad.runGG.running = false; }
+      seen[m] = resultOf(m); HIDS[m] = e.id; TITLES[m] = e.title; H.msg = ''; toast2('Reopened \u201c' + e.title + '\u201d'); _clRender();
+    } catch (x) { H.msg = errText(x); toast2(H.msg, true); _clRender(); }
+  };
+
+
+  /* ---- the DNA log: every save is also written, with an explanation, into the DNA tab of today's Workflow ---- */
+  function localDate() { try { return typeof todayLocal === 'function' ? todayLocal() : new Date().toISOString().slice(0, 10); } catch (e) { return new Date().toISOString().slice(0, 10); } }
+  function hhmm() { var d = new Date(); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); }
+  function ctxLine() { var q = _cl.parsed; return q && q.name ? 'Open sequence when saved: ' + q.name + (q.length ? ' (' + fmt(q.length) + ' bp)' : '') : ''; }
+  function explainFor(mode) {
+    var L = [];
+    try {
+      var ad = _cl.ad, g = ad.gibson;
+      if (mode === 'gibson') {
+        var r = g.useBins && g.comboResult ? g.comboResult : g.result;
+        if (g.vector && g.vector.name) L.push('Vector: ' + g.vector.name + (g.vector.region ? ' (insertion site at base ' + fmt(g.vector.region.start + 1) + ')' : '') + '.');
+        var fr = (g.fragments || []).map(function (f) { return f.name; }).filter(Boolean); if (fr.length) L.push('Fragments: ' + fr.join(', ') + '.');
+        if (r && r.product_length) L.push('Designed product: ' + fmt(r.product_length) + ' bp.');
+      } else if (mode === 'goldengate' || mode === 'digestligate') {
+        var rr = ad[mode] && ad[mode].result; if (rr && rr.product_length) L.push('Designed product: ' + fmt(rr.product_length) + ' bp.');
+      }
+    } catch (e) { /* the entry just has less detail */ }
+    return L;
+  }
+
+  /* ---- the ONE save popup: every route that saves DNA from the Cloning page ends here ---- */
+  var KIND_LIST = { primer: 'Primers', gblock: 'gBlocks', part: 'Parts', plasmid: 'Plasmids' };
+  function closeCh() { var o = document.getElementById('al-ov'); if (o) o.remove(); document.removeEventListener('keydown', chKey); CH = null; }
+  function chKey(e) { if (e.key === 'Escape') closeCh(); }
+  async function openChooser(parts, src, opts) {
+    styles(); closeCh();
+    parts = (parts || []).filter(function (p) { return p && p.seq; });
+    if (!parts.length) { toast2('There is no DNA to save here', true); return; }
+    CH = { parts: parts.map(function (p) { return { name: p.name || 'DNA', seq: p.seq, kind: KIND_LIST[p.kind] ? p.kind : 'primer', dest: p.dest || 'list', note: p.note || '', annotations: p.annotations || null, topology: p.topology || '', use: p.use || '' }; }), src: src || {}, opts: opts || {}, taken: {}, busy: false, project: '', msg: '' };
+    var ov = document.createElement('div'); ov.id = 'al-ov'; ov.className = 'al-ov'; ov.innerHTML = '<div class="al-box" id="al-box"><div style="font-size:.85rem;color:#8a7f72;">Checking what is already in your lists\u2026</div></div>';
+    document.body.appendChild(ov); document.addEventListener('keydown', chKey); ov.addEventListener('mousedown', function (e) { if (e.target === ov) closeCh(); });
+    try { await _clLoadSequences(); } catch (e) { /* the server still refuses a clash */ }
+    if (!CH) return;
+    (_cl.sequences || []).forEach(function (x) { (CH.taken[x.type] = CH.taken[x.type] || {})[x.name] = 1; });
+    drawCh();
+  }
+  function clash(r) { return r.dest === 'list' && !!(CH.taken[r.kind] && CH.taken[r.kind][san(r.name)]); }
+  function destLabel(r, d) { return d === 'list' ? '\uD83D\uDCDA ' + KIND_LIST[r.kind] + ' list' : (d === 'pending' ? '\u23F3 Pending' : 'Skip'); }
+  function drawCh() {
+    var box = document.getElementById('al-box'); if (!box || !CH) return;
+    var cnt = { list: 0, pending: 0, skip: 0 }, bad = 0, blank = 0;
+    CH.parts.forEach(function (r) { cnt[r.dest]++; if (clash(r)) bad++; if (r.dest !== 'skip' && !san(r.name)) blank++; });
+    var off = bad || blank || CH.busy || (!cnt.list && !cnt.pending);
+    var kindsSeen = []; CH.parts.forEach(function (r) { if (kindsSeen.indexOf(r.kind) < 0) kindsSeen.push(r.kind); });
+    var byType = kindsSeen.length < 2 ? '' : '<div style="display:flex;gap:.55rem;flex-wrap:wrap;align-items:center;font-size:.74rem;margin-bottom:.3rem;">By type: ' + kindsSeen.map(function (k) { var ds = [], n = 0; CH.parts.forEach(function (r) { if (r.kind === k) { n++; if (ds.indexOf(r.dest) < 0) ds.push(r.dest); } }); return '<label style="display:flex;align-items:center;gap:.25rem;">' + KIND_LIST[k] + ' (' + n + ') <select class="al-sel" onchange="_alKind(\'' + k + '\',this.value)" aria-label="All ' + KIND_LIST[k] + '">' + (ds.length > 1 ? '<option value="" selected>(mixed)</option>' : '') + ['list', 'pending', 'skip'].map(function (d) { return '<option value="' + d + '"' + (ds.length === 1 && ds[0] === d ? ' selected' : '') + '>' + (d === 'list' ? 'their list' : (d === 'pending' ? 'Pending' : 'Skip')) + '</option>'; }).join('') + '</select></label>'; }).join('') + '</div>';
+    var h = '<div style="display:flex;justify-content:space-between;align-items:center;gap:.6rem;"><div style="font-size:1.05rem;font-weight:600;">Save DNA</div><button type="button" class="al-b" onclick="_alClose()" aria-label="Close" style="padding:.2rem .6rem;font-size:.9rem;border:1px solid #d5cec0;border-radius:4px;background:#fff;cursor:pointer;">\u00D7</button></div>' +
+      '<div style="font-size:.76rem;color:#8a7f72;margin:.3rem 0 .5rem;line-height:1.45;">From <b>' + E(CH.src.title || 'this design') + '</b>. Each part is set to go to <b>its own list</b>. Choose <b>Pending</b> to hold it (designed, not ordered yet) or <b>Skip</b> to leave it out. Nothing is saved until you press Save.</div>' +
+      '<div style="display:flex;gap:.35rem;flex-wrap:wrap;align-items:center;font-size:.74rem;margin-bottom:.3rem;">Set all: ' + [['list', 'Their lists'], ['pending', 'Pending'], ['skip', 'Skip']].map(function (d) { return '<button type="button" class="al-b" onclick="_alAll(\'' + d[0] + '\')" style="padding:.2rem .55rem;font-size:.72rem;border:1px solid #d5cec0;border-radius:4px;background:#fff;color:#4a4139;cursor:pointer;">' + d[1] + '</button>'; }).join('') +
+      '<button type="button" class="al-b" onclick="_alAutoName()" style="padding:.2rem .55rem;font-size:.72rem;border:1px solid #5b7a5e;border-radius:4px;background:#fff;color:#5b7a5e;cursor:pointer;" title="Name the primers the way your DNA settings do: your prefix, then the next numbers">Name primers by your numbering</button>' +
+      '<button type="button" class="al-b" onclick="_alCopy()" style="padding:.2rem .55rem;font-size:.72rem;border:1px solid #4682B4;border-radius:4px;background:#fff;color:#4682B4;cursor:pointer;">Copy (name \u21E5 sequence)</button></div>' +
+      byType + '<div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;font-size:.74rem;margin-bottom:.2rem;">Project (optional) <input id="al-proj" type="text" value="' + E(CH.project) + '" oninput="_alProj(this.value)" placeholder="applies to everything saved to a list" style="flex:1 1 180px;min-width:0;padding:.25rem .4rem;border:1px solid #d5cec0;border-radius:3px;font-size:.78rem;box-sizing:border-box;"></div>';
+    if (CH.msg) h += '<div style="font-size:.74rem;color:' + (/Already|Problem|clash/i.test(CH.msg) ? '#c0392b' : '#5b7a5e') + ';margin:.2rem 0;">' + E(CH.msg) + '</div>';
+    CH.parts.forEach(function (r, i) {
+      var c = clash(r);
+      h += '<div class="al-part"><input type="text" value="' + E(r.name) + '" oninput="_alEdit(' + i + ',\'name\',this.value)" onchange="_alRedraw()" style="flex:1 1 150px;padding:.28rem .4rem;border:1px solid ' + (c ? '#c0392b' : '#d5cec0') + ';border-radius:3px;font-size:.78rem;box-sizing:border-box;" aria-label="Name">' +
+        '<select class="al-sel" onchange="_alEdit(' + i + ',\'kind\',this.value);_alRedraw()" aria-label="Type">' + [['primer', 'primer'], ['gblock', 'gBlock'], ['part', 'part'], ['plasmid', 'plasmid']].map(function (k) { return '<option value="' + k[0] + '"' + (r.kind === k[0] ? ' selected' : '') + '>' + k[1] + '</option>'; }).join('') + '</select>' +
+        (r.kind === 'plasmid' ? '<select class="al-sel" onchange="_alEdit(' + i + ',\'topology\',this.value)" aria-label="Topology"><option value="circular"' + ((r.topology || 'circular') === 'circular' ? ' selected' : '') + '>circular</option><option value="linear"' + (r.topology === 'linear' ? ' selected' : '') + '>linear</option></select>' : '') +
+        '<span style="font-size:.72rem;color:#8a7f72;min-width:54px;" title="' + E(r.seq.slice(0, 200)) + '">' + r.seq.length + ' nt</span>' +
+        '<select class="al-sel" data-dest="' + i + '" onchange="_alEdit(' + i + ',\'dest\',this.value);_alRedraw()" style="font-weight:600;" aria-label="Where it goes">' + ['list', 'pending', 'skip'].map(function (d) { return '<option value="' + d + '"' + (r.dest === d ? ' selected' : '') + '>' + destLabel(r, d) + '</option>'; }).join('') + '</select>' +
+        (c ? '<div style="flex-basis:100%;font-size:.7rem;color:#c0392b;">\u26A0 \u201C' + E(san(r.name)) + '\u201D is already in your ' + KIND_LIST[r.kind] + ' list: rename it, or send it to Pending.</div>' : '') +
+        (r.note ? '<div style="flex-basis:100%;font-size:.7rem;color:#8a7f72;">' + E(r.note) + '</div>' : '') + '</div>';
+    });
+    h += '<div style="position:sticky;bottom:-1px;background:#faf8f4;padding:.6rem 0 .1rem;border-top:1px solid #e5dfd4;margin-top:.4rem;display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;">' +
+      '<button type="button" class="al-b" onclick="_alApply()" ' + (off ? 'disabled ' : '') + 'style="padding:.4rem .9rem;font-size:.8rem;font-weight:600;color:#fff;background:#5b7a5e;border:none;border-radius:5px;cursor:pointer;' + (off ? 'opacity:.45;' : '') + '">' + (CH.busy ? 'Saving\u2026' : 'Save') + '</button>' +
+      '<span style="font-size:.76rem;color:#4a4139;">' + cnt.list + ' to their lists \u00B7 ' + cnt.pending + ' to Pending \u00B7 ' + cnt.skip + ' skipped</span>' +
+      (bad ? '<span style="font-size:.72rem;color:#c0392b;">' + bad + ' name clash' + (bad === 1 ? '' : 'es') + '</span>' : '') + (blank ? '<span style="font-size:.72rem;color:#c0392b;">a name is empty</span>' : '') + '</div>';
+    var keep = box.scrollTop; box.innerHTML = h; box.scrollTop = keep;
+  }
+  window._alClose = closeCh;
+  window._alOpen = openChooser;                                   // the one entry point: other tools (KLD bin, Ends, Simulate...) call this too
+  window._alKind = function (kind, d) { if (CH && d) { CH.parts.forEach(function (r) { if (r.kind === kind) r.dest = d; }); drawCh(); } };
+  window._alAll = function (d) { if (CH) { CH.parts.forEach(function (r) { r.dest = d; }); drawCh(); } };
+  window._alEdit = function (i, k, v) { if (CH && CH.parts[i]) CH.parts[i][k] = v; };
+  window._alProj = function (v) { if (CH) CH.project = v; };
+  window._alRedraw = function () { drawCh(); };
+  window._alCopy = function () {
+    if (!CH) return; var t = CH.parts.filter(function (r) { return r.dest !== 'skip'; }).map(function (r) { return r.name + '\t' + r.seq; }).join('\n'); if (!t) { toast2('Everything is on Skip', true); return; }
+    try { navigator.clipboard.writeText(t).then(function () { toast2('Copied (name, tab, sequence)'); }, function () { toast2('Copying was blocked by the browser', true); }); } catch (e) { toast2('Copying is not available here', true); }
+  };
+  window._alAutoName = async function () {
+    if (!CH) return; var rows = CH.parts.filter(function (r) { return r.kind === 'primer' && r.dest !== 'skip'; });
+    if (!rows.length) { toast2('There are no primers here to name', true); return; }
+    try { var d = await api('GET', '/api/dna/next-primer-names?n=' + rows.length); rows.forEach(function (r, i) { r.name = d.names[i]; }); CH.msg = 'Named ' + d.names[0] + (d.names.length > 1 ? ' to ' + d.names[d.names.length - 1] : '') + ' (your prefix \u201C' + d.prefix + '\u201D, after the newest primer).'; drawCh(); }
+    catch (e) { toast2(errText(e), true); }
+  };
+  window._alApply = async function () {
+    if (!CH || CH.busy) return; var c = CH, opts = c.opts, src = c.src;
+    var items = c.parts.filter(function (r) { return r.dest !== 'skip'; }).map(function (r) { return { name: r.name.trim(), seq: r.seq, kind: r.kind, dest: r.dest, use: r.use || src.title || '', project: c.project || '', annotations: r.annotations, topology: r.kind === 'plasmid' ? (r.topology || 'circular') : (r.topology || null) }; });
+    c.busy = true; c.msg = ''; drawCh();
+    try {
+      var res = await api('POST', '/api/dna/save', { items: items, source: { mode: src.mode || '', title: src.title || '', history_id: src.hid || null, date: localDate(), time: hhmm(), explain: (src.explain && src.explain.length ? src.explain : explainFor(src.mode)), context: ctxLine() } });
+      if (!res.ok) { c.busy = false; c.msg = 'Already in your lists, nothing was saved: ' + res.conflicts.map(function (x) { return x.name + ' (' + KIND_LIST[x.kind] + (x.within ? ', twice in this save' : '') + ')'; }).join(', ') + '. Rename them or send them to Pending.'; (res.conflicts || []).forEach(function (x) { (c.taken[x.kind] = c.taken[x.kind] || {})[x.name] = 1; }); if (CH === c) drawCh(); return; }
+      var bits = []; if (res.saved.length) bits.push(res.saved.length + ' saved to your lists'); if (res.pending) bits.push(res.pending + ' held in Pending');
+      toast2((bits.join(', ') || 'Nothing to do') + (res.logged ? ' \u00B7 logged on today\u2019s DNA page' : '')); closeCh(); try { await _clLoadSequences(); } catch (e) { /* the lists catch up on the next visit */ } if (opts.onDone) opts.onDone(res); _clRender();
+    } catch (e) { c.busy = false; c.msg = 'Problem: ' + errText(e); if (CH === c) drawCh(); toast2(c.msg, true); }
+  };
+  window._alChoose = function (tok) {
+    var t = TOK[tok]; if (!t) return; var ctx = t.ctx, ad = _cl.ad, parts, mode = ctx;
+    if (ctx === 'gibson') parts = partsOf('gibson', ad.gibson.useBins && ad.gibson.comboResult ? ad.gibson.comboResult : ad.gibson.result);
+    else if (ctx === 'goldengate') parts = partsOf('goldengate', ad.goldengate.result);
+    else if (ctx === 'digestligate') parts = partsOf('digestligate', ad.digestligate.result);
+    else { parts = (t.items || []).map(function (i) { return { name: i.label || 'primer', seq: i.seq, kind: 'primer' }; }); mode = 'primers'; }
+    if (!parts || !parts.length) parts = (t.items || []).map(function (i) { return { name: i.label || 'primer', seq: i.seq, kind: 'primer' }; });
+    openChooser(parts, { mode: mode, title: TITLES[mode] || (mode === 'primers' ? 'Primer design' : titleOf(mode)), hid: HIDS[mode] || null });
+  };
+  window._alChooseHistory = async function (id) {
+    try { var e = await api('GET', '/api/assembly-history/' + id), d = e.data, s = d.kind === 'gt' ? d.snap : d.state; openChooser(partsOf(e.mode, s.result || s.comboResult), { mode: e.mode, title: e.title, hid: e.id }); }
+    catch (x) { toast2(errText(x), true); }
+  };
+  /* the Gibson "parts" list: the same popup, with ticks for Save selected */
+  function osKind(t) { return t === 'kitpart' ? 'part' : (KIND_LIST[t] ? t : 'primer'); }
+  window._alOsSel = function (i, on) { var os = _cl.ad.gibson.orderSheet; if (os && os[i]) os[i].selected = !!on; };
+  window._alOsSave = function (all) {
+    var os = _cl.ad.gibson.orderSheet || [], rows = os.filter(function (x) { return all || x.selected; });
+    if (!rows.length) { toast2('Tick at least one part first', true); return; }
+    openChooser(rows.map(function (x) { return { name: x.name, seq: x.seq, kind: osKind(x.type) }; }), { mode: 'gibson', title: TITLES.gibson || titleOf('gibson'), hid: HIDS.gibson || null });
+  };
+
+  /* ---- the library table: pick MANY entries from the DNA manager at once ---- */
+  var DL = null, ALLT = [['plasmid', 'Plasmids'], ['gblock', 'gBlocks'], ['part', 'Parts'], ['kitpart', 'Kit parts'], ['primer', 'Primers']];
+  function dlStyles() {
+    if (document.getElementById('dl-styles')) return;
+    var st = document.createElement('style'); st.id = 'dl-styles';
+    st.textContent = '.dl-ov{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(40,34,28,.45);z-index:4200;display:flex;align-items:center;justify-content:center;padding:12px}.dl-box{background:#faf8f4;border:1px solid #d5cec0;border-radius:10px;width:min(860px,100%);height:min(86vh,720px);display:flex;flex-direction:column;box-sizing:border-box;color:#4a4139}' +
+      '.dl-head{padding:12px 16px 6px}.dl-chips{display:flex;gap:.3rem;flex-wrap:wrap;margin:.45rem 0}.dl-chip{padding:.22rem .6rem;font-size:.74rem;border:1px solid #d5cec0;border-radius:999px;background:#fff;color:#4a4139;cursor:pointer;font-family:inherit}.dl-chip.on{background:#5b7a5e;color:#fff;border-color:#5b7a5e}' +
+      '.dl-list{flex:1;overflow:auto;border-top:1px solid #e5dfd4;border-bottom:1px solid #e5dfd4;background:#fff}.dl-row{display:grid;grid-template-columns:26px minmax(120px,1.4fr) 72px 70px 2fr;gap:.5rem;align-items:center;padding:.4rem .8rem;border-bottom:1px solid #f0ebe3;font-size:.78rem;cursor:pointer}.dl-row:hover{background:#f6f2ea}.dl-row.on{background:#eaf2ea}' +
+      '.dl-th{display:grid;grid-template-columns:26px minmax(120px,1.4fr) 72px 70px 2fr;gap:.5rem;padding:.3rem .8rem;font-size:.66rem;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;font-weight:600;background:#faf8f4;position:sticky;top:0;border-bottom:1px solid #e5dfd4}' +
+      '.dl-t{font-size:.7rem;color:#6b6054}.dl-m{display:none}.dl-seq{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.7rem;color:#8a7f72;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dl-foot{padding:10px 16px;display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}.dl-b{padding:.3rem .7rem;font-size:.76rem;border-radius:4px;cursor:pointer;background:#fff;font-family:inherit}' +
+      '@media (max-width:640px){.dl-ov{padding:0}.dl-box{width:100%;height:100%;border-radius:0;border:0}.dl-row,.dl-th{grid-template-columns:26px 1fr 60px;}.dl-row .dl-i,.dl-th .dl-i,.dl-row .dl-l,.dl-th .dl-l{display:none}.dl-m{display:block}.dl-row{padding:.72rem .6rem}.dl-b,.dl-chip{min-height:36px}#dl-q{min-height:38px;font-size:16px}}';
+    document.head.appendChild(st);
+  }
+  function closeDl() { var o = document.getElementById('dl-ov'); if (o) o.remove(); document.removeEventListener('keydown', dlKey); DL = null; }
+  function dlKey(e) { if (e.key === 'Escape') closeDl(); }
+  function dlKeyOf(x) { return x.type + ':' + x.id; }
+  function dlAll() { var t = DL.opts.types; return (_cl.sequences || []).filter(function (x) { return t.indexOf(x.type) >= 0 && (x.type === 'primer' ? !!x.sequence : (x.has_file || x.has_seq)); }); }
+  function dlLen(x) { return x.sequence ? x.sequence.length : (x.length || ''); }
+  function dlInfo(x) { return x.use || x.description || x.project || x.kit_name || x.part_type || ''; }
+  function dlFiltered() { var q = DL.q.toLowerCase().trim(); return dlAll().filter(function (x) { if (DL.type !== 'all' && x.type !== DL.type) return false; return !q || (x.name + ' ' + dlInfo(x) + ' ' + (x.type === 'primer' ? x.sequence : '')).toLowerCase().indexOf(q) >= 0; }); }
+  function dlTypeName(t) { for (var i = 0; i < ALLT.length; i++) if (ALLT[i][0] === t) return ALLT[i][1].replace(/s$/, ''); return t; }
+  function dlRows() {
+    var rows = dlFiltered(), shown = rows.slice(0, DL.limit), h = '';
+    if (!rows.length) return '<div style="padding:1.2rem;color:#8a7f72;font-size:.8rem;">Nothing matches.</div>';
+    h += '<div class="dl-th"><span></span><span>Name</span><span class="dl-l">Length</span><span>Type</span><span class="dl-i">Details</span></div>';
+    shown.forEach(function (x) { var k = dlKeyOf(x), on = !!DL.sel[k]; h += '<div class="dl-row' + (on ? ' on' : '') + '" data-k="' + E(k) + '" onclick="_dlTog(this.dataset.k)"><input type="' + (DL.opts.multi === false ? 'radio' : 'checkbox') + '" tabindex="-1" ' + (on ? 'checked' : '') + ' style="pointer-events:none;"><span style="overflow-wrap:anywhere;"><b>' + E(x.name) + '</b>' + (x.type === 'primer' ? '<div class="dl-seq">' + E(String(x.sequence).slice(0, 48)) + '</div>' : '') + (dlLen(x) ? '<div class="dl-m dl-t">' + fmt(dlLen(x)) + ' bp</div>' : '') + '</span><span class="dl-l dl-t">' + (dlLen(x) ? fmt(dlLen(x)) + ' bp' : '') + '</span><span class="dl-t">' + E(dlTypeName(x.type)) + '</span><span class="dl-i dl-t" style="overflow-wrap:anywhere;">' + E(dlInfo(x)) + '</span></div>'; });
+    if (rows.length > shown.length) h += '<div style="padding:.6rem .8rem;font-size:.76rem;color:#8a7f72;">Showing ' + shown.length + ' of ' + fmt(rows.length) + '. <button type="button" class="dl-b" onclick="_dlMore()" style="color:#4682B4;border:1px solid #4682B4;">Show 200 more</button> or search to narrow it down.</div>';
+    return h;
+  }
+  function dlFoot() {
+    var n = Object.keys(DL.sel).length, max = DL.opts.max, over = max && n > max;
+    return '<span style="font-size:.8rem;"><b>' + n + '</b> selected' + (max ? ' (up to ' + max + ')' : '') + '</span>' + (DL.opts.multi === false ? '' : '<button type="button" class="dl-b" onclick="_dlAllShown()" style="color:#4a4139;border:1px solid #d5cec0;">Select all shown</button>') + '<button type="button" class="dl-b" onclick="_dlClear()" style="color:#4a4139;border:1px solid #d5cec0;">Clear</button>' +
+      '<span style="flex:1;"></span>' + (over ? '<span style="font-size:.74rem;color:#c0392b;">choose at most ' + max + '</span>' : '') + '<button type="button" class="dl-b" onclick="_dlClose()" style="color:#4a4139;border:1px solid #d5cec0;">Cancel</button><button type="button" class="dl-b" onclick="_dlOk()" ' + (!n || over ? 'disabled ' : '') + 'style="color:#fff;background:#5b7a5e;border:none;font-weight:600;' + (!n || over ? 'opacity:.45;' : '') + '">' + E(DL.opts.okLabel || 'Add') + (n ? ' ' + n : '') + '</button>';
+  }
+  function dlChips() {
+    var all = dlAll(), h = '';
+    ALLT.forEach(function (t) { if (DL.opts.types.indexOf(t[0]) < 0) return; var c = all.filter(function (x) { return x.type === t[0]; }).length; h += '<button type="button" class="dl-chip' + (DL.type === t[0] ? ' on' : '') + '" onclick="_dlType(\'' + t[0] + '\')">' + t[1] + ' <span style="opacity:.75;">' + fmt(c) + '</span></button>'; });
+    if (DL.opts.types.length > 1) h += '<button type="button" class="dl-chip' + (DL.type === 'all' ? ' on' : '') + '" onclick="_dlType(\'all\')">All <span style="opacity:.75;">' + fmt(all.length) + '</span></button>';
+    return h;
+  }
+  function dlRepaint() { var l = document.getElementById('dl-rows'), f = document.getElementById('dl-foot'), c = document.getElementById('dl-chips'); if (l) l.innerHTML = dlRows(); if (f) f.innerHTML = dlFoot(); if (c) c.innerHTML = dlChips(); }
+  window._dlPick = async function (opts) {
+    dlStyles(); closeDl(); opts = opts || {}; opts.types = opts.types || ALLT.map(function (t) { return t[0]; });
+    DL = { opts: opts, sel: {}, q: '', type: 'all', limit: 200 };
+    var ov = document.createElement('div'); ov.id = 'dl-ov'; ov.className = 'dl-ov'; ov.innerHTML = '<div class="dl-box"><div class="dl-head"><div style="display:flex;justify-content:space-between;align-items:center;gap:.6rem;"><div style="font-size:1.05rem;font-weight:600;">' + E(opts.title || 'Choose DNA from your lists') + '</div><button type="button" class="dl-b" onclick="_dlClose()" aria-label="Close" style="border:1px solid #d5cec0;">\u00D7</button></div>' +
+      '<div style="font-size:.74rem;color:#8a7f72;margin:.2rem 0 .3rem;">' + (opts.multi === false ? 'Choose one.' : 'Tick as many as you like.') + '</div><input id="dl-q" type="text" placeholder="search name, details or primer sequence\u2026" oninput="_dlSearch(this.value)" style="width:100%;padding:.4rem .55rem;border:1px solid #d5cec0;border-radius:4px;font-size:.8rem;box-sizing:border-box;"><div class="dl-chips" id="dl-chips"></div></div><div class="dl-list" id="dl-rows"><div style="padding:1rem;color:#8a7f72;">Loading your lists\u2026</div></div><div class="dl-foot" id="dl-foot"></div></div>';
+    document.body.appendChild(ov); document.addEventListener('keydown', dlKey); ov.addEventListener('mousedown', function (e) { if (e.target === ov) closeDl(); });
+    try { await _clLoadSequences(); } catch (e) { /* use what is loaded */ }
+    if (!DL) return;
+    var all = dlAll(), first = ALLT.filter(function (t) { return opts.types.indexOf(t[0]) >= 0 && t[0] !== 'primer' && all.some(function (x) { return x.type === t[0]; }); })[0];
+    DL.type = opts.type || (first ? first[0] : (opts.types.length > 1 ? 'all' : opts.types[0])); dlRepaint(); var q = document.getElementById('dl-q'); if (q && window.innerWidth > 640) q.focus();
+  };
+  window._dlClose = closeDl;
+  window._dlSearch = function (v) { if (!DL) return; DL.q = v; DL.limit = 200; dlRepaint(); };
+  window._dlType = function (t) { if (!DL) return; DL.type = t; DL.limit = 200; dlRepaint(); };
+  window._dlMore = function () { if (DL) { DL.limit += 200; dlRepaint(); } };
+  window._dlTog = function (k) { if (!DL) return; if (DL.opts.multi === false) { var was = !!DL.sel[k]; DL.sel = {}; if (!was) DL.sel[k] = 1; } else if (DL.sel[k]) delete DL.sel[k]; else DL.sel[k] = 1; dlRepaint(); };
+  window._dlClear = function () { if (DL) { DL.sel = {}; dlRepaint(); } };
+  window._dlAllShown = function () { if (!DL) return; var rows = dlFiltered().slice(0, 500); rows.forEach(function (x) { DL.sel[dlKeyOf(x)] = 1; }); if (dlFiltered().length > 500) toast2('Selected the first 500 of ' + fmt(dlFiltered().length) + ': narrow the search for the rest'); dlRepaint(); };
+  window._dlOk = function () {
+    if (!DL) return; var d = DL, items = (_cl.sequences || []).filter(function (x) { return d.sel[dlKeyOf(x)]; });
+    if (!items.length || (d.opts.max && items.length > d.opts.max)) return; closeDl(); if (d.opts.onPick) d.opts.onPick(items);
+  };
+  /* load what a picked entry contains (its sequence, features and shape) */
+  window._dlLoad = async function (it) {
+    if (it.type === 'primer' || (it.sequence && it.type !== 'plasmid' && !it.has_file)) return { name: it.name, seq: String(it.sequence || ''), annotations: [], topology: 'linear', item: it };
+    var d = await api('GET', '/api/cloning/sequences/' + it.type + '/' + it.id + '/parse');
+    return { name: d.name || it.name, seq: d.seq || d.sequence || '', annotations: d.annotations || [], topology: String(d.topology || '').toLowerCase(), item: it };
+  };
+
+  /* ---- wire in ---- */
+  var needs = ['_clRender', '_clRenderAssemblyPanel', '_clRenderSaveBtn'], missing = needs.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length) { if (window.console) console.warn('assembly-log: not installed, missing ' + missing.join(', ')); return; }
+  function withCtx(name, fn) { if (typeof window[name] !== 'function') return; var o = window[name]; window[name] = function () { var prev = CTX; CTX = fn.apply(this, arguments); try { return o.apply(this, arguments); } finally { CTX = prev; } }; }
+  withCtx('_clRenderAssemblyResult', function (r, mode) { return mode === 'goldengate' ? 'goldengate' : 'gibson'; }); withCtx('_clRenderGGResult', function () { return 'goldengate'; }); withCtx('_clRenderDLResult', function () { return 'digestligate'; });
+  /* 1. the old "Save primers" button becomes "Save..." (the popup); the Gibson result has its own list, so it gets none */
+  var oSave = _clRenderSaveBtn;
+  _clRenderSaveBtn = function (items) {
+    oSave.apply(this, arguments);                                    // keeps its side effect (the stashed items)
+    if (CTX === 'gibson') return '';
+    var tok = 't' + (++tokN); TOK[tok] = { ctx: CTX || 'primers', items: items }; delete TOK['t' + (tokN - 40)]; styles();
+    return '<div style="margin-top:.6rem;display:flex;justify-content:flex-end;"><button type="button" onclick="_alChoose(\'' + tok + '\')" style="padding:.4rem .9rem;font-size:.8rem;font-weight:600;color:#fff;background:#5b7a5e;border:none;border-radius:4px;cursor:pointer;" title="Choose where each primer goes: its list, Pending, or skip">\uD83D\uDCBE Save\u2026</button></div>';
+  };
+  /* 2. the Gibson order sheet (Save As / Auto-Name / Save selected / per-row save) becomes a plain list with Save all / Save selected */
+  if (typeof _clRenderOrderSheet === 'function') {
+    _clRenderOrderSheet = function (os) {
+      if (!os || !os.length) return ''; styles(); var g = _cl.ad.gibson, n = os.filter(function (x) { return x.selected; }).length;
+      var h = '<div style="margin-top:.6rem;border:1px solid #d5cec0;border-radius:5px;background:#fff;"><div style="display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;padding:.45rem .65rem;background:#f4f8f4;border-bottom:1px solid #e1e9e1;"><span style="font-size:.76rem;font-weight:600;color:#5b7a5e;">' + os.length + ' part' + (os.length === 1 ? '' : 's') + ' to save</span><span style="flex:1;"></span>' +
+        '<button type="button" onclick="_alOsSave(true)" style="padding:.3rem .7rem;font-size:.74rem;font-weight:600;color:#fff;background:#5b7a5e;border:none;border-radius:4px;cursor:pointer;">\uD83D\uDCBE Save all\u2026</button><button type="button" onclick="_alOsSave(false)" style="padding:.3rem .7rem;font-size:.74rem;color:#5b7a5e;border:1px solid #5b7a5e;border-radius:4px;background:#fff;cursor:pointer;">Save selected\u2026 (' + n + ')</button></div>' +
+        '<details ' + (g._osOpen ? 'open ' : '') + 'ontoggle="_cl.ad.gibson._osOpen=this.open"><summary style="cursor:pointer;font-size:.74rem;color:#6b6054;padding:.4rem .65rem;">Show the parts</summary>';
+      os.forEach(function (x, i) { h += '<label style="display:flex;gap:.5rem;align-items:flex-start;padding:.35rem .65rem;border-top:1px solid #f0ebe3;font-size:.76rem;cursor:pointer;"><input type="checkbox" ' + (x.selected ? 'checked' : '') + ' onchange="_alOsSel(' + i + ',this.checked);_clRender()" style="margin-top:.15rem;"><span style="flex:1;min-width:0;"><b>' + E(x.name) + '</b> <span style="color:#8a7f72;font-size:.7rem;">' + E(osKind(x.type)) + ' \u00B7 ' + String(x.seq).length + ' nt</span><div style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.68rem;color:#8a7f72;overflow-wrap:anywhere;">' + E(String(x.seq).slice(0, 90)) + (String(x.seq).length > 90 ? '\u2026' : '') + '</div></span></label>'; });
+      return h + '</details></div>';
+    };
+  }
+  /* 3. every other old save route opens the same popup */
+  if (typeof _adSaveFragment === 'function') { _adSaveFragment = function (idx) { var r = _cl.ad.gibson.result, ef = r && r.extended_fragments && r.extended_fragments[idx]; if (!ef) return; openChooser([{ name: (ef.name || 'fragment') + '_gBlock', seq: ef.extended_seq, kind: 'gblock', annotations: ef.annotations || [], topology: 'linear', use: 'Gibson gBlock fragment for ' + (_cl.parsed ? _cl.parsed.name : 'assembly') }], { mode: 'gibson', title: TITLES.gibson || titleOf('gibson'), hid: HIDS.gibson || null, explain: ['Saved the extended fragment ' + (ef.name || 'fragment') + ' as a gBlock to order: the fragment plus the overlap sequences the Gibson design added to each end.'].concat(explainFor('gibson')) }); }; window._adSaveFragment = _adSaveFragment; }
+  if (typeof _pdShowAddPrimerModal === 'function') {
+    _pdShowAddPrimerModal = async function (seq, useDesc) { var nm = null; try { nm = (await api('GET', '/api/dna/next-primer-names?n=1')).names[0]; } catch (e) { /* the name can be typed */ } openChooser([{ name: nm || 'primer', seq: seq || '', kind: 'primer', use: useDesc || '' }], { mode: 'custom', title: useDesc || 'Custom primer', explain: ['A single primer from the primer designer' + (useDesc ? ': ' + useDesc : '') + '.'] }); };
+    window._pdShowAddPrimerModal = _pdShowAddPrimerModal;
+  }
+  function selectSaved(res) { var s = res.saved && res.saved[0]; if (s) _clLoadSequences().then(function () { _clSelectSequence(s.type, s.id); }); }
+  var KMAP = { plasmid: 'plasmid', gblock: 'gblock', kitpart: 'part', part: 'part' };
+  if (typeof _pdSaveProduct === 'function') {
+    _pdSaveProduct = function (saveAs) {
+      var p = _cl.pd._productPreview; if (!p) { toast2('Generate a preview first', true); return; }
+      openChooser([{ name: p.name || 'product', seq: p.seq || p.sequence, kind: KMAP[saveAs || 'plasmid'] || 'plasmid', annotations: p.annotations || [], topology: _cl.pd._saveTopo || 'circular', use: 'Product: ' + (p.name || '') }], { mode: 'product', title: p.name || 'Product', explain: ['Saved the assembled product ' + (p.name || '') + ' (' + fmt((p.seq || p.sequence || '').length) + ' bp, ' + (_cl.pd._saveTopo || 'circular') + (p.annotations && p.annotations.length ? ', ' + p.annotations.length + ' features' : '') + ') from its preview.'] },
+        { onDone: function (res) { _cl.pd._viewingProduct = false; _cl.pd._saveTopo = 'circular'; _cl.pd._productPreview = null; _cl.pd._productBaseBody = null; selectSaved(res); } });
+    };
+    window._pdSaveProduct = _pdSaveProduct;
+  }
+  if (typeof _ipcrSave === 'function') {
+    _ipcrSave = function (saveAs) {
+      var r = _cl.ipcr.result; if (!r || !r.primary) { toast2('Run iPCR first', true); return; } var p = r.primary;
+      openChooser([{ name: 'iPCR ' + p.product_length + 'bp from ' + (_cl.parsed ? _cl.parsed.name : 'template'), seq: p.product_seq, kind: KMAP[saveAs || 'plasmid'] || 'plasmid', annotations: p.product_annotations || [], topology: _cl.ipcr._saveTopo || 'linear', use: 'iPCR product' }], { mode: 'ipcr', title: 'iPCR product', explain: ['In-silico inverse PCR on ' + (_cl.parsed ? _cl.parsed.name : 'the template') + ': a ' + fmt(p.product_length) + ' bp product.'] }, { onDone: selectSaved });
+    };
+    window._ipcrSave = _ipcrSave;
+  }
+  /* 4. every "pick DNA from your lists" button opens the table: many at once where a list takes many, one where only one fits */
+  if (typeof _adOpenLib === 'function' && typeof _adLibPick === 'function') {
+    var MULTI = function (t) { return ['gibson', 'runGibson', 'runGG'].indexOf(t) >= 0 || /^(gg|gb)-bin-/.test(t); };
+    var TITLES_LIB = { 'gibson': 'Add fragments from your lists', 'runGibson': 'Add fragments from your lists', 'runGG': 'Add fragments from your lists', 'gibson-vector': 'Choose the vector', 'gg-vector': 'Choose the vector', 'runGG-vector': 'Choose the vector', 'dl-vector': 'Choose the vector', 'dl-insert': 'Choose the insert' };
+    _adOpenLib = function (target) {
+      var multi = MULTI(target);
+      window._dlPick({ title: TITLES_LIB[target] || (multi ? 'Add to this bin from your lists' : 'Choose DNA'), multi: multi, okLabel: multi ? 'Add' : 'Use', onPick: async function (items) {
+        for (var i = 0; i < items.length; i++) { _adLibPick(target, items[i].type, items[i].id); var t0 = Date.now(); await new Promise(function (r) { setTimeout(r, 30); }); while (_cl.ad._libLoading && Date.now() - t0 < 15000) await new Promise(function (r) { setTimeout(r, 30); }); }
+        if (items.length > 1) toast2('Added ' + items.length + ' from your lists');
+      } });
+    };
+    window._adOpenLib = _adOpenLib;
+  }
+  var oPanel = _clRenderAssemblyPanel;
+  _clRenderAssemblyPanel = function () {
+    var h = oPanel.apply(this, arguments); if (!h) return h;
+    try { var m = '<div style="padding:.9rem;">', i = h.indexOf(m); if (i >= 0) h = h.slice(0, i + m.length) + histBar() + h.slice(i + m.length); if (!H.list && !H.loading && !H._tried) { H._tried = true; loadHistory(); } } catch (e) { if (window.console) console.warn('assembly-log:', e && e.message ? e.message : e); }
+    return h;
+  };
+  var oRender = _clRender;
+  _clRender = function () { var r = oRender.apply(this, arguments); try { scan(); } catch (e) { /* never break a render */ } return r; };
+})();
+/* END (assembly-log) */
+
+
+/* BEGIN (kld-tools) */
+/* ── KLD tools (kld-tools) ────────────────────────────────────────────────────────────────────────────────────────────────
+   1. KLD INSERT BIN (inside the KLD panel): several inserts at the same site. One primer (the reverse by default) is designed once and kept
+      fixed, and only the other primer is designed per insert; or give every insert an independent design.
+   2. ENDS tab (next to KLD): change the ends of a LINEAR piece of DNA (a gBlock) at both termini with one NORMAL PCR: trim bases off, add new
+      ones (restriction sites, Golden Gate overhangs, Gibson overlaps) on the primers' 5' tails.
+   "Add all" and "Add selected" open the Choose parts popup, so adding to your lists (or to Pending) is a deliberate next step.
+   POST /api/cloning/design-kld-bin, /api/cloning/design-ends. Works by wrapping _clRenderKLDMode and _clRenderPDPanel. */
+(function () {
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function fmt(n) { return Number(n).toLocaleString(); }
+  function errText(e) { var m = (e && e.message) ? e.message : String(e); try { var j = JSON.parse(m); if (j && j.detail) return typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch (x) {} return m; }
+  function toast2(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  function clean(s) { return String(s || '').replace(/\s+/g, '').toUpperCase(); }
+  function rcs(s) { var m = { A: 'T', T: 'A', G: 'C', C: 'G' }; return s.split('').reverse().map(function (c) { return m[c] || 'N'; }).join(''); }
+  var KDNA = {}, ksig = '';
+  function styles() {
+    if (document.getElementById('kt-styles')) return;
+    var st = document.createElement('style'); st.id = 'kt-styles';
+    st.textContent = '.kt-in{padding:.28rem .4rem;border:1px solid #d5cec0;border-radius:3px;font-size:.78rem;box-sizing:border-box;min-width:0;font-family:inherit}.kt-seq{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.72rem}.kt-row{display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;margin-top:.4rem}' +
+      '.kt-b{padding:.25rem .6rem;font-size:.72rem;border-radius:4px;cursor:pointer;background:#fff;font-family:inherit}.kt-lab{font-size:.66rem;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;font-weight:600}' +
+      '.kt-mut{background:#fde2e0;color:#a52a1f;font-weight:700;border-radius:2px;padding:0 1px}.kt-site{display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;padding:.3rem 0;border-top:1px solid #f0ebe3;font-size:.76rem}.kt-chk{display:flex;gap:.35rem;align-items:flex-start;font-size:.74rem;line-height:1.4;padding:.15rem 0}' +
+      '.kt-card{border:1px solid #e5dfd4;border-radius:6px;padding:.45rem .6rem;margin-bottom:.35rem;background:#fff}.kt-prim{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.7rem;overflow-wrap:anywhere;line-height:1.4;margin-top:.2rem}' +
+      '@media (max-width:640px){.kt-b{min-height:34px}.kt-in{min-height:34px;font-size:16px}}';
+    document.head.appendChild(st);
+  }
+  function lists() {
+    var seqs = _cl.sequences || [], s2 = seqs.length + ':' + (seqs[0] ? seqs[0].id : ''); if (s2 === ksig && document.getElementById('kt-dna-list')) return; ksig = s2; KDNA = {};
+    var d = ''; seqs.forEach(function (x) { if ((x.type === 'gblock' || x.type === 'part' || x.type === 'plasmid' || x.type === 'kitpart') && (x.has_file || x.has_seq)) { var v = x.name + ' \u00B7 ' + x.type; KDNA[v] = x; d += '<option value="' + E(v) + '"></option>'; } });
+    var o = document.getElementById('kt-dna-wrap'); if (o) o.remove(); var el = document.createElement('div'); el.id = 'kt-dna-wrap'; el.style.display = 'none'; el.innerHTML = '<datalist id="kt-dna-list">' + d + '</datalist>'; document.body.appendChild(el);
+  }
+  async function libDNA(val) { var it = KDNA[val]; if (!it) return null; var d = await api('GET', '/api/cloning/sequences/' + it.type + '/' + it.id + '/parse'); return { name: it.name, seq: d.seq || d.sequence || '', topology: String(d.topology || '').toLowerCase(), source: it.name + ' (' + it.type + ')', annotations: d.annotations || [] }; }
+  function popup(parts, title, mode, explain) {
+    if (typeof window._alOpen !== 'function') { toast2('Install the "Choose parts" update to send these to your lists', true); return; }
+    window._alOpen(parts, { mode: mode, title: title, hid: null, explain: explain || [] });
+  }
+  function primHtml(p) { var t = (p.tail || '').length, f = p.full_seq || ''; return '5\u2032-<span style="color:#8a7f72;">' + E(f.slice(0, t)) + '</span><b>' + E(f.slice(t)) + '</b>-3\u2032'; }
+
+
+  /* ---- annealing temperature: a dimer matters only if it is stable at the temperature the reaction runs at ---- */
+  function annealVal() { var v = _cl.pd.annealTemp; return v === undefined ? '60' : String(v); }
+  function annealTemp() { var v = parseFloat(annealVal()); return v > 0 ? v : null; }
+  window._ktAnneal = function (v) { _cl.pd.annealTemp = v; var e = _cl.pd.ends2; if (e) e.result = null; };
+  function annealBox() {
+    return '<div class="kt-row"><label style="font-size:.76rem;display:flex;align-items:center;gap:.3rem;">Annealing temperature <input class="kt-in" type="number" min="30" max="80" step="1" value="' + E(annealVal()) + '" oninput="_ktAnneal(this.value)" aria-label="Annealing temperature" style="width:68px;"> \u00B0C</label>' +
+      '<span style="font-size:.7rem;color:#8a7f72;line-height:1.4;flex:1 1 240px;">Primer dimers that melt more than 10 \u00B0C below this are ignored, because they cannot form while the reaction cycles. Leave it empty to judge dimers cold (by energy at 25 \u00B0C), which flags more.</span></div>';
+  }
+
+
+  /* ---- what happened, in words, for the DNA page of the Workflow day ---- */
+  function dimerLine() { var ta = annealTemp(); return ta ? 'Primer dimers were judged by their melting temperature against a ' + ta + ' \u00B0C annealing temperature (ignored if more than 10 \u00B0C below it).' : 'Primer dimers were judged cold, by their energy at 25 \u00B0C.'; }
+  function explainBin() {
+    var b = Bin(), r = b.result, k = _cl.pd.kld || {}, L = [], ok = r.items.filter(function (i) { return i.ok; }), bad = r.items.filter(function (i) { return !i.ok; });
+    L.push(ok.length + ' insert' + (ok.length === 1 ? '' : 's') + ' (' + ok.map(function (i) { return i.name + ' ' + i.insert_length + ' bp'; }).join(', ') + ') at positions ' + ((b.res && b.res.s) + 1) + (b.res && b.res.e !== b.res.s ? '\u2013' + (b.res.e + 1) : '') + ' of ' + ((b.res && b.res.name) || 'the plasmid') + '.');
+    L.push(r.shared === 'none' ? 'Each insert got its own independent KLD primer pair.' : 'One ' + r.shared + ' primer was designed once and kept fixed (annealing-only: it carries no insert bases, so it is reusable), and only the ' + (r.shared === 'reverse' ? 'forward' : 'reverse') + ' primer was designed for each insert.');
+    L.push('Annealing Tm target ' + (parseInt(k.tmTarget, 10) || 62) + ' \u00B0C, primers up to ' + (parseInt(k.maxLen, 10) || 60) + ' nt. ' + dimerLine());
+    if (bad.length) L.push('Could not be designed: ' + bad.map(function (i) { return i.name + ' (' + i.error + ')'; }).join('; '));
+    return L;
+  }
+  function explainManual() {
+    var e = Ends(), r = e.result, L = [], bits = [];
+    if (r.left_trim) bits.push('trimmed ' + r.left_trim + ' bp off the start'); if (r.right_trim) bits.push('trimmed ' + r.right_trim + ' bp off the end');
+    if (r.left_add) bits.push('added ' + r.left_add + ' (' + r.left_add.length + ' bp) at the start'); if (r.right_add) bits.push('added ' + r.right_add + ' (' + r.right_add.length + ' bp) at the end');
+    L.push((e.name || 'The DNA') + ' (' + fmt(clean(e.seq).length) + ' bp): ' + bits.join(', ') + '.');
+    L.push('One normal PCR on the linear DNA: the forward primer anneals at the start and the reverse at the end, and the new end sequence rides on their 5\u2032 tails. Product ' + fmt(r.product_length) + ' bp' + (r.verified ? ', verified by a simulated PCR' : ', NOT verified') + '.');
+    L.push(dimerLine());
+    (r.warnings || []).slice(0, 4).forEach(function (w) { L.push('Warning: ' + w); });
+    return L;
+  }
+  function explainEdit() {
+    var e = Ed(), r = e.result, L = [], v = Vec(), as = r.assembly;
+    r.items.forEach(function (it) { if (!it.ok) { L.push(it.name + ' could not be designed: ' + it.error); return; } it.changes.forEach(function (c) { L.push(it.name + ': ' + c.enzyme + ' site at the ' + (c.end === 'left' ? 'start' : 'end') + ' (base ' + (c.site_pos + 1) + ', ' + c.strand + ' strand): sticky part ' + c.before + ' \u2192 ' + c.after + '.'); }); });
+    L.push('Each primer binds around the sticky part and changes only it, so each edited gBlock is the same length as the original (checked by a simulated PCR: ' + r.items.filter(function (i) { return i.ok && i.verified; }).length + ' of ' + r.items.filter(function (i) { return i.ok; }).length + ' verified).');
+    if (v.data && v.data.fragments && v.data.fragments[v.pick]) L.push('Vector ' + (v.name || '') + ' (' + fmt(clean(v.seq).length) + ' bp, ' + (v.circ ? 'circular' : 'linear') + ') cut with ' + v.data.enzyme + ' leaves sticky ends ' + v.data.fragments[v.pick].left_overhang + ' / ' + v.data.fragments[v.pick].right_overhang + '; an insert needs to start with ' + v.data.fragments[v.pick].insert_start + ' and end with ' + v.data.fragments[v.pick].insert_end + '.');
+    if (as) L.push(as.ok ? 'Assembled into ' + as.vector + ' with ' + as.enzyme + ' in the order ' + as.order.join(' \u2192 ') + ': a ' + fmt(as.product_length) + ' bp circle.' : 'Did NOT assemble into ' + as.vector + ': ' + (as.error || 'unknown reason') + '.');
+    L.push(dimerLine());
+    var cs = (r.checks || []).filter(function (c) { return c.level === 'warn' || c.level === 'bad'; });
+    L.push(cs.length ? cs.length + ' thing' + (cs.length === 1 ? '' : 's') + ' to look at: ' + cs.slice(0, 4).map(function (c) { return c.text; }).join(' | ') : 'Checks found no overlapping, clashing or off-target primers.');
+    return L;
+  }
+
+  /* ================= 1. the KLD insert bin ================= */
+  function Bin() { var k = _cl.pd.kld; if (!k.bin) k.bin = { open: false, shared: 'reverse', inserts: [{ name: 'insert 1', seq: '' }], result: null, loading: false, err: '', sel: {} }; return k.bin; }
+  window._kbToggle = function () { var b = Bin(); b.open = !b.open; _clRender(); };
+  window._kbShared = function (v) { var b = Bin(); b.shared = v; b.result = null; _clRender(); };
+  window._kbAddRow = function () { var b = Bin(); b.inserts.push({ name: 'insert ' + (b.inserts.length + 1), seq: '' }); b.result = null; _clRender(); };
+  window._kbRemove = function (i) { var b = Bin(); b.inserts.splice(i, 1); if (!b.inserts.length) b.inserts.push({ name: 'insert 1', seq: '' }); b.result = null; _clRender(); };
+  window._kbSet = function (i, k, v) { var b = Bin(); b.inserts[i][k] = v; b.result = null; };
+  window._kbLib = async function (i, val) { try { var d = await libDNA(val); if (!d) return; var r = Bin().inserts[i]; r.seq = d.seq; if (!r.name || /^insert \d+$/.test(r.name)) r.name = d.name; Bin().result = null; } catch (e) { toast2(errText(e), true); } _clRender(); };
+  window._kbRedraw = function () { _clRender(); };
+  window._kbSel = function (i, on) { Bin().sel[i] = !!on; };
+  window._kbDesign = async function () {
+    var b = Bin(), k = _cl.pd.kld; if (!_cl.parsed) { toast2('Load a plasmid first', true); return; }
+    var s = parseInt(k.startPos, 10), e = parseInt(k.endPos || k.startPos, 10), L = _cl.parsed.length;
+    if (isNaN(s) || s < 0 || s >= L) { toast2('Enter a valid Start Position above first', true); return; } if (isNaN(e) || e < 0 || e >= L) { toast2('Enter a valid End Position above first', true); return; }
+    var ins = b.inserts.filter(function (r) { return clean(r.seq); }); if (!ins.length) { toast2('Add at least one insert sequence', true); return; }
+    b.loading = true; b.err = ''; b.result = null; b.sel = {}; _clRender();
+    try {
+      b.result = await api('POST', '/api/cloning/design-kld-bin', { template_seq: _cl.parsed.sequence || _cl.parsed.seq, start_pos: s, end_pos: e, shared: b.shared, inserts: ins.map(function (r) { return { name: r.name, seq: clean(r.seq) }; }),
+        annealing_tm_target: parseInt(k.tmTarget, 10) || 62, annealing_temp: annealTemp(), max_primer_length: parseInt(k.maxLen, 10) || 60, mg_conc: parseFloat(k.mgConc) || 1.5, criteria: (typeof _pdCriteriaPayload === 'function' ? _pdCriteriaPayload() : null) });
+      b.res = { s: s, e: e, name: _cl.parsed.name }; b.result.items.forEach(function (it, i) { if (it.ok) b.sel[i] = true; });
+    } catch (x) { b.err = errText(x); }
+    b.loading = false; _clRender();
+  };
+  window._kbAdd = function (all) {
+    var b = Bin(), r = b.result; if (!r) return; var parts = [], site = (b.res.name || 'plasmid') + '_' + b.res.s, n = 0;
+    if (r.shared_primer) parts.push({ name: site + '_shared_' + (r.shared === 'reverse' ? 'Rev' : 'Fwd'), seq: r.shared_primer.full_seq, kind: 'primer' });
+    r.items.forEach(function (it, i) {
+      if (!it.ok || (!all && !b.sel[i])) return; n++;
+      if (r.shared === 'reverse') parts.push({ name: it.name + '_Fwd', seq: it.forward.full_seq, kind: 'primer' });
+      else if (r.shared === 'forward') parts.push({ name: it.name + '_Rev', seq: it.reverse.full_seq, kind: 'primer' });
+      else { parts.push({ name: it.name + '_Fwd', seq: it.forward.full_seq, kind: 'primer' }); parts.push({ name: it.name + '_Rev', seq: it.reverse.full_seq, kind: 'primer' }); }
+    });
+    if (!n) { toast2('Tick at least one insert first', true); return; }
+    popup(parts, 'KLD bin at ' + site + ' (' + n + ' insert' + (n === 1 ? '' : 's') + ')', 'kld-bin', explainBin());
+  };
+  function binHtml() {
+    var b = Bin(); styles(); lists();
+    var h = '<div style="margin-top:.9rem;border:1px solid #d5cec0;border-radius:6px;background:#faf8f4;"><div onclick="_kbToggle()" style="display:flex;align-items:center;justify-content:space-between;padding:.45rem .7rem;cursor:pointer;user-select:none;"><span style="font-size:.78rem;font-weight:600;color:#4a4139;">\uD83D\uDCE6 Insert bin <span style="font-weight:400;color:#8a7f72;">(several inserts at this site)</span></span><span style="font-size:.7rem;color:#8a7f72;">' + (b.open ? '\u25B2' : '\u25BC') + '</span></div>';
+    if (!b.open) return h + '</div>';
+    h += '<div style="padding:.2rem .7rem .7rem;"><div style="font-size:.74rem;color:#8a7f72;line-height:1.5;">Uses the Start / End positions and settings above. Put every insert you want at this site in the bin and design them together.</div>';
+    h += '<div class="kt-row"><span class="kt-lab">Primers</span>' + [['reverse', 'one fixed reverse for all (recommended)'], ['forward', 'one fixed forward for all'], ['none', 'independent designs']].map(function (o) { return '<label style="font-size:.76rem;display:flex;align-items:center;gap:.25rem;"><input type="radio" name="kb-shared" ' + (b.shared === o[0] ? 'checked' : '') + ' onchange="_kbShared(\'' + o[0] + '\')"> ' + o[1] + '</label>'; }).join('') + '</div>';
+    b.inserts.forEach(function (r, i) {
+      h += '<div class="kt-card" style="margin-top:.4rem;"><div style="display:flex;gap:.4rem;align-items:center;"><span class="kt-lab">' + (i + 1) + '</span><input class="kt-in" value="' + E(r.name) + '" oninput="_kbSet(' + i + ',\'name\',this.value)" style="flex:1;" aria-label="Insert name"><button type="button" class="kt-b" onclick="_kbRemove(' + i + ')" style="color:#c0392b;border:1px solid #e8b4b0;" aria-label="Remove">\u2715</button></div>' +
+        '<div class="kt-row"><input class="kt-in kt-seq" value="' + E(r.seq) + '" placeholder="insert sequence (A, C, G, T)" oninput="_kbSet(' + i + ',\'seq\',this.value)" onchange="_kbRedraw()" style="flex:1 1 220px;"><input class="kt-in" list="kt-dna-list" placeholder="or pick from library\u2026" onchange="_kbLib(' + i + ',this.value)" style="flex:0 1 170px;"></div>' + (clean(r.seq) ? '<div style="font-size:.7rem;color:#8a7f72;margin-top:.15rem;">' + clean(r.seq).length + ' bp</div>' : '') + '</div>';
+    });
+    h += annealBox();
+    h += '<div class="kt-row"><button type="button" class="kt-b" onclick="_kbAddRow()" style="color:#5b7a5e;border:1px solid #5b7a5e;">+ Add insert</button><button type="button" class="kt-b" onclick="_kbPickLib()" style="color:#8E44AD;border:1px solid #8E44AD;">+ Add from your lists\u2026</button><button type="button" class="kt-b" onclick="_kbDesign()" ' + (b.loading ? 'disabled ' : '') + 'style="color:#fff;background:#5b7a5e;border:none;font-weight:600;">' + (b.loading ? 'Designing\u2026' : 'Design bin') + '</button></div>';
+    if (b.err) h += '<div style="font-size:.76rem;color:#c0392b;margin-top:.4rem;">' + E(b.err) + '</div>';
+    var r = b.result;
+    if (r) {
+      h += '<div style="margin-top:.7rem;">';
+      if (r.shared_primer) h += '<div class="kt-card" style="border-color:' + (r.shared === 'reverse' ? '#8e44ad' : '#2980b9') + ';"><b style="font-size:.76rem;">\uD83D\uDCCC Shared ' + r.shared + ' primer</b> <span style="font-size:.7rem;color:#8a7f72;">one primer for the whole bin \u00B7 ' + r.shared_primer.full_seq.length + ' nt \u00B7 Tm ' + r.shared_primer.tm + ' \u00B0C \u00B7 carries no insert bases</span><div class="kt-prim">' + primHtml(r.shared_primer) + '</div></div>';
+      r.items.forEach(function (it, i) {
+        h += '<div class="kt-card" style="display:flex;gap:.45rem;align-items:flex-start;">' + (it.ok ? '<input type="checkbox" ' + (b.sel[i] ? 'checked' : '') + ' onchange="_kbSel(' + i + ',this.checked)" aria-label="Select" style="margin-top:.2rem;">' : '<span style="color:#c0392b;">\u2717</span>') +
+          '<div style="flex:1;min-width:0;"><b style="font-size:.78rem;">' + E(it.name) + '</b>' + (it.ok ? ' <span style="font-size:.7rem;color:#8a7f72;">' + it.insert_length + ' bp insert \u2192 ' + fmt(it.product_length) + ' bp product</span>' : '') +
+          (it.ok ? '<div class="kt-prim"><span style="color:#2980b9;">Fwd</span> ' + primHtml(it.forward) + ' <span style="color:#8a7f72;">(' + it.forward.full_seq.length + ' nt, Tm ' + it.forward.tm + ')</span>' + (r.shared === 'none' ? '<br><span style="color:#8e44ad;">Rev</span> ' + primHtml(it.reverse) + ' <span style="color:#8a7f72;">(' + it.reverse.full_seq.length + ' nt, Tm ' + it.reverse.tm + ')</span>' : (r.shared === 'forward' ? '<br><span style="color:#8e44ad;">Rev</span> ' + primHtml(it.reverse) + ' <span style="color:#8a7f72;">(' + it.reverse.full_seq.length + ' nt, Tm ' + it.reverse.tm + ')</span>' : '')) + '</div>' + (it.warnings || []).filter(function (w) { return !/fixed one, unchanged/.test(w); }).slice(0, 2).map(function (w) { return '<div style="font-size:.7rem;color:#8a6d3b;">\u26A0\uFE0F ' + E(w) + '</div>'; }).join('') : '<div style="font-size:.74rem;color:#c0392b;">' + E(it.error) + '</div>') + '</div></div>';
+      });
+      var nsel = Object.keys(b.sel).filter(function (k) { return b.sel[k]; }).length;
+      h += '<div class="kt-row"><button type="button" class="kt-b" onclick="_kbAdd(true)" style="color:#fff;background:#8E44AD;border:none;font-weight:600;">Save all\u2026</button><button type="button" class="kt-b" onclick="_kbAdd(false)" style="color:#8E44AD;border:1px solid #8E44AD;">Save selected\u2026</button><span style="font-size:.7rem;color:#8a7f72;">opens a box where you choose where each primer goes: its list, Pending, or skip</span></div></div>';
+    }
+    return h + '</div></div>';
+  }
+
+
+  var LIB_DNA = ['gblock', 'part', 'plasmid', 'kitpart'];
+  window._kbPickLib = function () {
+    if (typeof window._dlPick !== 'function') { toast2('The library table needs the Choose parts update', true); return; }
+    window._dlPick({ title: 'Add inserts from your lists', types: LIB_DNA, multi: true, okLabel: 'Add', onPick: async function (items) {
+      var b = Bin(), added = 0;
+      for (var i = 0; i < items.length; i++) { try { var d = await window._dlLoad(items[i]); if (!d.seq) continue; if (b.inserts.length === 1 && !clean(b.inserts[0].seq)) b.inserts.pop(); b.inserts.push({ name: d.name, seq: d.seq }); added++; } catch (e) { toast2('Could not load ' + items[i].name + ': ' + errText(e), true); } }
+      b.result = null; if (added) toast2('Added ' + added + ' insert' + (added === 1 ? '' : 's') + ' to the bin'); _clRender();
+    } });
+  };
+
+  /* ================= 2. the Ends tab: manual mode (add new ends) ================= */
+  var ENZ = { BsaI: ['GGTCTC', 1, 4], BsmBI: ['CGTCTC', 1, 4], BbsI: ['GAAGAC', 2, 4], SapI: ['GCTCTTC', 1, 3] };
+  function Ends() { var pd = _cl.pd; if (!pd.ends) pd.ends = { name: '', seq: '', source: '', leftTrim: '0', leftAdd: '', rightTrim: '0', rightAdd: '', enz: 'BsaI', ohL: '', ohR: '', pad: 'TT', result: null, loading: false, err: '', sel: { f: true, r: true } }; return pd.ends; }
+  window._ekSet = function (k, v) { var e = Ends(); e[k] = v; e.result = null; };
+  window._ekRedraw = function () { _clRender(); };
+  window._ekDNA = async function (val) { try { var d = await libDNA(val); if (!d) return; var e = Ends(); e.seq = d.seq; e.name = d.name; e.source = d.source; e.circ = d.topology === 'circular'; e.result = null; } catch (x) { toast2(errText(x), true); } _clRender(); };
+  window._ekLoaded = function () { if (!_cl.parsed || !_cl.parsed.seq) { toast2('Open a sequence first', true); return; } var e = Ends(), q = _cl.parsed; e.seq = q.seq; e.name = q.name || 'DNA'; e.source = q.name || 'open sequence'; e.circ = String(q.topology || '').toLowerCase() === 'circular'; e.result = null; _clRender(); };
+  window._ekBuild = function () {
+    var e = Ends(), z = ENZ[e.enz]; if (!z) { toast2('Choose an enzyme first', true); return; }
+    var l = clean(e.ohL), r = clean(e.ohR), pad = clean(e.pad);
+    if (l && l.length !== z[2]) { toast2(e.enz + ' leaves a ' + z[2] + ' base overhang: the start overhang needs ' + z[2] + ' letters', true); return; } if (r && r.length !== z[2]) { toast2(e.enz + ' leaves a ' + z[2] + ' base overhang: the end overhang needs ' + z[2] + ' letters', true); return; }
+    if (!l && !r) { toast2('Type the overhang you want at the start and/or the end', true); return; }
+    if (l) e.leftAdd = pad + z[0] + new Array(z[1] + 1).join('A') + l;
+    if (r) e.rightAdd = r + new Array(z[1] + 1).join('T') + rcs(z[0]) + rcs(pad);
+    e.result = null; _clRender();
+  };
+  window._ekDesign = async function () {
+    var e = Ends(); if (!clean(e.seq)) { toast2('Choose or paste the DNA first', true); return; }
+    e.loading = true; e.err = ''; e.result = null; _clRender();
+    try {
+      var k = _cl.pd.kld || {}, z = ENZ[e.enz] ? [e.enz] : null;
+      e.result = await api('POST', '/api/cloning/design-ends', { seq: clean(e.seq), left_trim: parseInt(e.leftTrim, 10) || 0, left_add: clean(e.leftAdd), right_trim: parseInt(e.rightTrim, 10) || 0, right_add: clean(e.rightAdd), annealing_tm_target: parseInt(k.tmTarget, 10) || 62, annealing_temp: annealTemp(), max_primer_length: parseInt(k.maxLen, 10) || 60, mg_conc: parseFloat(k.mgConc) || 1.5, criteria: (typeof _pdCriteriaPayload === 'function' ? _pdCriteriaPayload() : null), check_enzymes: (clean(e.leftAdd + e.rightAdd).indexOf(ENZ[e.enz] ? ENZ[e.enz][0] : '#') >= 0 || clean(e.leftAdd + e.rightAdd).indexOf(ENZ[e.enz] ? rcs(ENZ[e.enz][0]) : '#') >= 0) ? z : null });
+      e.sel = { f: true, r: true };
+    } catch (x) { e.err = errText(x); }
+    e.loading = false; _clRender();
+  };
+  window._ekSelect = function (w, on) { Ends().sel[w] = !!on; };
+  window._ekAdd = function (all) {
+    var e = Ends(), r = e.result; if (!r) return; var base = (e.name || 'DNA').replace(/\s+/g, '_'), parts = [];
+    if (all || e.sel.f) parts.push({ name: base + '_endF', seq: r.forward.full_seq, kind: 'primer' }); if (all || e.sel.r) parts.push({ name: base + '_endR', seq: r.reverse.full_seq, kind: 'primer' });
+    if (!parts.length) { toast2('Tick a primer first', true); return; }
+    popup(parts, 'Ends edit of ' + (e.name || 'DNA') + ' (' + (r.left_add ? '+' + r.left_add.length + ' start' : (r.left_trim ? '\u2212' + r.left_trim + ' start' : 'start unchanged')) + ', ' + (r.right_add ? '+' + r.right_add.length + ' end' : (r.right_trim ? '\u2212' + r.right_trim + ' end' : 'end unchanged')) + ')', 'ends', explainManual());
+  };
+  function manualHtml() {
+    var e = Ends(); styles(); lists(); var L = clean(e.seq).length;
+    var h = '<p style="font-size:.78rem;color:#8a7f72;margin:0 0 .6rem;line-height:1.5;">Change the <b style="color:#4a4139;">sticky ends of a linear piece of DNA</b> (a gBlock, say) at <b style="color:#4a4139;">both ends at once</b>. This is a <b style="color:#4a4139;">normal PCR</b>, not an inverse one: the forward primer anneals at the start of the DNA and the reverse at its end, and the new end sequences ride on their 5\u2032 tails. You can also trim bases off an end.</p>';
+    h += '<div class="kt-row" style="margin-top:0;"><span class="kt-lab" style="min-width:34px;">DNA</span><input class="kt-in" list="kt-dna-list" placeholder="search your library (gBlocks, parts, plasmids)\u2026" onchange="_ekDNA(this.value)" style="flex:1 1 200px;"><button type="button" class="kt-b" onclick="_ekLoaded()" style="color:#5b7a5e;border:1px solid #5b7a5e;">Use open sequence</button></div>';
+    h += '<textarea class="kt-in kt-seq" rows="2" placeholder="or paste the DNA here" oninput="_ekSet(\'seq\',this.value);_ekSet(\'source\',\'pasted\')" onchange="_ekRedraw()" style="width:100%;margin-top:.35rem;">' + E(e.seq) + '</textarea>';
+    h += '<div style="font-size:.72rem;color:#6b6054;margin-top:.25rem;">' + (L ? E(e.source || 'DNA') + ' \u00B7 <b>' + fmt(L) + ' bp</b>' + (e.circ ? ' <span style="color:#c0392b;">circular: this tool is for linear DNA</span>' : '') : 'No DNA yet.') + '</div>';
+    [['left', 'Start (5\u2032 end)', 'leftTrim', 'leftAdd', 'Trim first', 'Add at the start'], ['right', 'End (3\u2032 end)', 'rightTrim', 'rightAdd', 'Trim last', 'Add at the end']].forEach(function (s) {
+      h += '<div class="kt-card" style="margin-top:.45rem;"><span class="kt-lab">' + s[1] + '</span><div class="kt-row"><label style="font-size:.76rem;">' + s[4] + ' <input class="kt-in" type="number" min="0" value="' + E(e[s[2]]) + '" oninput="_ekSet(\'' + s[2] + '\',this.value)" style="width:70px;"> bp</label><label style="font-size:.76rem;flex:1 1 220px;display:flex;align-items:center;gap:.3rem;">' + s[5] + ' <input class="kt-in kt-seq" value="' + E(e[s[3]]) + '" placeholder="new bases (top strand, 5\u2032\u21923\u2032)" oninput="_ekSet(\'' + s[3] + '\',this.value)" style="flex:1;"></label></div></div>';
+    });
+    h += '<div class="kt-card" style="margin-top:.45rem;background:#faf8f4;"><span class="kt-lab">Build sticky ends with an enzyme</span><div class="kt-row"><select class="kt-in" onchange="_ekSet(\'enz\',this.value)">' + Object.keys(ENZ).map(function (k) { return '<option ' + (e.enz === k ? 'selected' : '') + '>' + k + '</option>'; }).join('') + '</select>' +
+      '<label style="font-size:.76rem;">start overhang <input class="kt-in kt-seq" value="' + E(e.ohL) + '" oninput="_ekSet(\'ohL\',this.value)" style="width:70px;" placeholder="e.g. CGTT"></label><label style="font-size:.76rem;">end overhang <input class="kt-in kt-seq" value="' + E(e.ohR) + '" oninput="_ekSet(\'ohR\',this.value)" style="width:70px;" placeholder="e.g. GCTA"></label><label style="font-size:.76rem;">padding <input class="kt-in kt-seq" value="' + E(e.pad) + '" oninput="_ekSet(\'pad\',this.value)" style="width:64px;"></label><button type="button" class="kt-b" onclick="_ekBuild()" style="color:#4682B4;border:1px solid #4682B4;">Fill in the two ends</button></div>' +
+      '<div style="font-size:.7rem;color:#8a7f72;margin-top:.25rem;line-height:1.4;">The overhangs are written as they will read on the top strand of the finished fragment. The start gets <i>padding + site + spacer + overhang</i>; the end gets the mirror image. Edit the two boxes above afterwards if you want something different.</div></div>';
+    h += annealBox();
+    h += '<div class="kt-row"><button type="button" class="kt-b" onclick="_ekDesign()" ' + (e.loading ? 'disabled ' : '') + 'style="padding:.45rem 1rem;font-size:.82rem;font-weight:600;color:#fff;background:#5b7a5e;border:none;">' + (e.loading ? 'Designing\u2026' : 'Design end primers') + '</button></div>';
+    if (e.err) h += '<div style="font-size:.76rem;color:#c0392b;margin-top:.4rem;">' + E(e.err) + '</div>';
+    var r = e.result;
+    if (r) {
+      h += '<div style="margin-top:.7rem;"><div class="kt-card" style="border-color:' + (r.verified ? '#5b7a5e' : '#e67e22') + ';">' + (r.verified ? '<b style="color:#2f5236;font-size:.78rem;">\u2713 Verified</b>' : '<b style="color:#a85a0c;font-size:.78rem;">Not verified</b>') + ' <span style="font-size:.74rem;color:#6b6054;">a simulated PCR with these primers gives the <b>' + fmt(r.product_length) + ' bp</b> product' + (r.left_trim || r.right_trim ? ' (' + (r.left_trim ? r.left_trim + ' bp off the start' : '') + (r.left_trim && r.right_trim ? ', ' : '') + (r.right_trim ? r.right_trim + ' bp off the end' : '') + ')' : '') + '</span>' +
+        '<div class="kt-prim" style="margin-top:.35rem;"><span style="background:#e8f2fb;">' + E(r.left_add) + '</span>' + (r.left_add ? ' ' : '') + '<span style="color:#8a7f72;">\u2026' + fmt(r.core_length) + ' bp of your DNA\u2026</span>' + (r.right_add ? ' ' : '') + '<span style="background:#f3e8f8;">' + E(r.right_add) + '</span></div></div>';
+      [['f', 'Forward', r.forward, '#2980b9'], ['r', 'Reverse', r.reverse, '#8e44ad']].forEach(function (p) { h += '<div class="kt-card" style="display:flex;gap:.45rem;align-items:flex-start;"><input type="checkbox" ' + (e.sel[p[0]] ? 'checked' : '') + ' onchange="_ekSelect(\'' + p[0] + '\',this.checked)" aria-label="Select ' + p[1] + '" style="margin-top:.2rem;"><div style="flex:1;min-width:0;"><b style="font-size:.78rem;color:' + p[3] + ';">' + p[1] + '</b> <span style="font-size:.7rem;color:#8a7f72;">' + p[2].full_seq.length + ' nt \u00B7 tail ' + (p[2].tail || '').length + ' + anneal ' + (p[2].annealing || '').length + ' \u00B7 Tm ' + p[2].tm + ' \u00B0C \u00B7 GC ' + p[2].gc_percent + '%</span><div class="kt-prim">' + primHtml(p[2]) + '</div></div></div>'; });
+      (r.warnings || []).forEach(function (w) { h += '<div style="font-size:.74rem;color:#8a6d3b;">\u26A0\uFE0F ' + E(w) + '</div>'; });
+      h += '<div class="kt-row"><button type="button" class="kt-b" onclick="_ekAdd(true)" style="color:#fff;background:#8E44AD;border:none;font-weight:600;">Save all\u2026</button><button type="button" class="kt-b" onclick="_ekAdd(false)" style="color:#8E44AD;border:1px solid #8E44AD;">Save selected\u2026</button><span style="font-size:.7rem;color:#8a7f72;">opens a box where you choose where each primer goes: its list, Pending, or skip</span></div></div>';
+    }
+    return h;
+  }
+
+
+  /* ================= 2b. EDIT EXISTING STICKY ENDS (the default Ends mode) ================= */
+  var ENZ_LIST = ['BsaI', 'BsmBI', 'BbsI', 'SapI', 'AarI'];
+  function newItem() { return { name: '', seq: '', source: '', circ: false, sites: null, finding: false, newOh: {}, err: '', annotations: [] }; }
+  function Ed() { var pd = _cl.pd; if (!pd.ends2) pd.ends2 = { mode: 'edit', enz: { BsaI: true }, items: [newItem()], result: null, loading: false, err: '', sel: {} }; return pd.ends2; }
+  function enzList() { var e = Ed(); return ENZ_LIST.filter(function (k) { return e.enz[k]; }); }
+  function siteKey(s) { return s.enzyme + ':' + s.pos + ':' + s.strand; }
+  async function findSites(i) {
+    var it = Ed().items[i]; if (!it) return; var seq = clean(it.seq), en = enzList();
+    if (!seq || !en.length || /[^ACGT]/.test(seq)) { it.sites = seq ? [] : null; it.err = /[^ACGT]/.test(seq) ? 'The DNA can only contain A, C, G and T' : ''; _clRender(); return; }
+    it.finding = true; it.err = '';
+    try { it.sites = (await api('POST', '/api/cloning/find-enzyme-sites', { seq: seq, enzymes: en })).sites; } catch (x) { it.sites = []; it.err = errText(x); }
+    it.finding = false; _clRender();
+  }
+  function findAll() { Ed().items.forEach(function (it, i) { if (clean(it.seq)) findSites(i); }); }
+
+  window._e2PickLib = function () {
+    if (typeof window._dlPick !== 'function') { toast2('The library table needs the Choose parts update', true); return; }
+    window._dlPick({ title: 'Add DNAs to the bin from your lists', types: LIB_DNA, multi: true, okLabel: 'Add', onPick: async function (items) {
+      var e = Ed(), added = [];
+      for (var i = 0; i < items.length; i++) {
+        try { var d = await window._dlLoad(items[i]); if (!d.seq) continue; if (e.items.length === 1 && !clean(e.items[0].seq)) e.items.pop(); var it = newItem(); it.name = d.name; it.seq = d.seq; it.source = items[i].name + ' (' + items[i].type + ')'; it.circ = d.topology === 'circular'; it.annotations = d.annotations || []; e.items.push(it); added.push(e.items.length - 1); }
+        catch (x) { toast2('Could not load ' + items[i].name + ': ' + errText(x), true); }
+      }
+      e.result = null; if (added.length) toast2('Added ' + added.length + ' DNA' + (added.length === 1 ? '' : 's') + ' to the bin'); _clRender(); added.forEach(function (n) { findSites(n); });
+    } });
+  };
+
+  window._e2FillSet = function (k, v) { Ed()[k] = v; };
+  function fillSites(skipIdx, vL, vR) {
+    var e = Ed(), set = 0, skipped = 0;
+    e.items.forEach(function (it, n) {
+      if (n === skipIdx || !it.sites) return;
+      it.sites.forEach(function (s) {
+        if (!s.editable) return; var v = s.location === 'left end' ? vL : (s.location === 'right end' ? vR : ''); if (!v) return;
+        if (v.length !== s.overhang.length) { skipped++; return; } it.newOh[siteKey(s)] = v; set++;
+      });
+    });
+    e.result = null; return { set: set, skipped: skipped };
+  }
+  function fillMsg(r) { return 'Filled ' + r.set + ' site' + (r.set === 1 ? '' : 's') + (r.skipped ? '; skipped ' + r.skipped + ' whose sticky part is a different length' : ''); }
+  window._e2FillDown = function () {
+    var e = Ed(), vL = clean(e.fillL), vR = clean(e.fillR);
+    if (!vL && !vR) { toast2('Type the start and/or end sticky part to fill down first', true); return; }
+    if (/[^ACGT]/.test(vL + vR)) { toast2('Sticky parts can only contain A, C, G and T', true); return; }
+    var r = fillSites(-1, vL, vR); toast2(r.set ? fillMsg(r) : 'No editable site matched: nothing was filled', !r.set); _clRender();
+  };
+  window._e2FillOne = function (i, key) {
+    var e = Ed(), src = e.items[i], s0 = (src.sites || []).filter(function (s) { return siteKey(s) === key; })[0], v = clean(src.newOh[key]);
+    if (!s0 || !v) { toast2('Type the new sticky part here first', true); return; }
+    if (/[^ACGT]/.test(v)) { toast2('Sticky parts can only contain A, C, G and T', true); return; }
+    src.newOh[key] = v;                                              // the box you copied from is tidied to match the copies
+    var r = fillSites(i, s0.location === 'left end' ? v : '', s0.location === 'right end' ? v : ''); toast2(r.set ? fillMsg(r) : 'No other DNA has a matching end to fill', !r.set); _clRender();
+  };
+
+  /* ---- match a vector: its sites, the sticky ends its cut leaves, and what an insert needs to join it ---- */
+  function Vec() { var e = Ed(); if (!e.vec) e.vec = { name: '', seq: '', circ: true, source: '', enzyme: '', data: null, pick: 0, finding: false, err: '', chain: true, paste: false }; return e.vec; }
+  function vecEnz() { var v = Vec(), en = enzList(); if (en.indexOf(v.enzyme) < 0) v.enzyme = en[0] || ''; return v.enzyme; }
+  async function vecFind() {
+    var v = Vec(), seq = clean(v.seq), en = vecEnz(); v.data = null; v.err = '';
+    if (!seq) { _clRender(); return; }
+    if (/[^ACGT]/.test(seq)) { v.err = 'The vector can only contain A, C, G and T. If this came from a file: SnapGene .dna files are not supported, so export it as GenBank or FASTA.'; _clRender(); return; }
+    if (!en) { v.err = 'Tick an enzyme first'; _clRender(); return; }
+    v.finding = true; _clRender();
+    try { v.data = await api('POST', '/api/cloning/vector-overhangs', { seq: seq, circular: v.circ, enzyme: en, n_inserts: Math.max(1, Ed().items.filter(function (it) { return clean(it.seq); }).length) }); v.pick = v.data.recommended == null ? 0 : v.data.recommended; }
+    catch (x) { v.err = errText(x); }
+    v.finding = false; _clRender();
+  }
+  function parseSeqFile(txt, fname) {
+    var name = String(fname || 'vector').replace(/\.[^.]+$/, ''), circ = true, seq = '', m = txt.match(/^LOCUS[^\n]*/m);
+    if (m) { var f = m[0].split(/\s+/); name = f[1] || name; circ = !/linear/i.test(m[0]); var o = txt.search(/^ORIGIN/m); seq = o >= 0 ? txt.slice(o + 6).split('//')[0] : ''; }
+    else if (txt.charAt(0) === '>') { var ls = txt.split(/\r?\n/); name = (ls[0].slice(1).trim().split(/\s+/)[0]) || name; circ = !/linear/i.test(ls[0]); seq = ls.slice(1).join(''); }
+    else seq = txt;
+    return { name: name, seq: seq.replace(/[^A-Za-z]/g, '').toUpperCase(), circ: circ };
+  }
+  window._e2VecLib = function () {
+    if (typeof window._dlPick !== 'function') { toast2('The library table needs the Choose parts update', true); return; }
+    window._dlPick({ title: 'Choose the vector', types: LIB_DNA, multi: false, okLabel: 'Use', onPick: async function (items) {
+      try { var d = await window._dlLoad(items[0]), v = Vec(); v.name = d.name; v.seq = d.seq; v.circ = d.topology !== 'linear'; v.source = items[0].name + ' (' + items[0].type + ')'; v.paste = false; v.annotations = d.annotations || []; vecFind(); } catch (x) { toast2(errText(x), true); }
+    } });
+  };
+  window._e2VecDNA = async function (val) { try { var d = await libDNA(val); if (!d) return; var v = Vec(); v.name = d.name; v.seq = d.seq; v.circ = d.topology !== 'linear'; v.source = d.source; v.annotations = d.annotations || []; vecFind(); } catch (x) { toast2(errText(x), true); } };
+  window._e2VecLoaded = function () { if (!_cl.parsed || !_cl.parsed.seq) { toast2('Open a sequence first', true); return; } var v = Vec(), q = _cl.parsed; v.name = q.name || 'vector'; v.seq = q.seq; v.circ = String(q.topology || '').toLowerCase() !== 'linear'; v.source = (q.name || 'open sequence'); v.annotations = q.annotations || []; vecFind(); };
+  window._e2VecFile = function (inp) {
+    var f = inp.files && inp.files[0]; if (!f) return; var rd = new FileReader();
+    rd.onload = function () { var p = parseSeqFile(String(rd.result || ''), f.name), v = Vec(); v.name = p.name; v.seq = p.seq; v.circ = p.circ; v.source = f.name + ' (uploaded)'; v.annotations = []; vecFind(); inp.value = ''; };
+    rd.onerror = function () { toast2('Could not read that file', true); }; rd.readAsText(f);
+  };
+  window._e2VecSeq = function (s) { var v = Vec(); v.seq = s; v.source = 'pasted'; v.data = null; v.annotations = []; };
+  window._e2VecCommit = function () { vecFind(); };
+  window._e2VecPaste = function () { var v = Vec(); v.paste = !v.paste; _clRender(); };
+  window._e2VecEnz = function (k) { Vec().enzyme = k; vecFind(); };
+  window._e2VecTopo = function (c) { Vec().circ = !!c; vecFind(); };
+  window._e2VecPick = function (i) { Vec().pick = i; _clRender(); };
+  window._e2VecChain = function (on) { Vec().chain = !!on; };
+  window._e2VecFill = async function () {
+    var e = Ed(), v = Vec(), d = v.data; if (!d || !d.fragments.length) { toast2('Give it a vector with the enzyme\u2019s sites first', true); return; }
+    var f = d.fragments[v.pick], en = d.enzyme, w = d.overhang_len, elig = [];
+    e.items.forEach(function (it, n) {
+      if (!it.sites) return;
+      var Ls = it.sites.filter(function (s) { return s.editable && s.enzyme === en && s.location === 'left end' && s.overhang.length === w; })[0], Rs = it.sites.filter(function (s) { return s.editable && s.enzyme === en && s.location === 'right end' && s.overhang.length === w; })[0];
+      if (Ls && Rs) elig.push({ n: n, L: Ls, R: Rs });
+    });
+    if (!elig.length) { toast2('No DNA in the bin has an editable ' + en + ' site at both its start and its end (with a ' + w + '-base sticky part)', true); return; }
+    var chain = null, note = '';
+    if (v.chain && elig.length > 1) {
+      try { var d2 = await api('POST', '/api/cloning/vector-overhangs', { seq: clean(v.seq), circular: v.circ, enzyme: en, n_inserts: elig.length }), f2 = d2.fragments[v.pick]; chain = f2.chain; if (!f2.chain_fully_distinct) note = ' (not every junction could be kept 2 bases apart)'; } catch (x) { toast2(errText(x), true); return; }
+    }
+    elig.forEach(function (q, i) {
+      var a = chain ? chain[i] : f.insert_start, b = chain ? chain[i + 1] : f.insert_end;
+      e.items[q.n].newOh[siteKey(q.L)] = a; e.items[q.n].newOh[siteKey(q.R)] = b;
+    });
+    e.fillL = f.insert_start; e.fillR = f.insert_end; e.result = null;
+    var skipped = e.items.length - elig.length;
+    toast2(chain ? 'Chained ' + elig.length + ' DNAs in the bin order: ' + chain.join(' \u2192 ') + note + (skipped ? '; ' + skipped + ' skipped (no editable ' + en + ' ends)' : '') : 'Filled ' + elig.length + ' DNA' + (elig.length === 1 ? '' : 's') + ' with START ' + f.insert_start + ' and END ' + f.insert_end + (skipped ? '; ' + skipped + ' skipped (no editable ' + en + ' ends)' : ''));
+    _clRender();
+  };
+  function vecCard() {
+    var v = Vec(), e = Ed(), en = vecEnz(), d = v.data, L = clean(v.seq).length;
+    var h = '<div class="kt-card" style="margin-top:.45rem;border-color:#8E44AD;"><span class="kt-lab" style="color:#8E44AD;">Match a vector</span><div style="font-size:.74rem;color:#8a7f72;margin:.15rem 0 .1rem;line-height:1.45;">Give it your destination vector. It finds the enzyme\u2019s sites, works out the sticky ends its cut leaves on the backbone, and fills in the <b>compatible</b> sticky parts for the start and end of your insert.</div>';
+    h += '<div class="kt-row"><label style="font-size:.76rem;">cut with <select class="kt-in" onchange="_e2VecEnz(this.value)">' + (enzList().length ? enzList().map(function (k) { return '<option ' + (en === k ? 'selected' : '') + '>' + k + '</option>'; }).join('') : '<option>(tick an enzyme)</option>') + '</select></label>' +
+      '<button type="button" class="kt-b" onclick="_e2VecLib()" style="color:#8E44AD;border:1px solid #8E44AD;font-weight:600;">Choose from your lists\u2026</button><button type="button" class="kt-b" onclick="_e2VecLoaded()" style="color:#5b7a5e;border:1px solid #5b7a5e;">Use open sequence</button>' +
+      '<label class="kt-b" style="color:#4682B4;border:1px solid #4682B4;display:inline-block;">Upload a file\u2026<input type="file" accept=".gb,.gbk,.genbank,.fa,.fasta,.fna,.txt,.seq" onchange="_e2VecFile(this)" style="display:none;"></label><button type="button" class="kt-b" onclick="_e2VecPaste()" style="color:#6b6054;border:1px solid #d5cec0;">Paste</button></div>';
+    if (v.paste) h += '<textarea class="kt-in kt-seq" rows="2" placeholder="paste the vector sequence" oninput="_e2VecSeq(this.value)" onchange="_e2VecCommit()" style="width:100%;margin-top:.35rem;">' + E(v.seq) + '</textarea>';
+    h += '<div style="font-size:.72rem;color:#6b6054;margin-top:.25rem;">' + (L ? E(v.source || 'vector') + ' \u00B7 <b>' + fmt(L) + ' bp</b> \u00B7 ' + (v.circ ? 'circular' : 'linear') + ' <button type="button" class="kt-b" onclick="_e2VecTopo(' + (v.circ ? 'false' : 'true') + ')" style="padding:.05rem .4rem;font-size:.66rem;color:#8a7f72;border:1px solid #d5cec0;">switch to ' + (v.circ ? 'linear' : 'circular') + '</button>' : 'No vector yet.') + (v.finding ? ' \u00B7 looking for sites\u2026' : '') + '</div>';
+    if (v.err) h += '<div style="font-size:.74rem;color:#c0392b;margin-top:.25rem;">' + E(v.err) + '</div>';
+    if (d) {
+      if (!d.sites.length) h += '<div style="font-size:.76rem;color:#8a7f72;margin-top:.3rem;">No ' + E(d.enzyme) + ' site found in this vector.</div>';
+      d.sites.forEach(function (s) { h += '<div class="kt-site"><span class="kt-lab">' + E(s.enzyme) + '</span><span>site at base ' + s.site_start + '\u2013' + s.site_end + ' (' + s.strand + ' strand)</span>' + (s.cuts ? '<span>\u2192 cut leaves sticky part <b class="kt-seq">' + E(s.overhang) + '</b></span>' : '<span style="color:#8a7f72;">cuts outside the sequence</span>') + '</div>'; });
+      if (d.fragments.length) {
+        h += '<div style="font-size:.72rem;color:#6b6054;margin:.35rem 0 .1rem;">Pieces the digest makes' + (d.fragments.length > 1 ? ' (choose the backbone):' : ':') + '</div>';
+        d.fragments.forEach(function (f, i) { h += '<label style="display:flex;gap:.4rem;align-items:flex-start;font-size:.76rem;padding:.15rem 0;cursor:pointer;"><input type="radio" name="e2vp" ' + (v.pick === i ? 'checked' : '') + ' onchange="_e2VecPick(' + i + ')" style="margin-top:.15rem;"><span><b>' + fmt(f.length) + ' bp</b> \u00B7 ends <b class="kt-seq">' + E(f.left_overhang) + '</b> \u2026 <b class="kt-seq">' + E(f.right_overhang) + '</b> \u00B7 ' + (f.sites_inside ? '<span style="color:#a85a0c;">still has ' + f.sites_inside + ' site' + (f.sites_inside === 1 ? '' : 's') + '</span>' : 'no sites left') + (d.recommended === i ? ' <span style="color:#2f5236;font-weight:600;">\u2190 the backbone</span>' : '') + '</span></label>'; });
+        var f = d.fragments[v.pick];
+        if (f) {
+          h += '<div style="margin-top:.4rem;padding:.45rem .6rem;background:#f4eef8;border-radius:5px;font-size:.8rem;line-height:1.5;">An insert for this backbone must <b>START</b> with <b class="kt-seq" style="color:#6c3483;">' + E(f.insert_start) + '</b> and <b>END</b> with <b class="kt-seq" style="color:#6c3483;">' + E(f.insert_end) + '</b>.</div>';
+          (f.warnings || []).forEach(function (w) { h += '<div style="font-size:.72rem;color:#8a6d3b;margin-top:.15rem;">\u26A0\uFE0F ' + E(w) + '</div>'; });
+          h += '<div class="kt-row">' + (e.items.length > 1 ? '<label style="font-size:.76rem;display:flex;align-items:center;gap:.3rem;"><input type="checkbox" ' + (v.chain ? 'checked' : '') + ' onchange="_e2VecChain(this.checked)"> chain the bin <span style="color:#8a7f72;">(in the order below: the first starts with ' + E(f.insert_start) + ', the last ends with ' + E(f.insert_end) + ', and each junction in between gets its own distinct sticky part)</span></label>' : '') + '<button type="button" class="kt-b" onclick="_e2VecFill()" style="color:#fff;background:#8E44AD;border:none;font-weight:600;">\u2B07 Fill the ' + (e.items.length > 1 ? 'bin' : 'start and end boxes') + '</button></div>';
+        }
+      }
+    }
+    return h + '</div>';
+  }
+  window._e2Mode = function (m) { Ed().mode = m; _clRender(); };
+  window._e2Enz = function (k, on) { var e = Ed(); e.enz[k] = !!on; e.result = null; e.items.forEach(function (it) { it.sites = null; it.newOh = {}; }); findAll(); if (e.vec && e.vec.seq) vecFind(); else _clRender(); };
+  window._e2AddDNA = function () { var e = Ed(); e.items.push(newItem()); e.result = null; _clRender(); };
+  window._e2Remove = function (i) { var e = Ed(); e.items.splice(i, 1); if (!e.items.length) e.items.push(newItem()); e.result = null; _clRender(); };
+  window._e2Name = function (i, v) { Ed().items[i].name = v; Ed().result = null; };
+  window._e2Seq = function (i, v) { var it = Ed().items[i]; it.seq = v; it.source = 'pasted'; it.sites = null; it.newOh = {}; it.annotations = []; Ed().result = null; };
+  window._e2Commit = function (i) { findSites(i); };
+  window._e2DNA = async function (i, val) { try { var d = await libDNA(val); if (!d) return; var it = Ed().items[i]; it.seq = d.seq; it.name = it.name || d.name; it.source = d.source; it.circ = d.topology === 'circular'; it.newOh = {}; it.annotations = d.annotations || []; Ed().result = null; } catch (x) { toast2(errText(x), true); } findSites(i); };
+  window._e2Loaded = function (i) { if (!_cl.parsed || !_cl.parsed.seq) { toast2('Open a sequence first', true); return; } var it = Ed().items[i], q = _cl.parsed; it.seq = q.seq; it.name = it.name || q.name || 'DNA'; it.source = q.name || 'open sequence'; it.circ = String(q.topology || '').toLowerCase() === 'circular'; it.newOh = {}; it.annotations = q.annotations || []; Ed().result = null; findSites(i); };
+  window._e2Oh = function (i, key, v) { Ed().items[i].newOh[key] = v; Ed().result = null; };
+  window._e2Sel = function (i, on) { Ed().sel[i] = !!on; };
+  window._e2CopySeq = function (i) { var r = Ed().result, it = r && r.items[i]; if (!it || !it.product_seq) return; try { navigator.clipboard.writeText('>' + it.name.replace(/\s+/g, '_') + '_edited\n' + it.product_seq).then(function () { toast2('Copied the edited gBlock (FASTA)'); }, function () { toast2('Copying was blocked by the browser', true); }); } catch (x) { toast2('Copying is not available here', true); } };
+  window._e2Design = async function () {
+    var e = Ed(), k = _cl.pd.kld || {}, items = [];
+    e.items.forEach(function (it, n) {
+      if (!clean(it.seq) || !it.sites) return;
+      var ch = it.sites.filter(function (s) { var v = clean(it.newOh[siteKey(s)]); return s.editable && v && v !== s.overhang; }).map(function (s) { return { enzyme: s.enzyme, pos: s.pos, strand: s.strand, new_overhang: clean(it.newOh[siteKey(s)]) }; });
+      if (ch.length) items.push({ name: it.name || ('DNA ' + (n + 1)), seq: clean(it.seq), changes: ch, annotations: it.annotations || [] });
+    });
+    if (!items.length) { toast2('Type a new sticky part for at least one end first', true); return; }
+    e.loading = true; e.err = ''; e.result = null; _clRender();
+    var vv = Vec(), vecPayload = (vv.data && clean(vv.seq) && vv.data.fragments && vv.data.fragments.length) ? { name: vv.name || 'vector', seq: clean(vv.seq), annotations: vv.annotations || [], enzyme: vv.data.enzyme } : null;
+    try { e.result = await api('POST', '/api/cloning/design-ends-edit', { items: items, vector: vecPayload, enzymes: enzList(), annealing_tm_target: parseInt(k.tmTarget, 10) || 62, annealing_temp: annealTemp(), max_primer_length: parseInt(k.maxLen, 10) || 60, mg_conc: parseFloat(k.mgConc) || 1.5, criteria: (typeof _pdCriteriaPayload === 'function' ? _pdCriteriaPayload() : null) }); e.sel = {}; e.result.items.forEach(function (r, i) { if (r.ok) e.sel[i] = true; }); }
+    catch (x) { e.err = errText(x); }
+    e.loading = false; _clRender();
+  };
+  window._e2Send = function (all) {
+    var e = Ed(), r = e.result; if (!r) return;
+    var parts = r.parts.filter(function (p) { return all || (p.requires_all ? p.items.every(function (i) { return e.sel[i]; }) : p.items.some(function (i) { return e.sel[i]; })); }).map(function (p) { return { name: p.name, seq: p.seq, kind: p.kind, dest: p.dest, note: p.note, use: p.use, annotations: p.annotations, topology: p.topology }; });
+    if (!parts.length) { toast2('Tick at least one DNA first', true); return; }
+    var names = r.items.filter(function (x, i) { return x.ok && (all || e.sel[i]); }).map(function (x) { return x.name; });
+    popup(parts, 'Sticky-end edit of ' + names.slice(0, 3).join(', ') + (names.length > 3 ? ' +' + (names.length - 3) : '') + ' (' + names.length + ' DNA)', 'ends-edit', explainEdit());
+  };
+  function markPrimer(p) {
+    var f = p.full_seq || '', t = (p.tail || '').length;
+    if (!p.mark) return '5\u2032-<span style="color:#8a7f72;">' + E(f.slice(0, t)) + '</span><b>' + E(f.slice(t)) + '</b>-3\u2032';
+    var a = p.mark[0], b = p.mark[1], out = '5\u2032-', pieces = [[0, a, 0], [a, b, 1], [b, f.length, 0]];
+    pieces.forEach(function (pc) { var s = f.slice(pc[0], pc[1]); if (!s) return; if (pc[2]) out += '<span class="kt-mut">' + E(s) + '</span>'; else out += (pc[0] < t ? '<span style="color:#8a7f72;">' + E(s.slice(0, Math.max(0, t - pc[0]))) + '</span><b>' + E(s.slice(Math.max(0, t - pc[0]))) + '</b>' : '<b>' + E(s) + '</b>'); });
+    return out + '-3\u2032';
+  }
+  function itemCard(it, i) {
+    var L = clean(it.seq).length, h = '<div class="kt-card" style="margin-top:.45rem;"><div style="display:flex;gap:.4rem;align-items:center;"><span class="kt-lab">DNA ' + (i + 1) + '</span><input class="kt-in" value="' + E(it.name) + '" placeholder="name" oninput="_e2Name(' + i + ',this.value)" style="flex:1;" aria-label="Name"><button type="button" class="kt-b" onclick="_e2Remove(' + i + ')" style="color:#c0392b;border:1px solid #e8b4b0;" aria-label="Remove">\u2715</button></div>';
+    h += '<div class="kt-row"><input class="kt-in" list="kt-dna-list" placeholder="search your library (gBlocks, parts, plasmids)\u2026" onchange="_e2DNA(' + i + ',this.value)" style="flex:1 1 200px;"><button type="button" class="kt-b" onclick="_e2Loaded(' + i + ')" style="color:#5b7a5e;border:1px solid #5b7a5e;">Use open sequence</button></div>';
+    h += '<textarea class="kt-in kt-seq" rows="2" placeholder="or paste the DNA here" oninput="_e2Seq(' + i + ',this.value)" onchange="_e2Commit(' + i + ')" style="width:100%;margin-top:.35rem;">' + E(it.seq) + '</textarea>';
+    h += '<div style="font-size:.72rem;color:#6b6054;margin-top:.2rem;">' + (L ? E(it.source || 'DNA') + ' \u00B7 <b>' + fmt(L) + ' bp</b>' + (it.circ ? ' <span style="color:#c0392b;">circular: this tool is for linear DNA</span>' : '') : 'No DNA yet.') + (it.finding ? ' \u00B7 looking for sites\u2026' : '') + '</div>';
+    if (it.err) h += '<div style="font-size:.74rem;color:#c0392b;">' + E(it.err) + '</div>';
+    if (it.sites) {
+      if (!it.sites.length) h += '<div style="font-size:.76rem;color:#8a7f72;margin-top:.35rem;">No ' + enzList().join(' / ') + ' site found in this DNA. If it needs one, use <b>Add new ends</b>.</div>';
+      it.sites.forEach(function (s) {
+        var key = siteKey(s);
+        h += '<div class="kt-site"><span class="kt-lab">' + E(s.enzyme) + '</span><span>site at base ' + s.site_start + '\u2013' + s.site_end + ' (' + s.strand + ' strand)</span><span>\u2192 sticky part <b class="kt-seq">' + E(s.overhang || '\u2014') + '</b></span><span style="color:#8a7f72;">' + E(s.location) + '</span>' +
+          (s.editable ? '<label style="display:flex;align-items:center;gap:.25rem;">new <input class="kt-in kt-seq" value="' + E(it.newOh[key] || '') + '" maxlength="' + s.overhang.length + '" placeholder="' + s.overhang.length + ' nt" oninput="_e2Oh(' + i + ',\'' + key + '\',this.value)" style="width:' + Math.max(92, 46 + s.overhang.length * 9) + 'px;" aria-label="New sticky part">' + (Ed().items.length > 1 ? '<button type="button" class="kt-b" onclick="_e2FillOne(' + i + ',\'' + key + '\')" title="Copy this sticky part to the same end of every other DNA in the bin" style="padding:.15rem .45rem;color:#8E44AD;border:1px solid #8E44AD;">\u2B07 all</button>' : '') + '</label>' : '<span style="color:#8a7f72;flex-basis:100%;font-size:.7rem;">cannot be edited: ' + E(s.why) + '</span>') + '</div>';
+      });
+    }
+    return h + '</div>';
+  }
+  function editHtml() {
+    var e = Ed(); styles(); lists();
+    var h = '<p style="font-size:.78rem;color:#8a7f72;margin:0 0 .6rem;line-height:1.5;">Finds the <b style="color:#4a4139;">recognition site</b> of the enzyme(s) you choose, shows the <b style="color:#4a4139;">sticky part it would leave</b>, and designs a primer that <b style="color:#4a4139;">binds around that part and changes only it</b>. Everything else stays exactly as it is, and the product is the same length. One normal PCR on linear DNA, so the site has to be near an end of the DNA.</p>';
+    h += '<div class="kt-row" style="margin-top:0;"><span class="kt-lab">Enzymes</span>' + ENZ_LIST.map(function (k) { return '<label style="font-size:.78rem;display:flex;align-items:center;gap:.25rem;"><input type="checkbox" ' + (e.enz[k] ? 'checked' : '') + ' onchange="_e2Enz(\'' + k + '\',this.checked)"> ' + k + '</label>'; }).join('') + '</div>';
+    h += vecCard();
+    if (e.items.length > 1) h += '<div class="kt-card" style="margin-top:.45rem;background:#faf8f4;"><span class="kt-lab">Fill down the bin</span><div class="kt-row"><label style="font-size:.76rem;">start <input class="kt-in kt-seq" value="' + E(e.fillL || '') + '" oninput="_e2FillSet(\'fillL\',this.value)" placeholder="e.g. AGTC" style="width:84px;"></label><label style="font-size:.76rem;">end <input class="kt-in kt-seq" value="' + E(e.fillR || '') + '" oninput="_e2FillSet(\'fillR\',this.value)" placeholder="e.g. TCGA" style="width:84px;"></label><button type="button" class="kt-b" onclick="_e2FillDown()" style="color:#fff;background:#8E44AD;border:none;font-weight:600;">\u2B07 Fill down</button></div><div style="font-size:.7rem;color:#8a7f72;margin-top:.25rem;line-height:1.4;">Sets the new sticky part at the start and/or end of every DNA in the bin below (it replaces anything typed there). Sites whose sticky part is a different length are skipped. You can still change any one afterwards.</div></div>';
+    e.items.forEach(function (it, i) { h += itemCard(it, i); });
+    h += annealBox();
+    h += '<div class="kt-row"><button type="button" class="kt-b" onclick="_e2AddDNA()" style="color:#5b7a5e;border:1px solid #5b7a5e;">+ Add DNA to the bin</button><button type="button" class="kt-b" onclick="_e2PickLib()" style="color:#8E44AD;border:1px solid #8E44AD;">+ Add DNAs from your lists\u2026</button><button type="button" class="kt-b" onclick="_e2Design()" ' + (e.loading ? 'disabled ' : '') + 'style="padding:.45rem 1rem;font-size:.82rem;font-weight:600;color:#fff;background:#5b7a5e;border:none;">' + (e.loading ? 'Designing\u2026' : 'Design primers') + '</button></div>';
+    if (e.err) h += '<div style="font-size:.76rem;color:#c0392b;margin-top:.4rem;">' + E(e.err) + '</div>';
+    var r = e.result;
+    if (r) {
+      h += '<div style="margin-top:.7rem;">';
+      r.items.forEach(function (it, i) {
+        if (!it.ok) { h += '<div class="kt-card" style="border-color:#c0392b;"><b style="font-size:.78rem;">' + E(it.name) + '</b><div style="font-size:.76rem;color:#c0392b;">' + E(it.error) + '</div></div>'; return; }
+        h += '<div class="kt-card"><div style="display:flex;gap:.45rem;align-items:flex-start;"><input type="checkbox" ' + (e.sel[i] ? 'checked' : '') + ' onchange="_e2Sel(' + i + ',this.checked)" aria-label="Select" style="margin-top:.2rem;"><div style="flex:1;min-width:0;"><b style="font-size:.8rem;">' + E(it.name) + '</b> <span style="font-size:.72rem;color:#8a7f72;">' + fmt(it.length) + ' bp \u2192 ' + fmt(it.product_length) + ' bp (same length) \u00B7 ' + (it.verified ? '<span style="color:#2f5236;font-weight:600;">\u2713 verified: only the sticky part differs</span>' : '<span style="color:#a85a0c;">not verified</span>') + '</span>';
+        it.changes.forEach(function (c) { h += '<div style="font-size:.76rem;margin-top:.3rem;">' + E(c.enzyme) + ' at the ' + (c.end === 'left' ? 'start' : 'end') + ' (site at base ' + (c.site_pos + 1) + ', ' + c.strand + ' strand): sticky part <b class="kt-seq">' + E(c.before) + '</b> \u2192 <b class="kt-seq" style="color:#a52a1f;">' + E(c.after) + '</b><div class="kt-prim" style="color:#6b6054;">\u2026' + E(c.context.replace(/\[|\]/g, function (m) { return m; })).replace('[', '<span class="kt-mut">').replace(']', '</span>') + '\u2026</div></div>'; });
+        [['Forward', it.forward, '#2980b9'], ['Reverse', it.reverse, '#8e44ad']].forEach(function (p) { h += '<div class="kt-prim"><b style="color:' + p[2] + ';">' + p[0] + '</b> <span style="color:#8a7f72;">' + (p[1].role === 'changed' ? 'covers the sticky part' : 'plain end primer') + ' \u00B7 ' + p[1].full_seq.length + ' nt \u00B7 Tm ' + p[1].tm + ' \u00B0C</span><br>' + markPrimer(p[1]) + '</div>'; });
+        (it.warnings || []).forEach(function (w) { h += '<div style="font-size:.72rem;color:#8a6d3b;margin-top:.15rem;">\u26A0\uFE0F ' + E(w) + '</div>'; });
+        h += '<div style="margin-top:.3rem;"><button type="button" class="kt-b" onclick="_e2CopySeq(' + i + ')" style="color:#4682B4;border:1px solid #4682B4;">Copy the edited gBlock</button></div></div></div></div>';
+      });
+      var as = r.assembly;
+      if (as) h += as.ok ? '<div class="kt-card" style="border-color:#5b7a5e;background:#f3f8f3;"><b style="font-size:.8rem;color:#2f5236;">\u2713 Assembled into ' + E(as.vector) + '</b> <span style="font-size:.74rem;color:#6b6054;">' + fmt(as.product_length) + ' bp circle \u00B7 ' + E(as.order.join(' \u2192 ')) + ' \u2192 (back to the start) \u00B7 cut with ' + E(as.enzyme) + '. It is offered below as a plasmid to save.</span></div>' : '<div class="kt-card" style="border-color:#c0392b;background:#fdf2f1;"><b style="font-size:.8rem;color:#a52a1f;">\u2717 These do not assemble into ' + E(as.vector) + '</b><div style="font-size:.74rem;color:#6b6054;margin-top:.2rem;">' + E(as.error || '') + '</div><div style="font-size:.72rem;color:#8a7f72;margin-top:.2rem;">Check that the start and end sticky parts match the vector (use <b>Match a vector</b> then <b>Fill</b>). The edited gBlocks can still be saved.</div></div>';
+      var cs = r.checks || [], bad = cs.filter(function (c) { return c.level === 'bad' || c.level === 'warn'; }).length;
+      h += '<div class="kt-card" style="border-color:' + (bad ? '#e67e22' : '#5b7a5e') + ';"><b style="font-size:.78rem;">' + (bad ? '\u26A0\uFE0F ' + bad + ' thing' + (bad === 1 ? '' : 's') + ' to look at' : '\u2713 Checks passed') + '</b> <span style="font-size:.7rem;color:#8a7f72;">overlapping and clashing primers, off-target binding, your primer list, and the sticky parts</span>';
+      var ico = { ok: '\u2713', info: '\u2139\uFE0F', warn: '\u26A0\uFE0F', bad: '\u274C' }, col = { ok: '#2f5236', info: '#6b6054', warn: '#8a6d3b', bad: '#a52a1f' };
+      ['bad', 'warn', 'ok', 'info'].forEach(function (lv) { cs.filter(function (c) { return c.level === lv; }).forEach(function (c) { h += '<div class="kt-chk" style="color:' + col[lv] + ';"><span>' + ico[lv] + '</span><span>' + E(c.text) + '</span></div>'; }); });
+      h += '</div><div class="kt-row"><button type="button" class="kt-b" onclick="_e2Send(true)" style="color:#fff;background:#8E44AD;border:none;font-weight:600;">Save all\u2026</button><button type="button" class="kt-b" onclick="_e2Send(false)" style="color:#8E44AD;border:1px solid #8E44AD;">Save selected\u2026</button><span style="font-size:.7rem;color:#8a7f72;">saves the edited gBlocks, the assembled plasmid (if a vector was used) and each distinct primer once; opens a box where you choose where each goes: its list, Pending, or skip</span></div></div>';
+    }
+    return h;
+  }
+  function endsHtml() {
+    var e = Ed(); styles();
+    var seg = function (m, label) { var on = e.mode === m; return '<button type="button" class="kt-b" onclick="_e2Mode(\'' + m + '\')" style="' + (on ? 'background:#5b7a5e;color:#fff;border:1px solid #5b7a5e;font-weight:600;' : 'color:#4a4139;border:1px solid #d5cec0;') + '">' + label + '</button>'; };
+    return '<div class="kt-row" style="margin:0 0 .6rem;">' + seg('edit', 'Edit existing sticky ends') + seg('manual', 'Add new ends (manual)') + '</div>' + (e.mode === 'manual' ? manualHtml() : editHtml());
+  }
+
+  /* ---- wire in ---- */
+  var needs = ['_clRenderKLDMode', '_clRenderPDPanel'], missing = needs.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length) { if (window.console) console.warn('kld-tools: not installed, missing ' + missing.join(', ')); return; }
+  var oKld = _clRenderKLDMode;
+  _clRenderKLDMode = function () { var h = oKld.apply(this, arguments); try { return h + binHtml(); } catch (e) { if (window.console) console.warn('kld-tools:', e && e.message ? e.message : e); return h; } };
+  var oPD = _clRenderPDPanel;
+  _clRenderPDPanel = function () {
+    var h = oPD.apply(this, arguments); if (!h) return h;
+    try {
+      var re = /<button onclick="_pdSetMode\('(custom|pcr|seq|kld)'\)"[^>]*>[\s\S]*?<\/button>/g, m, inactive = null, kldEnd = -1;
+      while ((m = re.exec(h))) { if (!inactive && m[0].indexOf('font-weight:400') >= 0) inactive = m[0]; if (m[1] === 'kld') kldEnd = m.index + m[0].length; }
+      if (kldEnd >= 0 && inactive) {
+        var tab = inactive.replace(/_pdSetMode\('[a-z]+'\)/, "_pdSetMode('ends')").replace(/>[^<]*<\/button>$/, '>\u2194\uFE0F Ends</button>');
+        if (_cl.pd.mode === 'ends') tab = tab.replace('font-weight:400', 'font-weight:600').replace('border-bottom:2px solid transparent', 'border-bottom:2px solid #5b7a5e');
+        h = h.slice(0, kldEnd) + tab + h.slice(kldEnd);
+        if (_cl.pd.mode === 'ends') { var empty = '<div style="padding:.9rem;"></div>'; var k = h.indexOf(empty); if (k >= 0) h = h.slice(0, k) + '<div style="padding:.9rem;">' + endsHtml() + '</div>' + h.slice(k + empty.length); }
+      }
+    } catch (e) { if (window.console) console.warn('kld-tools:', e && e.message ? e.message : e); }
+    return h;
+  };
+})();
+/* END (kld-tools) */
+
+
+/* BEGIN (gibson-simulate) */
+/* ── Gibson: Simulate (gibson-simulate) ───────────────────────────────────────────────────────────────────────────────────
+   A third sub-tab next to Design and Run. Choose two or more pieces of DNA (from your library, the sequence that is open, or pasted),
+   say for each whether it is amplified with a forward and reverse primer (chosen from your primer list or pasted) or used as it is, and
+   simulate: the PCRs are run, the products are joined by their overlaps (any orientation, and any order for up to four pieces), and every
+   junction is drawn strand by strand so you can see exactly what anneals. POST /api/cloning/gibson-simulate. Nothing is saved. */
+(function () {
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function fmt(n) { return Number(n).toLocaleString(); }
+  function errText(e) { var m = (e && e.message) ? e.message : String(e); try { var j = JSON.parse(m); if (j && j.detail) return typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch (x) {} return m; }
+  function toast2(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  function clean(s) { return String(s || '').replace(/\s+/g, '').toUpperCase(); }
+  function S() { var ad = _cl.ad; if (!ad.sim) ad.sim = { pieces: [], circular: true, minOverlap: 15, autoOrient: true, autoOrder: true, result: null, running: false, n: 0 }; return ad.sim; }
+  var DNA = {}, PR = {}, sig = '';
+  function styles() {
+    if (document.getElementById('ds-styles')) return;
+    var st = document.createElement('style'); st.id = 'ds-styles';
+    st.textContent = '.ds-card{border:1px solid #d5cec0;border-radius:6px;padding:.6rem .7rem;margin-bottom:.55rem;background:#fff}.ds-row{display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;margin-top:.4rem}' +
+      '.ds-in{padding:.28rem .4rem;border:1px solid #d5cec0;border-radius:3px;font-size:.78rem;box-sizing:border-box;min-width:0;font-family:inherit}.ds-seq{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.72rem}' +
+      '.ds-b{padding:.25rem .6rem;font-size:.72rem;border-radius:4px;cursor:pointer;background:#fff;font-family:inherit}.ds-lab{font-size:.66rem;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;font-weight:600}' +
+      '.ds-pre{margin:.25rem 0 .1rem;padding:.45rem .55rem;background:#faf8f4;border:1px solid #e8e2d8;border-radius:4px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.7rem;line-height:1.35;overflow-x:auto;white-space:pre}' +
+      '@media (max-width:640px){.ds-b{min-height:34px}.ds-in{min-height:34px;font-size:16px}}';
+    document.head.appendChild(st);
+  }
+  /* the searchable lists live outside the page's re-drawn area, so a library of thousands of primers is built once */
+  function lists() {
+    var seqs = _cl.sequences || [], s2 = seqs.length + ':' + (seqs[0] ? seqs[0].id : '') + ':' + (seqs.length ? seqs[seqs.length - 1].id : '');
+    if (s2 === sig && document.getElementById('ds-dna-list')) return; sig = s2; DNA = {}; PR = {};
+    var d = '', p = '';
+    seqs.forEach(function (x) {
+      if (x.type === 'primer') { if (x.sequence) { PR[x.name] = x; p += '<option value="' + E(x.name) + '">' + E(String(x.sequence).slice(0, 40)) + '</option>'; } }
+      else if ((x.type === 'plasmid' || x.type === 'gblock' || x.type === 'part' || x.type === 'kitpart') && (x.has_file || x.has_seq)) { var v = x.name + ' \u00B7 ' + x.type; DNA[v] = x; d += '<option value="' + E(v) + '"></option>'; }
+    });
+    ['ds-dna-list', 'ds-primer-list'].forEach(function (id) { var o = document.getElementById(id); if (o) o.remove(); });
+    var el = document.createElement('div'); el.style.display = 'none'; el.innerHTML = '<datalist id="ds-dna-list">' + d + '</datalist><datalist id="ds-primer-list">' + p + '</datalist>'; document.body.appendChild(el);
+  }
+
+  /* ---- pieces ---- */
+
+  window._dsPickLib = function () {
+    if (typeof window._dlPick !== 'function') { toast2('The library table needs the Choose parts update', true); return; }
+    window._dlPick({ title: 'Add DNA from your lists', types: ['plasmid', 'gblock', 'part', 'kitpart'], multi: true, okLabel: 'Add', onPick: async function (items) {
+      var s = S(), added = 0;
+      for (var i = 0; i < items.length; i++) {
+        try { var d = await window._dlLoad(items[i]); if (!d.seq) continue; while (s.pieces.length && !s.pieces[s.pieces.length - 1].seq) s.pieces.pop(); s.n++; var circ = d.topology === 'circular'; s.pieces.push({ name: d.name, auto: false, seq: d.seq, circular: circ, source: items[i].name + ' (' + items[i].type + ')', mode: circ ? 'pcr' : 'asis', fwd: '', fwdName: '', rev: '', revName: '' }); added++; }
+        catch (e) { toast2('Could not load ' + items[i].name + ': ' + errText(e), true); }
+      }
+      s.result = null; if (added) toast2('Added ' + added + ' piece' + (added === 1 ? '' : 's')); _clRender();
+    } });
+  };
+  window._dsPickPrimers = function (i) {
+    if (typeof window._dlPick !== 'function') { toast2('The library table needs the Choose parts update', true); return; }
+    window._dlPick({ title: 'Choose the primers for this piece', types: ['primer'], multi: true, max: 2, okLabel: 'Use', onPick: function (items) {
+      var p = S().pieces[i]; if (!p) return;
+      if (items.length === 2) { p.fwd = items[0].sequence; p.fwdName = items[0].name; p.rev = items[1].sequence; p.revName = items[1].name; }
+      else { var w = !p.fwd ? 'fwd' : 'rev'; p[w] = items[0].sequence; p[w + 'Name'] = items[0].name; }
+      S().result = null; _clRender();
+    } });
+  };
+  window._dsAdd = function () { var s = S(); s.n++; s.pieces.push({ name: 'Piece ' + s.n, auto: true, seq: '', circular: false, source: '', mode: 'pcr', fwd: '', fwdName: '', rev: '', revName: '' }); s.result = null; _clRender(); };
+  window._dsRemove = function (i) { var s = S(); s.pieces.splice(i, 1); s.result = null; _clRender(); };
+  window._dsSet = function (i, k, v) { var p = S().pieces[i]; if (p) { p[k] = v; if (k === 'name') p.auto = false; if (k === 'fwd') p.fwdName = ''; if (k === 'rev') p.revName = ''; S().result = null; } };
+  window._dsRedraw = function () { _clRender(); };
+  window._dsMode = function (i, m) { S().pieces[i].mode = m; S().result = null; _clRender(); };
+  window._dsTopo = function (i, c) { S().pieces[i].circular = !!c; S().result = null; _clRender(); };
+  window._dsLoaded = function (i) {
+    if (!_cl.parsed || !_cl.parsed.seq) { toast2('Open a sequence first', true); return; }
+    var p = S().pieces[i], q = _cl.parsed; p.seq = q.seq; p.circular = String(q.topology || '').toLowerCase() === 'circular'; p.source = q.name || 'open sequence'; if (p.auto) p.name = q.name || p.name; p.mode = p.circular ? 'pcr' : p.mode; S().result = null; _clRender();
+  };
+  window._dsDNA = async function (i, val) {
+    var it = DNA[val]; if (!it) return; var p = S().pieces[i];
+    try { var d = await api('GET', '/api/cloning/sequences/' + it.type + '/' + it.id + '/parse'); p.seq = d.seq || d.sequence || ''; p.circular = String(d.topology || '').toLowerCase() === 'circular'; p.source = it.name + ' (' + it.type + ')'; if (p.auto) p.name = it.name; p.mode = p.circular ? 'pcr' : p.mode; S().result = null; }
+    catch (e) { toast2('Could not load ' + it.name + ': ' + errText(e), true); }
+    _clRender();
+  };
+  window._dsPrimer = function (i, which, val) { var it = PR[val]; if (!it) return; var p = S().pieces[i]; p[which] = it.sequence; p[which + 'Name'] = it.name; S().result = null; _clRender(); };
+  window._dsOpt = function (k, v) { S()[k] = (k === 'minOverlap') ? (parseInt(v, 10) || 15) : !!v; S().result = null; };
+
+  function card(p, i) {
+    var h = '<div class="ds-card"><div style="display:flex;align-items:center;gap:.4rem;"><span class="ds-lab">Piece ' + (i + 1) + '</span><input class="ds-in" value="' + E(p.name) + '" oninput="_dsSet(' + i + ',\'name\',this.value)" style="flex:1;" aria-label="Name"><button type="button" class="ds-b" onclick="_dsRemove(' + i + ')" style="color:#c0392b;border:1px solid #e8b4b0;" aria-label="Remove">\u2715</button></div>';
+    h += '<div class="ds-row"><span class="ds-lab" style="min-width:34px;">DNA</span><input class="ds-in" list="ds-dna-list" placeholder="search your library (plasmids, gBlocks, parts)\u2026" onchange="_dsDNA(' + i + ',this.value)" style="flex:1 1 200px;"><button type="button" class="ds-b" onclick="_dsLoaded(' + i + ')" style="color:#5b7a5e;border:1px solid #5b7a5e;">Use open sequence</button></div>';
+    if (!p.seq || p._paste) h += '<textarea class="ds-in ds-seq" rows="3" placeholder="or paste the sequence here" oninput="_dsSet(' + i + ',\'seq\',this.value);_dsSet(' + i + ',\'source\',\'pasted\')" onchange="_dsRedraw()" style="width:100%;margin-top:.35rem;">' + E(p.seq) + '</textarea>';
+    h += '<div style="font-size:.72rem;color:#6b6054;margin-top:.3rem;">' + (p.seq ? E(p.source || 'DNA') + ' \u00B7 <b>' + fmt(clean(p.seq).length) + ' bp</b> \u00B7 ' + (p.circular ? 'circular' : 'linear') + ' <button type="button" class="ds-b" onclick="_dsTopo(' + i + ',' + (p.circular ? 'false' : 'true') + ')" style="padding:.05rem .4rem;font-size:.66rem;color:#8a7f72;border:1px solid #d5cec0;">switch to ' + (p.circular ? 'linear' : 'circular') + '</button> <button type="button" class="ds-b" onclick="S_paste(' + i + ')" style="padding:.05rem .4rem;font-size:.66rem;color:#8a7f72;border:1px solid #d5cec0;">edit sequence</button>' : '<span style="color:#8a7f72;">No DNA yet: search the library, use the open sequence, or paste one.</span>') + '</div>';
+    h += '<div class="ds-row"><span class="ds-lab">Use</span><label style="font-size:.76rem;display:flex;align-items:center;gap:.25rem;"><input type="radio" name="ds-m' + i + '" ' + (p.mode === 'pcr' ? 'checked' : '') + ' onchange="_dsMode(' + i + ',\'pcr\')"> amplify with primers</label><label style="font-size:.76rem;display:flex;align-items:center;gap:.25rem;"><input type="radio" name="ds-m' + i + '" ' + (p.mode === 'asis' ? 'checked' : '') + ' onchange="_dsMode(' + i + ',\'asis\')"> use as it is (linear DNA)</label></div>';
+    if (p.mode === 'pcr') h += '<div class="ds-row"><span class="ds-lab" style="min-width:34px;">Primers</span><button type="button" class="ds-b" onclick="_dsPickPrimers(' + i + ')" style="color:#8E44AD;border:1px solid #8E44AD;">Browse your primer list\u2026</button><span style="font-size:.7rem;color:#8a7f72;">tick one or two</span></div>';
+    if (p.mode === 'pcr') ['fwd', 'rev'].forEach(function (w) {
+      h += '<div class="ds-row"><span class="ds-lab" style="min-width:34px;">' + (w === 'fwd' ? 'Fwd' : 'Rev') + '</span><input class="ds-in" list="ds-primer-list" placeholder="search primers\u2026" value="' + E(p[w + 'Name']) + '" onchange="_dsPrimer(' + i + ',\'' + w + '\',this.value)" style="flex:0 1 150px;">' +
+        '<input class="ds-in ds-seq" value="' + E(p[w]) + '" placeholder="or paste the primer 5\u2032\u21923\u2032 (tail included)" oninput="_dsSet(' + i + ',\'' + w + '\',this.value)" style="flex:1 1 200px;"></div>';
+    });
+    return h + '</div>';
+  }
+  window.S_paste = function (i) { S().pieces[i]._paste = !S().pieces[i]._paste; _clRender(); };
+
+  /* ---- run ---- */
+  window._dsRun = async function () {
+    var s = S(); if (s.pieces.length < 2) { toast2('Add at least two pieces of DNA', true); return; }
+    s.running = true; s.result = null; _clRender();
+    try {
+      s.result = await api('POST', '/api/cloning/gibson-simulate', { circular: s.circular, min_overlap: s.minOverlap, auto_orient: s.autoOrient, auto_order: s.autoOrder,
+        pieces: s.pieces.map(function (p) { return { name: p.name || 'piece', seq: clean(p.seq), circular: !!p.circular, mode: p.mode, fwd: clean(p.fwd), rev: clean(p.rev), fwd_name: p.fwdName || null, rev_name: p.revName || null }; }) });
+    } catch (e) { s.result = { success: false, stage: 'request', error: errText(e), pieces: [] }; }
+    s.running = false; _clRender();
+  };
+  function colorBars(l) { return E(l).replace(/\|/g, '<span style="color:#2f7d4f">|</span>').replace(/x/g, '<span style="color:#c0392b;font-weight:700">x</span>'); }
+  function resultHtml(r) {
+    var h = '<div style="margin-top:.7rem;">', ok = r.success;
+    h += '<div style="border:1px solid ' + (ok ? '#5b7a5e' : '#c0392b') + ';border-left:3px solid ' + (ok ? '#5b7a5e' : '#c0392b') + ';border-radius:5px;padding:.55rem .75rem;background:' + (ok ? '#f3f8f3' : '#fdf2f1') + ';font-size:.8rem;color:#4a4139;line-height:1.5;">';
+    if (ok) h += '<b style="color:#2f5236;">\u2713 These pieces assemble</b> into a <b>' + fmt(r.product_length) + ' bp</b> ' + (r.circular ? 'circular' : 'linear') + ' product: ' + E((r.order_names || []).join(' \u2192 ')) + (r.circular ? ' \u2192 (back to the start)' : '') + '.';
+    else h += '<b style="color:#a52a1f;">\u2717 These pieces do not assemble.</b> ' + E(r.error || '');
+    if (r.flipped && r.flipped.length) h += '<div style="font-size:.74rem;color:#8a6d3b;">\u21C5 To make them join, ' + r.flipped.map(E).join(', ') + ' had to be used as the <b>reverse complement</b>.</div>';
+    if (r.reordered) h += '<div style="font-size:.74rem;color:#8a6d3b;">\u21C4 The pieces were put in a different order from the one you gave.</div>';
+    if (r.attempts > 1) h += '<div style="font-size:.7rem;color:#8a7f72;">' + r.attempts + ' orientation / order combinations were tried.</div>';
+    h += '</div>';
+    if ((r.pieces || []).length) {
+      h += '<div class="ds-lab" style="margin:.7rem 0 .25rem;">PCR of each piece</div>';
+      r.pieces.forEach(function (p) {
+        h += '<div style="font-size:.76rem;color:#4a4139;padding:.3rem 0;border-top:1px solid #ece6db;line-height:1.5;"><b>' + E(p.name) + '</b> \u00B7 ' + E(p.method) + (p.method === 'PCR' ? ' \u00B7 ' + fmt(p.template_length) + ' bp template \u2192 <b>' + fmt(p.product_length) + ' bp</b> product' : ' \u00B7 ' + fmt(p.product_length) + ' bp');
+        if (p.fwd) h += '<br><span style="font-size:.72rem;color:#6b6054;">Fwd ' + E(p.fwd.name || '') + ' binds from base ' + fmt((p.fwd.start || 0) + 1) + ': ' + p.fwd.anneal_len + ' nt anneal' + (p.fwd.tail_len ? ' + <b>' + p.fwd.tail_len + ' nt tail</b>' : '') + (p.fwd.mismatches ? ', ' + p.fwd.mismatches + ' mismatch' : '') + (p.fwd.tm ? ', Tm ' + p.fwd.tm + ' \u00B0C' : '') + '</span>';
+        if (p.rev) h += '<br><span style="font-size:.72rem;color:#6b6054;">Rev ' + E(p.rev.name || '') + ' binds up to base ' + fmt(p.rev.end || 0) + ': ' + p.rev.anneal_len + ' nt anneal' + (p.rev.tail_len ? ' + <b>' + p.rev.tail_len + ' nt tail</b>' : '') + (p.rev.mismatches ? ', ' + p.rev.mismatches + ' mismatch' : '') + (p.rev.tm ? ', Tm ' + p.rev.tm + ' \u00B0C' : '') + '</span>';
+        if (p.extra_products) h += '<br><span style="font-size:.72rem;color:#8a6d3b;">\u26A0\uFE0F these primers can also make ' + p.extra_products + ' other product' + (p.extra_products === 1 ? '' : 's') + '; the best one was used.</span>';
+        h += '</div>';
+      });
+    }
+    if ((r.junctions || []).length) {
+      h += '<div class="ds-lab" style="margin:.7rem 0 .25rem;">How the ends anneal</div><div style="font-size:.7rem;color:#8a7f72;margin-bottom:.2rem;">Top: the 3\u2032 end of one fragment (UPPER CASE = the overlap, lower case = what lies before it). Bottom: the strand of the next fragment it pairs with.  <span style="color:#2f7d4f">|</span> pairs, <span style="color:#c0392b">x</span> mismatch.</div>';
+      r.junctions.forEach(function (j) {
+        h += '<div style="margin-bottom:.5rem;"><div style="font-size:.76rem;color:#4a4139;"><b>' + E(j.from_name) + '</b> \u2192 <b>' + E(j.to_name) + '</b> \u00B7 ' + (j.found ? fmt(j.overlap_len) + ' bp overlap \u00B7 ' + (j.identity != null ? j.identity + '% identity' : '') + (j.tm ? ' \u00B7 Tm ' + j.tm + ' \u00B0C' : '') + (j.diagram ? ' \u00B7 GC ' + j.diagram.gc + '%' : '') : '<b style="color:#c0392b;">no overlap found</b>') + '</div>';
+        if (j.diagram) h += '<div class="ds-pre">' + E(j.diagram.top) + '\n' + colorBars(j.diagram.bars) + '\n' + E(j.diagram.bottom) + '</div>';
+        else if (j.ends) h += '<div class="ds-pre">end of ' + E(j.from_name) + ':   ...' + E(j.ends.a_end) + '\nstart of ' + E(j.to_name) + ': ' + E(j.ends.b_start) + '...</div>';
+        h += '</div>';
+      });
+    }
+    (r.warnings || []).forEach(function (w) { h += '<div style="font-size:.74rem;color:#8a6d3b;">\u26A0\uFE0F ' + E(w) + '</div>'; });
+    if (ok) h += '<div class="ds-row"><button type="button" class="ds-b" onclick="_dsPreview()" style="color:#fff;background:#8E44AD;border:none;">\uD83D\uDC41 Preview product</button><button type="button" class="ds-b" onclick="_dsCopy()" style="color:#4682B4;border:1px solid #4682B4;">Copy product (FASTA)</button></div>';
+    return h + '</div>';
+  }
+  window._dsPreview = function () {
+    var r = S().result; if (!r || !r.product_seq) return; history.pushState({ cl: 'product' }, '', '#product');
+    var topo = r.circular ? 'circular' : 'linear', product = { name: 'Gibson simulation', seq: r.product_seq, sequence: r.product_seq, length: r.product_seq.length, annotations: [], topology: topo };
+    _cl.pd._productPreview = product; _cl.pd._productBaseBody = { mode: 'gibson-run', product_seq: r.product_seq, product_annotations: [] }; _cl.parsed = product; _cl.pd._viewingProduct = true; _cl.pd._saveTopo = topo; _clRender();
+  };
+  window._dsCopy = function () { var r = S().result; if (!r) return; try { navigator.clipboard.writeText('>Gibson_simulation_' + r.product_length + 'bp\n' + r.product_seq).then(function () { toast2('Product copied'); }, function () { toast2('Copying was blocked by the browser', true); }); } catch (e) { toast2('Copying is not available here', true); } };
+
+  function simBody() {
+    var s = S(); styles(); lists();
+    var h = '<p style="font-size:.78rem;color:#8a7f72;margin:0 0 .7rem;line-height:1.5;">Pick <b style="color:#4a4139;">two or more pieces of DNA</b> (a plasmid, gBlock or part from your library, the open sequence, or pasted DNA). For each, choose the <b style="color:#4a4139;">forward and reverse primers</b> that amplify it. The PCRs are simulated, the products are joined by their overlaps, and you see how the ends anneal. Orientation and order are worked out for you.</p>';
+    s.pieces.forEach(function (p, i) { h += card(p, i); });
+    h += '<div class="ds-row" style="margin:.3rem 0 .6rem;"><button type="button" class="ds-b" onclick="_dsAdd()" style="color:#5b7a5e;border:1px solid #5b7a5e;font-weight:600;">+ Add DNA</button><button type="button" class="ds-b" onclick="_dsPickLib()" style="color:#8E44AD;border:1px solid #8E44AD;font-weight:600;">+ Add DNA from your lists\u2026</button></div>';
+    h += '<div class="ds-row" style="margin-bottom:.4rem;"><label style="font-size:.76rem;display:flex;align-items:center;gap:.3rem;">min overlap <input class="ds-in" type="number" min="10" max="60" value="' + s.minOverlap + '" oninput="_dsOpt(\'minOverlap\',this.value)" style="width:64px;"> bp</label>' +
+      '<label style="font-size:.76rem;display:flex;align-items:center;gap:.25rem;"><input type="checkbox" ' + (s.circular ? 'checked' : '') + ' onchange="_dsOpt(\'circular\',this.checked)"> circular product</label>' +
+      '<label style="font-size:.76rem;display:flex;align-items:center;gap:.25rem;"><input type="checkbox" ' + (s.autoOrient ? 'checked' : '') + ' onchange="_dsOpt(\'autoOrient\',this.checked)"> try other orientations</label>' +
+      '<label style="font-size:.76rem;display:flex;align-items:center;gap:.25rem;"><input type="checkbox" ' + (s.autoOrder ? 'checked' : '') + ' onchange="_dsOpt(\'autoOrder\',this.checked)"> try other orders (up to 4)</label></div>';
+    h += '<button type="button" class="ds-b" onclick="_dsRun()" ' + (s.running || s.pieces.length < 2 ? 'disabled ' : '') + 'style="padding:.45rem 1rem;font-size:.82rem;font-weight:600;color:#fff;background:#2980b9;border:none;' + (s.running || s.pieces.length < 2 ? 'opacity:.55;' : '') + '">' + (s.running ? 'Simulating\u2026' : '\u25B6 Simulate assembly') + '</button>' + (s.pieces.length < 2 ? ' <span style="font-size:.74rem;color:#8a7f72;">add at least two pieces</span>' : '');
+    if (s.result) h += resultHtml(s.result);
+    return h;
+  }
+  function bar(sub) {
+    function btn(k, label, first) { var on = sub === k; return '<button onclick="_adSetGibsonSub(\'' + k + '\')" style="padding:.35rem .8rem;font-size:.74rem;font-weight:' + (on ? '600' : '400') + ';border:none;' + (first ? '' : 'border-left:1px solid #d5cec0;') + 'cursor:pointer;background:' + (on ? '#5b7a5e' : '#fff') + ';color:' + (on ? '#fff' : '#4a4139') + ';">' + label + '</button>'; }
+    return '<div style="display:flex;gap:0;margin-bottom:.7rem;border:1px solid #d5cec0;border-radius:5px;overflow:hidden;width:fit-content;max-width:100%;flex-wrap:wrap;">' + btn('design', '\uD83E\uDDE9 Design', true) + btn('run', '\u25B6 Run', false) + btn('sim', '\uD83D\uDD2C Simulate', false) + '</div>';
+  }
+
+  var needs = ['_clRenderGibsonTab'], missing = needs.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length) { if (window.console) console.warn('gibson-simulate: not installed, missing ' + missing.join(', ')); return; }
+  var oTab = _clRenderGibsonTab, START = '<div style="display:flex;gap:0;margin-bottom:.7rem;border:1px solid #d5cec0;border-radius:5px;overflow:hidden;width:fit-content;">';
+  _clRenderGibsonTab = function () {
+    var sub = _cl.ad.gibsonSub || 'design';
+    if (sub === 'sim') { try { return bar('sim') + simBody(); } catch (e) { if (window.console) console.warn('gibson-simulate:', e && e.message ? e.message : e); return bar('sim'); } }
+    var h = oTab.apply(this, arguments);
+    try {
+      var i = h.indexOf(START);
+      if (i >= 0) { var j = h.indexOf('</div>', i); if (j > i) h = h.slice(0, i) + bar(sub) + h.slice(j + 6); }      // the Run tab draws its own two-button bar: make it three
+      else h = bar(sub) + h;                                                                                           // the Design tab draws NONE (the original builds it, then throws it away), so Run was unreachable
+    } catch (e) { /* the original output stays */ }
+    return h;
+  };
+})();
+/* END (gibson-simulate) */
