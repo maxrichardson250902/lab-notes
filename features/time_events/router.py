@@ -329,6 +329,64 @@ def _load_day_doc(conn, day_iso: str) -> str:
     return row["content"] if row else ""
 
 
+# The day's DNA tab (day_documents.dna_content) holds one block per save from the Cloning page (see features/dna_log). They carry a time (data-ts), a title, a
+# line saying how many were saved, a table of what went where, and the project. The Work log's copy-from-workflow reads events, so each block becomes one.
+DNA_BLOCK_RE = re.compile(r'(<div\b[^>]*\bwf-dna\b[^>]*>)(.*?)</div>', re.DOTALL | re.IGNORECASE)
+_DNA_TS_RE = re.compile(r'data-ts="([0-9]{1,2}:[0-9]{2})"', re.IGNORECASE)
+_DNA_H4_RE = re.compile(r'<h4\b[^>]*>(.*?)</h4>', re.DOTALL | re.IGNORECASE)
+_DNA_STRONG_RE = re.compile(r'<strong\b[^>]*>(.*?)</strong>', re.DOTALL | re.IGNORECASE)
+_DNA_ROW_RE = re.compile(r'<tr\b[^>]*>\s*<td\b[^>]*>(.*?)</td>\s*<td\b[^>]*>(.*?)</td>\s*<td\b[^>]*>(.*?)</td>\s*<td\b[^>]*>(.*?)</td>', re.DOTALL | re.IGNORECASE)
+_DNA_PROJECT_RE = re.compile(r'Project:\s*([^\u00B7<]+)')
+
+
+def _load_dna_doc(conn, day_iso: str) -> str:
+    """The day's DNA tab, or '' (also when the DNA tab is not installed in this database)."""
+    try:
+        row = conn.execute("SELECT dna_content AS c FROM day_documents WHERE date=?", (day_iso,)).fetchone()
+    except Exception:
+        return ""
+    return (row["c"] if row else "") or ""
+
+
+def _parse_dna_events(day_iso: str, dna_html: str) -> List[dict]:
+    """One event per DNA save logged on this day: the time, what it was, what was saved, and the project."""
+    events = []
+    for m in DNA_BLOCK_RE.finditer(dna_html or ""):
+        opening, inner = m.group(1), m.group(2)
+        t = _DNA_TS_RE.search(opening)
+        minutes = _hhmm_to_minutes(t.group(1)) if t else None
+        if minutes is None:
+            continue
+        h, mm = divmod(minutes, 60)
+        _pt = lambda x: html_lib.unescape(_plain_text(x))
+        title = _pt(_DNA_H4_RE.search(inner).group(1)) if _DNA_H4_RE.search(inner) else "DNA saved"
+        title = re.sub(r'^[^A-Za-z0-9]+', '', title) or "DNA saved"
+        s = _DNA_STRONG_RE.search(inner)
+        summary = _pt(s.group(1)).rstrip('.') if s else ""
+        names = []
+        for r in _DNA_ROW_RE.finditer(inner):
+            nm, kind, went = _pt(r.group(1)), _pt(r.group(2)), _pt(r.group(4))
+            if nm:
+                names.append("%s (%s%s)" % (nm, kind, ", pending" if went.lower() == "pending" else ""))
+        shown = ", ".join(names[:8]) + (" and %d more" % (len(names) - 8) if len(names) > 8 else "")
+        pm = _DNA_PROJECT_RE.search(_pt(inner))
+        project = pm.group(1).strip() if pm else ""
+        content = "DNA: " + title + (" - " + summary if summary else "") + (": " + shown if shown else "") + (" [Project: %s]" % project if project else "")
+        rid = re.search(r'data-run-id="([^"]+)"', opening)
+        events.append({
+            "id": None,
+            "ts_iso": f"{day_iso}T{h:02d}:{mm:02d}:00",
+            "date_iso": day_iso,
+            "event_type": "dna_save",
+            "source_type": "workflow_day",
+            "source_id": rid.group(1) if rid else day_iso,
+            "content": content[:500],
+            "group_name": project or None,
+            "metadata_json": None,
+        })
+    return events
+
+
 def _dedupe_workflow_chips(events: List[dict]) -> List[dict]:
     """Remove duplicate workflow_chip events at the same (source_id, ts_iso).
     Chips can appear twice temporarily: once as a stored event (fired
@@ -398,7 +456,9 @@ def events_for_date(date: str, collapse: bool = False):
         doc = _load_day_doc(conn, date_iso)
         chip_evs = _parse_workflow_chips(date_iso, doc) if doc else []
 
-    merged = stored + hours_evs + chip_evs
+        dna_evs = _parse_dna_events(date_iso, _load_dna_doc(conn, date_iso))      # the day's DNA tab
+
+    merged = stored + hours_evs + chip_evs + dna_evs
     # Dedupe workflow_chip events. On insert, the frontend fires a
     # /log call so the chip shows up immediately. When the doc later
     # saves, the same chip becomes visible via HTML re-parse. Without
@@ -483,3 +543,28 @@ def delete_events_by_source(source_type: str, source_id: str):
         )
         conn.commit()
     return {"deleted": cur.rowcount}
+
+
+# DNA edit blocks (features/dna_edit_log): one block holds a spell of edits made in the DNA manager. The saves reader above (_parse_dna_events) would give such a block a bare title,
+# so its events are dropped and rebuilt here as ONE line: "DNA edits (N): first six; and n more". Kept as a wrapper at the end of the module so the code above stays exactly as it was.
+_parse_dna_events_saves = _parse_dna_events
+
+
+def _parse_dna_events(day_iso: str, dna_html: str) -> List[dict]:
+    events = [e for e in _parse_dna_events_saves(day_iso, dna_html) if not str(e.get("source_id", "")).startswith("dna-edit-")]
+    for m in DNA_BLOCK_RE.finditer(dna_html or ""):
+        opening, inner = m.group(1), m.group(2)
+        if "dna-edit-" not in opening:
+            continue
+        t = _DNA_TS_RE.search(opening)
+        minutes = _hhmm_to_minutes(t.group(1)) if t else None
+        if minutes is None:
+            continue
+        h, mm = divmod(minutes, 60)
+        lis = [x for x in (html_lib.unescape(_plain_text(v)) for v in re.findall(r"<li\b[^>]*>(.*?)</li>", inner, re.DOTALL | re.IGNORECASE)) if x]
+        rid = re.search(r'data-run-id="([^"]+)"', opening)
+        events.append({"id": None, "ts_iso": f"{day_iso}T{h:02d}:{mm:02d}:00", "date_iso": day_iso, "event_type": "dna_save", "source_type": "workflow_day",
+                       "source_id": rid.group(1) if rid else day_iso,
+                       "content": ("DNA edits (%d): " % len(lis) + "; ".join(lis[:6]) + (" and %d more" % (len(lis) - 6) if len(lis) > 6 else ""))[:500],
+                       "group_name": None, "metadata_json": None})
+    return events

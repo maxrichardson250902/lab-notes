@@ -249,6 +249,14 @@ function gelPadFor(viewW, viewH) {
   if (rightPct > 0) padR = Math.max(padR, 20);
   var padT = Math.max(0, Math.round(viewH * topPct / 100));
   if (topPct > 0) padT = Math.max(padT, 24);
+  /* Bigger label text needs more room: above 100% the pads are raised to fit it (never lowered, and nothing changes at 100%). */
+  var _ts = (typeof gelTextScale === 'function') ? gelTextScale() : 1;
+  if (_ts > 1 && typeof gelFitPads === 'function') {
+    var _fit = gelFitPads(viewW, _ts);
+    if (topPct > 0) padT = Math.max(padT, Math.min(Math.round(_fit.top), Math.round(viewH * 1.0))) + Math.round(G._boostTop || 0);      // _boostTop: what the real canvas measured as still missing (gelFitLayout)
+    if (leftPct > 0) padL = Math.max(padL, Math.round(_fit.sideL));
+    if (rightPct > 0) padR = Math.max(padR, Math.round(_fit.sideR));
+  }
   var padB = 8;
   var totalW = viewW + padL + padR;
   var totalH = viewH + padT + padB;
@@ -1173,8 +1181,9 @@ function gelDrawOnCtx(ctx, w, h, opts) {
      look wrong for one frame, then correct after paintBg runs. */
   var cr = gelContent(w, h);
   var scaleRef = cr.w;  // font/handle sizing keys off content width, not canvas width
-  var baseFont = Math.max(11, Math.min(16, scaleRef / 45));
-  var smallFont = Math.max(10, Math.min(14, scaleRef / 50));
+  var textScale = (typeof gelTextScale === 'function') ? gelTextScale() : 1;      // the Text size control (saved with the gel)
+  var baseFont = Math.max(11, Math.min(16, scaleRef / 45)) * textScale;
+  var smallFont = Math.max(10, Math.min(14, scaleRef / 50)) * textScale;
   var handleR = Math.max(5, Math.min(9, scaleRef / 80));
   var labelTrunc = Math.max(8, Math.min(18, Math.floor(scaleRef / 40)));
 
@@ -2738,6 +2747,7 @@ function gelRenderFull() {
         '<option value="diagonal"'   + (G.labelOrientation === 'diagonal'   ? ' selected' : '') + '>diagonal 45°</option>' +
         '<option value="vertical"'   + (G.labelOrientation === 'vertical'   ? ' selected' : '') + '>vertical 90°</option>' +
       '</select></label>';
+    html += gelTextSizeHtml();
     /* ── straighten / crop toolbar cluster ──
        Straighten:
          - default: shows "Straighten" button + rotation status (with Reset if !=0)
@@ -2990,3 +3000,111 @@ async function renderGelAnnotation(el) {
 }
 
 registerView('gel_annotation', renderGelAnnotation, {wide:true});
+
+/* BEGIN (gel-text-size) */
+/* Gel Annotation: Text size. The lane labels and the ladder / expected-size labels were drawn at a font worked out from the image width but capped at 16 px and 14 px, so on a large
+   gel they could never be made bigger. The control (next to Labels) scales them from 50% to 400%. The size is saved with the gel (in its annotations, like the label orientation) and
+   the last size chosen is the starting size for gels that have none yet. Above 100% the padding around the image is raised to fit the text (the Layout sliders still set the minimum; nothing
+   changes at 100%), so the labels are not cut off. The exported image uses the same size. */
+function gelTextScale() {
+  var a = (typeof G !== 'undefined' && G.annotations) ? G.annotations.labelScale : null;
+  if (typeof a === 'number' && a > 0) return Math.max(0.5, Math.min(4, a));
+  try { var d = parseFloat(localStorage.getItem('lab_gel_text_scale')); if (d > 0) return Math.max(0.5, Math.min(4, d)); } catch (e) { /* 100% */ }
+  return 1;
+}
+function gelSetTextScale(v) {
+  v = parseFloat(v); if (isNaN(v)) return;
+  v = Math.max(0.5, Math.min(4, Math.round(v * 20) / 20));
+  if (!G.annotations) G.annotations = {};
+  G.annotations.labelScale = v; G.dirty = true;
+  try { localStorage.setItem('lab_gel_text_scale', String(v)); } catch (e) { /* this gel only */ }
+  gelFitLayout();                                                          // make room for the text, then settle (the padding changes the display scale)
+  var pct = Math.round(v * 100), o = document.getElementById('gel-text-out'), r = document.getElementById('gel-text-range');
+  if (o) o.textContent = pct + '%';
+  if (r && parseInt(r.value, 10) !== pct) r.value = pct;
+}
+function gelTextSizeHtml() {
+  var pct = Math.round(gelTextScale() * 100);
+  if (!document.getElementById('gel-text-css')) { var st = document.createElement('style'); st.id = 'gel-text-css'; st.textContent = '@media (max-width:640px){#gel-text-wrap button{min-height:36px;min-width:36px}#gel-text-wrap input[type=range]{min-height:36px;width:110px}}'; document.head.appendChild(st); }
+  return '<span id="gel-text-wrap" class="gel-btn-sm" style="display:flex;align-items:center;gap:4px;user-select:none" title="Size of the lane labels and the size labels. Saved with the gel, and the starting size for new gels.">Text:' +
+    '<button type="button" class="gel-btn-sm" style="padding:1px 7px" onclick="gelSetTextScale(gelTextScale()-0.1)" title="Smaller">A\u2212</button>' +
+    '<input id="gel-text-range" type="range" min="50" max="400" step="5" value="' + pct + '" oninput="gelSetTextScale(this.value/100)" style="width:90px" aria-label="Label text size">' +
+    '<button type="button" class="gel-btn-sm" style="padding:1px 7px" onclick="gelSetTextScale(gelTextScale()+0.1)" title="Bigger">A+</button>' +
+    '<span id="gel-text-out" style="min-width:2.6em;text-align:right;cursor:pointer" onclick="gelSetTextScale(1)" title="Click for 100%">' + pct + '%</span></span>';
+}
+
+/* The room the labels need at text size ts, in IMAGE pixels: {top, side}. The picture is drawn at the size it is DISPLAYED (shrunk to fit the screen) and the font minimum applies after
+   that, so the work is done in display units: how many rows the lane labels stagger into (the drawing's own row packing), or the text length for diagonal / vertical, and the width of a size
+   label; then converted back. gelPadFor asks for this when the text size is above 100%; gelSetTextScale repeats the layout a couple of times because the padding changes the display scale. */
+var _gelScratchCtx = null;
+function gelFitPads(viewW, ts) {
+  var out = { top: 0, side: 0, sideL: 0, sideR: 0 };
+  try {
+    if (!_gelScratchCtx) _gelScratchCtx = document.createElement('canvas').getContext('2d');
+    var bg = document.getElementById('gelBgCanvas'), kd = (bg && bg.width && bg.clientWidth) ? bg.clientWidth / bg.width : 1;      // display pixels per image pixel
+    if (!(kd > 0)) kd = 1;
+    var cw = viewW * kd, bf = Math.max(11, Math.min(16, cw / 45)) * ts, sf = Math.max(10, Math.min(14, cw / 50)) * ts;
+    var c = _gelScratchCtx; c.font = bf + 'px "SF Mono", Monaco, Consolas, monospace';
+    var trunc = Math.max(8, Math.min(18, Math.floor(cw / 40))), orient = G.labelOrientation || 'horizontal', rows = [], maxW = 0, minL = 0, maxR = cw;
+    (G.lanes || []).forEach(function (lane, i) {
+      var dn = gelViewNXtoDispN(lane.x_position); if (dn === null) return;                       // outside the crop
+      var label = (lane.is_ladder ? 'L' : String(i + 1)) + (lane.sample_name ? ': ' + lane.sample_name.substring(0, trunc) : '');
+      var w = c.measureText(label).width, x = dn * cw, left = x - w / 2 - 4, right = x + w / 2 + 4, r = 0;
+      if (w > maxW) maxW = w;
+      if (orient === 'horizontal') { if (left + 4 < minL) minL = left + 4; if (right - 4 > maxR) maxR = right - 4; }                 // where the text itself starts and ends
+      else if (orient === 'diagonal') { if (x + 4 + w * 0.7071 > maxR) maxR = x + 4 + w * 0.7071; if (x < minL) minL = x; }
+      while (r < rows.length && left < rows[r]) r++;
+      if (r === rows.length) rows.push(right); else rows[r] = right;
+    });
+    var topDisp = orient === 'diagonal' ? 4 + maxW * 0.7071 + bf + 6 : (orient === 'vertical' ? 4 + maxW + 6 : 4 + Math.max(1, rows.length) * (bf + 2) + 6);
+    out.top = topDisp / kd;
+    var marks = G.annotations && ((G.annotations.ladderMarks || []).length || (G.annotations.expectedMarks || []).length);
+    var markNeed = marks ? sf * 3.8 + 10 : 0;                                                         // size labels sit in the side margins, but only when there are any
+    out.sideL = Math.max(markNeed, minL < 0 ? -minL + 8 : 0) / kd;                                       // and a wide label on an outer lane must not run off the edge
+    out.sideR = Math.max(markNeed, maxR > cw ? maxR - cw + 8 : 0) / kd;
+    out.side = Math.max(out.sideL, out.sideR);
+  } catch (e) { out.top = 16 * ts * 3.6; out.side = 14 * ts * 3.8 + 10; }
+  return out;
+}
+
+/* What the lane labels need above the picture, in DISPLAY pixels, measured on the real overlay canvas exactly as gelDrawOnCtx lays them out (same fonts, truncation and row packing). */
+function gelNeedTopDisp() {
+  var ov = document.getElementById('gelCanvas'); if (!ov || !_gelScratchCtx && !(_gelScratchCtx = document.createElement('canvas').getContext('2d'))) return 0;
+  var cr = gelContent(ov.width, ov.height), ts = gelTextScale(), bf = Math.max(11, Math.min(16, cr.w / 45)) * ts, c = _gelScratchCtx;
+  c.font = bf + 'px "SF Mono", Monaco, Consolas, monospace';
+  var trunc = Math.max(8, Math.min(18, Math.floor(cr.w / 40))), orient = G.labelOrientation || 'horizontal', rows = [], maxW = 0;
+  (G.lanes || []).forEach(function (lane, i) {
+    var dn = gelViewNXtoDispN(lane.x_position); if (dn === null) return;
+    var label = (lane.is_ladder ? 'L' : String(i + 1)) + (lane.sample_name ? ': ' + lane.sample_name.substring(0, trunc) : '');
+    var w = c.measureText(label).width, x = cr.left + dn * cr.w, left = x - w / 2 - 4, right = x + w / 2 + 4, r = 0;
+    if (w > maxW) maxW = w;
+    while (r < rows.length && left < rows[r]) r++;
+    if (r === rows.length) rows.push(right); else rows[r] = right;
+  });
+  return orient === 'diagonal' ? 4 + maxW * 0.7071 + bf + 6 : (orient === 'vertical' ? 4 + maxW + 6 : 4 + Math.max(1, rows.length) * (bf + 2) + 6);
+}
+/* Above 100% the top margin is raised by whatever the labels are short of, measured on the real canvas, until they fit. The extra (G._boostTop, in image pixels) only ever grows within one
+   layout and is dropped when the text size or the label orientation changes. Nothing is done at 100%. */
+function gelFitLayout() {
+  G._boostTop = 0;
+  if (gelTextScale() <= 1) { gelReflowCanvases(); return; }
+  for (var pass = 0; pass < 24; pass++) {
+    gelReflowCanvases();
+    var ov = document.getElementById('gelCanvas'), bg = document.getElementById('gelBgCanvas'); if (!ov || !bg || !bg.width) return;
+    var kd = bg.clientWidth / bg.width || 1, cr = gelContent(ov.width, ov.height), short = gelNeedTopDisp() - cr.top;
+    if (short <= 0.5) return;
+    G._boostTop += (short / kd) * 1.3 + 2;                                          // a little more than the shortfall, so it settles from above
+    var view = gelViewRect(), cap = Math.min(4000, Math.max(300, view ? view.h * 1.0 : 400));                       // a ceiling: each increase shrinks the picture, which needs still more rows, and a canvas can only be so big
+    if (G._boostTop >= cap) {                                                         // the picture would have to give up too much: stop here and say what to do instead
+      G._boostTop = cap; gelReflowCanvases();
+      if (typeof toast === 'function') toast('The lane labels are too crowded to fit at this size. Try Labels: diagonal or vertical, or a smaller text size.', true);
+      return;
+    }
+  }
+}
+(function () {                                                                // the orientation changes how much room the labels need
+  if (typeof gelSetLabelOrientation !== 'function') return;
+  var o = gelSetLabelOrientation;
+  gelSetLabelOrientation = function () { var r = o.apply(this, arguments); if (gelTextScale() > 1) gelFitLayout(); return r; };
+})();
+/* END (gel-text-size) */

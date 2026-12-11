@@ -126,7 +126,7 @@ async function renderNotebook(el){
     projects[g].entries.push(e);
     projects[g].dates.add(e.date);
   });
-  var books=Object.values(projects);
+  var books=Object.values(projects).filter(function(b){ return !(window._projHide && window._projHide(b.name)); });
   if(!books.length){
     html+='<div class="empty"><big>&#128221;</big>No projects yet. Create one in Project settings, or tag a Workflow block with a project.</div>';
     el.innerHTML=html;return;

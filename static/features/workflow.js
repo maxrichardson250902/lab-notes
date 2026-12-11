@@ -240,7 +240,7 @@ function _wfOpenProjectPicker(anchorEl) {
   h += '<div class="wf-proj-list">';
   h += '<div class="wf-proj-item' + (current === '' ? ' wf-proj-selected' : '') + '" data-name="">' +
        '<span style="color:#8a7f72">&mdash; None (leave blocks untagged) &mdash;</span></div>';
-  _wfKnownProjects.forEach(function(p) {
+  _wfKnownProjects.filter(function(p) { return !(window._projHide && window._projHide(p)) || p.name === current; }).forEach(function(p) {
     var selCls = (p.name === current) ? ' wf-proj-selected' : '';
     var color;
     if (p.color_override) {
@@ -1375,12 +1375,12 @@ function _wfDocKeydownExtras(e) {
       return;
     }
   }
-  if ((e.ctrlKey || e.metaKey) && (e.key === 't' || e.key === 'T')) {
+  if (window._sc ? _sc.match(e, 'timechip') : ((e.ctrlKey || e.metaKey) && (e.key === 't' || e.key === 'T'))) {
     /* Manual chip insert — bypasses the idle-threshold check. User asked
        for it explicitly, so we insert unconditionally. */
     e.preventDefault(); wfInsertTimeChip({manual: true}); return;
   }
-  if ((e.ctrlKey || e.metaKey) && (e.key === 'g' || e.key === 'G')) {
+  if (window._sc ? _sc.match(e, 'tagblock') : ((e.ctrlKey || e.metaKey) && (e.key === 'g' || e.key === 'G'))) {
     e.preventDefault(); wfOpenTagPicker(); return;
   }
   /* Auto-chip and auto-tag used to fire from the Enter handler, but that
@@ -1660,6 +1660,10 @@ async function wfOpenTagPicker() {
   }
   var candidates = {};
   _wfNotebookGroups.forEach(function(g) { candidates[g] = true; });
+  /* every project the app knows, not only Notebook groups and tags already in this page (retired ones stay out) */
+  [(typeof _wfKnownProjects !== 'undefined' ? _wfKnownProjects : []), (window._globalProjects || [])].forEach(function(list) {
+    (list || []).forEach(function(p) { if (p && p.name && !(window._projHide && window._projHide(p))) candidates[p.name] = true; });
+  });
   var docRoot = document.getElementById('wf-doc');
   if (docRoot) {
     Array.prototype.forEach.call(docRoot.querySelectorAll('[data-groups]'), function(el) {
@@ -2215,7 +2219,7 @@ function editWorkflowEntry(id) {
     api.focus();
     area.addEventListener('keydown', function(e) {
       if (e.key === 'Escape') { e.preventDefault(); loadView(); }
-      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      if (window._sc ? _sc.match(e, 'save') : (e.key === 'Enter' && (e.ctrlKey || e.metaKey))) {
         e.preventDefault();
         saveWorkflowEntry(id, api.getHtml(), 'html');
       }
@@ -2538,3 +2542,231 @@ window._wfOpenProjectPicker   = _wfOpenProjectPicker;
 window._wfProjectPickerAddNew = _wfProjectPickerAddNew;
 window._wfProjectSetColor     = _wfProjectSetColor;
 window._wfToggleRedactMode    = _wfToggleRedactMode;
+
+/* BEGIN (wf-multi-tag) */
+(function () {
+  var need = ['wfOpenTagPicker', 'wfApplyTags', 'wfCloseTagPicker', 'wfToggleTag'];
+  var missing = need.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length || typeof _wfCurrentBlock === 'undefined') { if (window.console) console.warn('wf-multi-tag: not installed, missing ' + (missing.join(', ') || '_wfCurrentBlock')); return; }
+  /* The "Tag this block" picker (Ctrl+G and the toolbar pill) used to look only at the block holding the caret. After Ctrl+A
+     (or any selection across blocks) it tagged just the first block, or in Firefox refused with "Click on a block first".
+     Now a selection that spans blocks tags every block it covers. Each tag chip has three states: on for all of them,
+     dashed for some of them, off. Apply changes only the chips you actually touched, so a tag you leave alone stays as it was. */
+  var BLOCK_RE = /^(P|DIV|UL|OL|TABLE|PRE|BLOCKQUOTE|H3|H4)$/;
+  var M = null;                                   // { modal, blocks } for the picker that is open right now
+
+  function tagsOf(b) { return (b.getAttribute('data-groups') || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean); }
+  function chipName(c) { return c.textContent.replace(/\u00D7/g, '').trim(); }
+
+  /* the top-level blocks of #wf-doc that the selection really covers (a selection that only touches the start of the next block, as a triple-click does, leaves it out) */
+  function selectedBlocks() {
+    var root = document.getElementById('wf-doc'), sel = window.getSelection();
+    if (!root || !sel || !sel.rangeCount || sel.isCollapsed) return [];
+    var rg = sel.getRangeAt(0);
+    if (!root.contains(rg.commonAncestorContainer)) return [];
+    var out = [];
+    Array.prototype.forEach.call(root.children, function (c) {
+      if (!BLOCK_RE.test(c.tagName) || (c.classList && c.classList.contains('wf-plan-block'))) return;
+      if (!rg.intersectsNode(c)) return;
+      var ir = document.createRange(); ir.selectNodeContents(c);
+      if (ir.compareBoundaryPoints(Range.START_TO_START, rg) < 0) ir.setStart(rg.startContainer, rg.startOffset);
+      if (ir.compareBoundaryPoints(Range.END_TO_END, rg) > 0) ir.setEnd(rg.endContainer, rg.endOffset);
+      var has = ir.toString().trim() !== '';
+      if (!has && (c.textContent || '').trim() === '') {     // a block with no text at all (an empty line): only when the selection covers all of it
+        var at = Array.prototype.indexOf.call(root.childNodes, c);
+        has = rg.comparePoint(root, at) === 0 && rg.comparePoint(root, at + 1) === 0;
+      }
+      if (has) out.push(c);
+    });
+    /* Ctrl+A: Chromium ends the selection at the last piece of text, so an empty line at either end is not inside the range, while Firefox spans
+       the whole editor. When the selected text is all the text there is, it is a select-all, and every block counts (empty lines too). */
+    var norm = function (t) { return String(t || '').replace(/\s+/g, ''); }, selText = norm(rg.toString());
+    if (selText !== '' && selText === norm(root.textContent)) {
+      out = Array.prototype.filter.call(root.children, function (c) { return BLOCK_RE.test(c.tagName) && !(c.classList && c.classList.contains('wf-plan-block')); });
+    }
+    return out;
+  }
+
+  function css() {
+    if (document.getElementById('wf-multi-tag-css')) return;
+    var s = document.createElement('style'); s.id = 'wf-multi-tag-css';
+    s.textContent = '.wf-group-chip.partial{background:#fff;border-style:dashed;color:#3a5a3d}.wf-group-chip.partial::after{content:" \\00B7\\20 some";font-size:10px;color:#8a7f72}';
+    document.head.appendChild(s);
+  }
+
+  function decorate(blocks) {
+    var modal = document.getElementById('wf-tag-modal'); if (!modal) return;
+    var n = blocks.length;
+    Array.prototype.forEach.call(modal.querySelectorAll('#wf-tag-chips .wf-group-chip'), function (c) {
+      var name = chipName(c);
+      var have = blocks.filter(function (b) { return tagsOf(b).indexOf(name) >= 0; }).length;
+      c.classList.remove('active'); c.classList.remove('partial');
+      c.setAttribute('data-init', have === n ? 'all' : (have ? 'some' : 'none'));
+      if (have === n) c.classList.add('active'); else if (have) c.classList.add('partial');
+    });
+    if (n > 1) {
+      var inner = modal.querySelector('.wf-tag-modal-inner');
+      var title = inner && inner.children[0] && inner.children[0].firstElementChild, hint = inner && inner.children[1];
+      if (title) title.textContent = 'Tag ' + n + ' blocks';
+      if (hint) hint.textContent = 'Click to toggle. Applies to all ' + n + ' selected blocks; dashed means only some of them have it.';
+    }
+    css();
+    M = { modal: modal, blocks: blocks };
+  }
+
+  var oOpen = wfOpenTagPicker;
+  wfOpenTagPicker = function () {
+    M = null;
+    var blocks = []; try { blocks = selectedBlocks(); } catch (e) { blocks = []; }
+    if (!blocks.length || (blocks.length === 1 && blocks[0] === _wfCurrentBlock)) return oOpen.apply(this, arguments);   // a caret, or one block: exactly as before
+    var prev = _wfCurrentBlock, r;
+    _wfCurrentBlock = blocks[0];                  // lets the original open (it refuses without a current block)
+    try { r = oOpen.apply(this, arguments); } finally { _wfCurrentBlock = prev; }
+    try { decorate(blocks); } catch (e) { M = null; /* the plain one-block picker stays */ }
+    return r;
+  };
+
+  var oToggle = wfToggleTag;
+  wfToggleTag = function (chipEl) {
+    if (chipEl && chipEl.classList && chipEl.classList.contains('partial')) { chipEl.classList.remove('partial'); chipEl.classList.add('active'); return; }
+    return oToggle.apply(this, arguments);
+  };
+
+  var oClose = wfCloseTagPicker;
+  wfCloseTagPicker = function () { M = null; return oClose.apply(this, arguments); };
+
+  var oApply = wfApplyTags;
+  wfApplyTags = function () {
+    var cur = M;
+    if (!cur || cur.modal !== document.getElementById('wf-tag-modal')) return oApply.apply(this, arguments);
+    var root = document.getElementById('wf-doc'), add = [], rem = [], changed = 0;
+    Array.prototype.forEach.call(cur.modal.querySelectorAll('#wf-tag-chips .wf-group-chip'), function (c) {
+      var name = chipName(c), init = c.getAttribute('data-init') || 'none', on = c.classList.contains('active');
+      if (c.classList.contains('partial') && !on) return;               // not touched: leave every block as it is
+      if (on && init !== 'all') add.push(name);
+      if (!on && init !== 'none') rem.push(name);
+    });
+    cur.blocks.forEach(function (b) {
+      if (!root || !root.contains(b)) return;
+      var t = tagsOf(b), before = t.join(',');
+      t = t.filter(function (g) { return rem.indexOf(g) < 0; });
+      add.forEach(function (g) { if (t.indexOf(g) < 0) t.push(g); });
+      if (t.join(',') === before) return;
+      if (t.length) b.setAttribute('data-groups', t.join(',')); else b.removeAttribute('data-groups');
+      changed++;
+    });
+    M = null; wfCloseTagPicker();
+    if (changed) {
+      if (typeof _wfDocDebouncedSave === 'function') _wfDocDebouncedSave();
+      if (typeof _wfRefreshSidebar === 'function') _wfRefreshSidebar();
+    }
+    if (typeof toast === 'function') toast(changed ? 'Updated the tags on ' + changed + (changed === 1 ? ' block' : ' blocks') : 'No tags changed');
+  };
+})();
+/* END (wf-multi-tag) */
+
+/* BEGIN (wf-project-lists) */
+(function () {
+  if (typeof wfShowProtoPicker !== 'function') { if (window.console) console.warn('wf-project-lists: not installed, missing wfShowProtoPicker'); return; }
+  /* "Run a protocol" on the Workflow page has a Notebook group drop-down built from _wfNotebookGroups, which only holds groups that have
+     notebook entries. Projects that exist elsewhere (DNA, tags in the workflow, the project list) were missing. Add them all. */
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function cmp(a, b) { return typeof _dnaNaturalCmp === 'function' ? _dnaNaturalCmp(a, b) : (a < b ? -1 : a > b ? 1 : 0); }
+  var orig = wfShowProtoPicker;
+  wfShowProtoPicker = async function () {
+    var r = await orig.apply(this, arguments);
+    try {
+      var sel = document.getElementById('wf-pk-group'); if (!sel) return r;
+      var have = {}; Array.prototype.forEach.call(sel.options, function (o) { if (o.value) have[o.value] = 1; });
+      var extra = (window._globalProjects || []).map(function (p) { return p && p.name; }).filter(function (n) { return n && !have[n]; });
+      if (!extra.length) return r;
+      var cur = sel.value, names = Object.keys(have).concat(extra).sort(cmp);
+      sel.innerHTML = '<option value="">Select group...</option>' + names.map(function (n) { return '<option value="' + E(n) + '">' + E(n) + '</option>'; }).join('');
+      sel.value = cur;
+    } catch (e) { /* the original list stays */ }
+    return r;
+  };
+})();
+/* END (wf-project-lists) */
+
+/* BEGIN (wf-first-line) */
+(function () {
+  if (typeof _wfRefreshCurrentBlock !== 'function' || typeof wfInsertTimeChip !== 'function' || typeof wfOpenTagPicker !== 'function') { if (window.console) console.warn('wf-first-line: not installed, a workflow function is missing'); return; }
+  /* The first line of a page is loose text straight inside the editor, not inside a paragraph. Everything that works per block, the automatic time stamp, the active
+     project tag and the "Tag this block" picker, found no block there and quietly did nothing; only lines after the first Enter worked. Loose lines are now wrapped in a
+     <div> as you type (and before the tag picker opens). On a page that was already saved, loose content is wrapped when the page loads and counted as old, so it is not
+     given today's time stamp. A "Time" button next to the project button puts the time in without any keys. */
+  var BLOCK_RE = /^(P|DIV|UL|OL|TABLE|PRE|BLOCKQUOTE|H3|H4)$/;
+  function root() { return document.getElementById('wf-doc'); }
+  function isBlock(n) { return !!(n && n.nodeType === 1 && BLOCK_RE.test(n.tagName)); }
+  function wrapLoose(rt, asLoaded) {
+    var made = [], run = [];
+    function flush() {
+      if (!run.length) return;
+      var has = run.some(function (n) { return n.nodeType === 3 ? n.nodeValue.trim() !== '' : true; });
+      if (has) { var d = document.createElement('div'); rt.insertBefore(d, run[0]); run.forEach(function (n) { d.appendChild(n); }); made.push(d); if (asLoaded && typeof _wfLoadedBlocks !== 'undefined') _wfLoadedBlocks.add(d); }
+      run = [];
+    }
+    Array.prototype.slice.call(rt.childNodes).forEach(function (n) { if (isBlock(n)) flush(); else run.push(n); });
+    flush();
+    return made;
+  }
+  function ensureBlock() {
+    var rt = root(); if (!rt || !rt.isContentEditable) return false;
+    var sel = window.getSelection(); if (!sel || !sel.rangeCount) return false;
+    var an = sel.anchorNode; if (!an || !(rt === an || rt.contains(an))) return false;
+    if (!sel.isCollapsed) {                                                                  // a real selection (Ctrl+A, a drag): never replace it with a caret.
+      var loose = Array.prototype.some.call(rt.childNodes, function (n) { return !isBlock(n) && (n.nodeType !== 3 || n.nodeValue.trim() !== ''); });
+      if (loose) { try { wrapLoose(rt, false); } catch (e) { /* the selection is left as it was */ } }          // live ranges follow the nodes as they move into the new <div>
+      return true;
+    }
+    var top = an; while (top && top !== rt && top.parentNode !== rt) top = top.parentNode;
+    if (top && top !== rt && isBlock(top)) return true;                                   // already inside a block
+    var saved = { n: sel.anchorNode, o: sel.anchorOffset }, made = wrapLoose(rt, false);
+    try {
+      var r = document.createRange();
+      if (saved.n === rt || !made.length) {                                              // the caret was in the editor itself (an empty page)
+        var b = made[0] || rt.insertBefore(document.createElement('div'), null); if (!b.firstChild) b.appendChild(document.createElement('br'));
+        r.selectNodeContents(b); r.collapse(!made.length);
+      } else { r.setStart(saved.n, saved.o); r.collapse(true); }
+      sel.removeAllRanges(); sel.addRange(r);
+    } catch (e) { /* the caret stays where the browser put it */ }
+    _wfRefreshCurrentBlock();
+    return !!_wfCurrentBlock;
+  }
+  document.addEventListener('input', function (e) { var rt = root(); if (rt && (e.target === rt || rt.contains(e.target))) { try { ensureBlock(); } catch (x) { /* the editor works as before */ } } }, true);
+
+  var oOpen = wfOpenTagPicker;
+  wfOpenTagPicker = function () { try { ensureBlock(); } catch (e) { /* as before */ } return oOpen.apply(this, arguments); };
+  if (typeof _wfMarkLoadedBlocks === 'function') {
+    var oMark = _wfMarkLoadedBlocks;
+    _wfMarkLoadedBlocks = function () { var rt = root(); if (rt) { try { wrapLoose(rt, true); } catch (e) { /* the page loads as it was */ } } return oMark.apply(this, arguments); };
+  }
+
+  (function css() {
+    if (document.getElementById('wf-first-css')) return; var st = document.createElement('style'); st.id = 'wf-first-css';
+    st.textContent = '#wf-tag-chips{max-height:46vh;overflow:auto}@media (max-width:640px){#wf-time-btn{min-height:34px}}'; document.head.appendChild(st);
+  })();
+  function timeNow() {
+    var rt = root(); if (!rt) return; var sel = window.getSelection();
+    if (!sel.rangeCount || !rt.contains(sel.anchorNode)) { rt.focus(); var last = rt.lastElementChild, r = document.createRange(); r.selectNodeContents(last || rt); r.collapse(false); sel.removeAllRanges(); sel.addRange(r); }
+    try { ensureBlock(); } catch (e) { /* insert anyway */ }
+    wfInsertTimeChip({ manual: true }); if (window._wfDocApi && typeof _wfDocDebouncedSave === 'function') _wfDocDebouncedSave();
+  }
+  window._wfTimeNow = timeNow;
+  function addTimeBtn() {
+    var anchor = document.getElementById('wf-active-project-btn'); if (!anchor || !anchor.parentNode) return;
+    var b = document.getElementById('wf-time-btn');
+    if (!b) {
+      b = document.createElement('button'); b.type = 'button'; b.id = 'wf-time-btn'; b.className = 'btn'; b.style.cssText = 'margin-left:6px'; b.textContent = '\uD83D\uDD50 Time';
+      b.addEventListener('mousedown', function (e) { e.preventDefault(); });          // keep the caret where it is in the page
+      b.addEventListener('click', timeNow);
+      anchor.parentNode.insertBefore(b, anchor.nextSibling);
+    }
+    var tip = 'Put the time here' + (window._sc ? ' (or press ' + _sc.label('timechip') + ')' : ''); if (b.title !== tip) b.title = tip;
+  }
+  var pending = false;
+  new MutationObserver(function () { if (pending) return; pending = true; requestAnimationFrame(function () { pending = false; try { addTimeBtn(); } catch (e) { /* no button */ } }); }).observe(document.body, { childList: true, subtree: true });
+  window.addEventListener('lab-shortcuts', function () { try { addTimeBtn(); } catch (e) { /* the tooltip updates next time */ } });
+})();
+/* END (wf-first-line) */

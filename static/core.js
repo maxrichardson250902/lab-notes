@@ -154,7 +154,7 @@ function _rebuildGlobalProjectsDatalist() {
     dl.id = 'global-projects';
     document.body.appendChild(dl);
   }
-  const opts = (window._globalProjects || []).map(function(p) {
+  const opts = (window._globalProjects || []).filter(function(p) { return !(window._projHide && window._projHide(p)); }).map(function(p) {
     return '<option value="' + esc(p.name) + '"></option>';
   }).join('');
   dl.innerHTML = opts;
@@ -667,7 +667,7 @@ let _searchLastResults = null;    // last response so filter tabs don't re-query
 
 document.addEventListener('keydown', function(e) {
   /* Ctrl+K or Cmd+K — open search */
-  if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+  if (window._sc ? _sc.match(e, 'search') : ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K'))) {
     e.preventDefault();
     openGlobalSearch();
     return;

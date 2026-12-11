@@ -143,6 +143,8 @@ class SaveProductRequest(BaseModel):
     insert_label: Optional[str] = "insert"
     target_start: Optional[int] = None
     target_end: Optional[int] = None
+    project: Optional[str] = None      # chosen in the Save dialog; empty = the project of the name's hundred
+    use_text: Optional[str] = None     # the Use typed in the Save dialog
 
 class FindOrfsRequest(BaseModel):
     seq: str
@@ -4400,7 +4402,21 @@ def toggle_topology(seq_type: str, seq_id: int):
         raise HTTPException(400, "seq_type must be 'primer', 'plasmid', 'kitpart', 'gblock', or 'part'")
     fpath = os.path.join(GB_DIR, f"{seq_type}_{seq_id}.gb")
     if not os.path.isfile(fpath):
-        raise HTTPException(404, "GenBank file not found")
+        # a gBlock, part or primer kept only in the database has no .gb yet: make one from what is stored (linear), so it can be flipped
+        try:
+            _parsed = parse_sequence(seq_type, seq_id)
+        except HTTPException:
+            raise HTTPException(404, "GenBank file not found")
+        os.makedirs(GB_DIR, exist_ok=True)
+        with open(fpath, "w") as _f:
+            _f.write(_write_genbank(_parsed))
+        _tbl = {"primer": "primers", "plasmid": "plasmids", "kitpart": "kit_parts", "gblock": "gblocks", "part": "parts"}[seq_type]
+        try:
+            with get_db() as _conn:
+                _conn.execute("UPDATE %s SET gb_file=? WHERE id=? AND (gb_file IS NULL OR gb_file='' OR gb_file='pending')" % _tbl, (os.path.basename(fpath), seq_id))
+                _conn.commit()
+        except Exception:
+            pass
 
     from Bio import SeqIO as _SeqIO
     from Bio.SeqFeature import CompoundLocation
@@ -5101,16 +5117,8 @@ def save_primers(body: SavePrimersRequest):
         settings = conn.execute("SELECT primer_prefix FROM dna_settings WHERE id=1").fetchone()
         prefix = dict(settings)["primer_prefix"] if settings else "P"
 
-        last = conn.execute(
-            "SELECT name FROM primers WHERE name LIKE ? ORDER BY id DESC LIMIT 1",
-            (prefix + "%",)
-        ).fetchone()
-        next_num = 1
-        if last:
-            last_name = dict(last)["name"]
-            digits = "".join(c for c in last_name[len(prefix):] if c.isdigit())
-            if digits:
-                next_num = int(digits) + 1
+        from features.dna_order.router import next_number              # the highest number in use, not the newest row
+        next_num = next_number(conn, "primers", prefix)
 
         saved = []
         for p in body.primers:
@@ -5275,16 +5283,8 @@ def save_product(body: SaveProductRequest):
             else:
               settings = conn.execute("SELECT plasmid_prefix FROM dna_settings WHERE id=1").fetchone()
               prefix = dict(settings)["plasmid_prefix"] if settings else "pMR"
-              last = conn.execute(
-                  "SELECT name FROM plasmids WHERE name LIKE ? ORDER BY id DESC LIMIT 1",
-                  (prefix + "%",)
-              ).fetchone()
-              next_num = 1
-              if last:
-                  last_name = dict(last)["name"]
-                  digits = "".join(c for c in last_name[len(prefix):] if c.isdigit())
-                  if digits:
-                      next_num = int(digits) + 1
+              from features.dna_order.router import next_number        # the highest number in use, not the newest row
+              next_num = next_number(conn, "plasmids", prefix)
               if not body.product_name:
                   item_name = f"{prefix}{next_num}"
               cur = conn.execute(
@@ -5297,6 +5297,12 @@ def save_product(body: SaveProductRequest):
               conn.execute("UPDATE plasmids SET gb_file=? WHERE id=?", (gb_fname, item_id))
               conn.commit()
               gb_path = os.path.join(GB_DIR, f"plasmid_{item_id}.gb")
+
+    try:                                   # the Use and Project asked for in the Save dialog, or the project of the number (see dna_blocks)
+        from features.dna_blocks.router import finish_save
+        finish_save(save_as, item_id, item_name, body.project, body.use_text)
+    except Exception:
+        pass
 
     # Save .gb file
     os.makedirs(GB_DIR, exist_ok=True)
@@ -5338,6 +5344,16 @@ def download_gb(seq_type: str, seq_id: int):
     fpath = os.path.join(GB_DIR, f"{seq_type}_{seq_id}.gb")
     if os.path.isfile(fpath):
         from starlette.responses import FileResponse
+        try:
+            # a file written before ds-DNA says DNA on its LOCUS line: hand it over as ds-DNA (what is stored is not touched)
+            from features.gb_dsdna.router import locus_dsdna
+            from starlette.responses import Response as _GbResponse
+            with open(fpath, "rb") as _gbf:
+                _gb_bytes = _gbf.read()
+            return _GbResponse(content=locus_dsdna(_gb_bytes), media_type="application/octet-stream",
+                               headers={"Content-Disposition": f"attachment; filename={seq_type}_{seq_id}.gb"})
+        except Exception:
+            pass
         return FileResponse(fpath, filename=f"{seq_type}_{seq_id}.gb", media_type="application/octet-stream")
     # No .gb file — generate from parsed data
     parsed = parse_sequence(seq_type, seq_id)

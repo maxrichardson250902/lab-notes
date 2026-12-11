@@ -264,7 +264,7 @@ async function _dnaLoadAll() {
        Subcategories are still DNA-domain-specific and come from the same
        /api/projects response (server folds them in). */
     var projData = await api('GET', '/api/projects');
-    _dna.projects = (projData.projects || []).map(function(p) { return p.name; });
+    _dna.projects = (projData.projects || []).filter(function(p) { return !(window._projHide && window._projHide(p)); }).map(function(p) { return p.name; });
     _dna.subcategories = projData.subcategories || {};
   } catch(e) { _dna.projects = []; _dna.subcategories = {}; }
   _dnaBuildRegex();
@@ -405,7 +405,7 @@ var _dnaBulkTypeLabels = [
 
 function _dnaBulkBar(tab, endpoint) {
   var count = _dnaSelCount(tab);
-  if (count === 0) return '';
+  if (count === 0 && !_dna.barPinned) return '';
   var fromType = _dnaBulkTypeMap[tab] || tab;
 
   var html = '<div class="dna-bulk-bar">';
@@ -427,7 +427,7 @@ function _dnaBulkBar(tab, endpoint) {
   Object.keys(_dna.subcategories).forEach(function(p) {
     (_dna.subcategories[p] || []).forEach(function(s) { allSubs[s] = 1; });
   });
-  var subList = Object.keys(allSubs).sort();
+  var subList = Object.keys(allSubs).sort(_dnaNaturalCmp);
   if (subList.length > 0) {
     html += '<div class="dna-bulk-group">';
     html += '<select id="dna-bulk-sub-' + tab + '" class="dna-input dna-bulk-select"><option value="">Set subcategory\u2026</option>';
@@ -823,7 +823,7 @@ function _dnaProjectDatalist() {
   Object.keys(_dna.subcategories).forEach(function(proj) {
     (_dna.subcategories[proj] || []).forEach(function(s) { allSubs[s] = 1; });
   });
-  Object.keys(allSubs).sort().forEach(function(s) {
+  Object.keys(allSubs).sort(_dnaNaturalCmp).forEach(function(s) {
     html += '<option value="' + esc(s) + '">';
   });
   html += '</datalist>';
@@ -1173,7 +1173,7 @@ function _dnaKitPartTable() {
   // kit name chips
   var kits = {};
   allItems.forEach(function(p) { if (p.kit_name) kits[p.kit_name] = 1; });
-  var kitList = Object.keys(kits).sort();
+  var kitList = Object.keys(kits).sort(_dnaNaturalCmp);
   kitList.forEach(function(k) {
     var active = _dna.filter.kit_name === k;
     html += '<span class="dna-chip' + (active ? ' active' : '') + '" onclick="_dnaToggleKitFilter(\x27kit_name\x27,\x27' + k.replace(/'/g, '\x27') + '\x27)">' + esc(k) + '</span>';
@@ -1181,7 +1181,7 @@ function _dnaKitPartTable() {
   // part type chips
   var types = {};
   allItems.forEach(function(p) { if (p.part_type) types[p.part_type] = 1; });
-  var typeList = Object.keys(types).sort();
+  var typeList = Object.keys(types).sort(_dnaNaturalCmp);
   typeList.forEach(function(t) {
     var active = _dna.filter.part_type === t;
     html += '<span class="dna-chip dna-chip-type' + (active ? ' active' : '') + '" onclick="_dnaToggleKitFilter(\x27part_type\x27,\x27' + t.replace(/'/g, '\x27') + '\x27)">' + esc(t) + '</span>';
@@ -3908,7 +3908,7 @@ registerView('import_data', renderDnaManager, {wide:true});
       '<textarea id="pn-ed-seq" rows="3" spellcheck="false" autocapitalize="off" autocomplete="off" oninput="_pnDraft(\'sequence\',this.value)" onkeydown="_pnEdKey(event,' + it.id + ')" aria-label="Sequence">' + E(d.sequence) + '</textarea>' +
       '<div class="pn-tools"><button type="button" class="pn-btn" onclick="_pnSeqTool(\'upper\')" style="color:#4a4139;border:1px solid #d5cec0;">UPPER</button><button type="button" class="pn-btn" onclick="_pnSeqTool(\'lower\')" style="color:#4a4139;border:1px solid #d5cec0;">lower</button><button type="button" class="pn-btn" onclick="_pnSeqTool(\'rc\')" style="color:#4682B4;border:1px solid #4682B4;" title="Reverse complement, keeping upper and lower case">Reverse complement</button></div>' +
       '<div class="pn-info" id="pn-ed-info">' + infoHtml(it) + '</div>' +
-      '<div class="pn-row"><label>Description <input type="text" value="' + E(d.description || '') + '" oninput="_pnDraft(\'description\',this.value)" onkeydown="_pnEdKey(event,' + it.id + ')" aria-label="Description"></label><label>Project <input type="text" value="' + E(d.project || '') + '" oninput="_pnDraft(\'project\',this.value)" onkeydown="_pnEdKey(event,' + it.id + ')" aria-label="Project"></label></div>' +
+      '<div class="pn-row"><label>Description <input type="text" value="' + E(d.description || '') + '" oninput="_pnDraft(\'description\',this.value)" onkeydown="_pnEdKey(event,' + it.id + ')" aria-label="Description"></label><label>Project <input type="text" value="' + E(d.project || '') + '" list="global-projects" oninput="_pnDraft(\'project\',this.value)" onkeydown="_pnEdKey(event,' + it.id + ')" aria-label="Project"></label></div>' +
       '<div class="pn-row"><button type="button" class="pn-btn" onclick="_pnSaveEdit(' + it.id + ')" style="color:#fff;background:#5b7a5e;border:none;font-weight:600;">Save changes</button><button type="button" class="pn-btn" onclick="_pnCancelEdit()" style="color:#4a4139;border:1px solid #d5cec0;">Cancel</button><span id="pn-ed-msg" style="font-size:.74rem;color:#c0392b;flex:1 1 160px;"></span></div></div>';
   }
   window._pnOpenEdit = function (id) {
@@ -3921,7 +3921,7 @@ registerView('import_data', renderDnaManager, {wide:true});
   };
   window._pnCancelEdit = function () { P.editing = null; P.draft = null; P.info = null; paintList(); };
   window._pnDraft = function (k, v) { if (!P.draft) return; P.draft[k] = v; var m = document.getElementById('pn-ed-msg'); if (m) m.textContent = ''; if (k === 'sequence') { paintInfo(); schedInfo(); } };
-  window._pnEdKey = function (e, id) { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); window._pnSaveEdit(id); } else if (e.key === 'Escape') { e.preventDefault(); window._pnCancelEdit(); } };
+  window._pnEdKey = function (e, id) { if (window._sc ? _sc.match(e, 'save') : ((e.ctrlKey || e.metaKey) && e.key === 'Enter')) { e.preventDefault(); window._pnSaveEdit(id); } else if (e.key === 'Escape') { e.preventDefault(); window._pnCancelEdit(); } };
   window._pnSeqTool = function (t) {
     var ta = document.getElementById('pn-ed-seq'); if (!ta || !P.draft) return; var s = cleanSeq(ta.value);
     if (!OKSEQ.test(s)) { toast2('Fix the letters first: only DNA letters are allowed', true); return; }
@@ -3981,3 +3981,977 @@ registerView('import_data', renderDnaManager, {wide:true});
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
 })();
 /* END (pending-dna) */
+
+/* BEGIN (natural-order-dna) */
+(function () {
+  if (typeof _dnaLoadAll !== 'function' || typeof _dnaNaturalCmp !== 'function' || typeof _dna === 'undefined') { if (window.console) console.warn('natural-order-dna: not installed, missing _dnaLoadAll or _dnaNaturalCmp'); return; }
+  /* The tabs already sort by name when drawn, but the box-assign list, the box drop-downs and anything else that reads the
+     raw lists got the server's text order (p1, p10, p11, p2). Put the raw lists in natural order once, when they load.
+     Projects are left alone on purpose: the server orders those by use. */
+  var KEYS = ['primers', 'plasmids', 'gblocks', 'kitParts', 'parts', 'boxes'];
+  function nm(x) { return String(x && x.name != null ? x.name : ''); }
+  function natSort(list) {
+    var pairs = list.map(function (x, i) { return [x, i]; });
+    pairs.sort(function (a, b) { return _dnaNaturalCmp(nm(a[0]), nm(b[0])) || (a[1] - b[1]); });
+    return pairs.map(function (p) { return p[0]; });
+  }
+  var orig = _dnaLoadAll;
+  _dnaLoadAll = async function () {
+    var r = await orig.apply(this, arguments);
+    try { KEYS.forEach(function (k) { if (Array.isArray(_dna[k]) && _dna[k].length > 1) _dna[k] = natSort(_dna[k]); }); } catch (e) { /* keep the server's order */ }
+    return r;
+  };
+})();
+/* END (natural-order-dna) */
+
+/* BEGIN (primer-float) */
+(function () {
+  if (typeof api !== 'function' || typeof toast !== 'function') { if (window.console) console.warn('primer-float: not installed, missing api/toast'); return; }
+  /* A floating primer list you can pop in front of anything with Alt+P (or the Primers tab on the right edge), and a shortcut list on "?".
+     The panel sits on top of every page and every popup, can be dragged by its title bar and resized, remembers where you left it, and stays open while
+     you move between pages. Type to narrow the list; Up/Down choose; Enter copies the sequence, Shift+Enter copies "name <tab> sequence", Alt+Enter opens the primer in the
+     DNA manager; Esc closes. */
+  var LS = 'lab_primer_float', TTL = 30000;
+  var ST = { open: false, items: null, stamp: 0, q: '', sel: 0, busy: false, failed: false, shown: [], before: null, hot: false };     // hot: your last click was in the panel
+  var cfg = {}; try { cfg = JSON.parse(localStorage.getItem(LS) || '{}') || {}; } catch (e) { cfg = {}; }
+  function save() { try { localStorage.setItem(LS, JSON.stringify(cfg)); } catch (e) { /* not remembered */ } }
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function nat(a, b) { return typeof _dnaNaturalCmp === 'function' ? _dnaNaturalCmp(String(a), String(b)) : String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' }); }
+  var MAC = /Mac|iPhone|iPad/.test(navigator.platform || '');
+  var MOD = MAC ? '\u2318' : 'Ctrl';
+  /* the keys come from the shortcut registry (Settings > Keyboard shortcuts) when it is there, and are the defaults when it is not */
+  function scMatch(e, id) {
+    if (window._sc) return _sc.match(e, id);
+    if (id === 'primers') return e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.code === 'KeyP' || String(e.key || '').toLowerCase() === 'p');
+    if (id === 'help') return e.key === '?' && !e.altKey && !e.ctrlKey && !e.metaKey;
+    return false;
+  }
+  function scLabel(id, dflt) { return window._sc ? _sc.label(id) : dflt; }
+
+  (function css() {
+    if (document.getElementById('pf-css')) return; var st = document.createElement('style'); st.id = 'pf-css';
+    st.textContent =
+      '#pf-tab{position:fixed;right:0;top:42%;z-index:6900;writing-mode:vertical-rl;padding:.7rem .3rem;font:600 .72rem var(--sans,sans-serif);letter-spacing:.12em;text-transform:uppercase;color:#fff;background:var(--accent,#3d6b4f);border:none;border-radius:6px 0 0 6px;cursor:pointer;opacity:.8;box-shadow:-1px 1px 4px rgba(0,0,0,.18)}#pf-tab:hover,#pf-tab.on{opacity:1}' +
+      '#pf-panel{position:fixed;z-index:7000;display:none;flex-direction:column;width:380px;height:460px;min-width:280px;min-height:200px;max-width:96vw;max-height:94vh;resize:both;overflow:hidden;background:var(--surface,#fff);color:var(--text,#2c2a27);border:1px solid var(--border2,#cec8be);border-radius:8px;box-shadow:0 8px 28px rgba(0,0,0,.22);font-family:var(--sans,sans-serif)}' +
+      '#pf-panel.open{display:flex}.pf-head{display:flex;align-items:center;gap:.4rem;padding:.45rem .6rem;background:var(--surface2,#f0ede8);border-bottom:1px solid var(--border,#e2ddd6);cursor:move;touch-action:none;user-select:none}' +
+      '.pf-title{font-weight:600;font-size:.82rem;flex:1}.pf-count{font-weight:400;color:var(--muted,#7a7368);font-size:.74rem}.pf-ib{border:none;background:none;cursor:pointer;color:var(--muted,#7a7368);font-size:1rem;line-height:1;padding:.2rem .35rem;border-radius:4px}.pf-ib:hover{background:rgba(0,0,0,.07);color:var(--text,#2c2a27)}' +
+      '.pf-q{margin:.5rem .6rem .3rem;padding:.4rem .55rem;border:1px solid var(--border2,#cec8be);border-radius:5px;font:inherit;font-size:.82rem;background:#fff;color:inherit}.pf-q:focus{outline:2px solid var(--accent,#3d6b4f);outline-offset:-1px}' +
+      '.pf-list{flex:1;overflow:auto;padding:0 .35rem .4rem}.pf-row{padding:.4rem .5rem;border-radius:5px;border:1px solid transparent;cursor:default}.pf-row.sel{background:rgba(61,107,79,.1);border-color:rgba(61,107,79,.35)}' +
+      '.pf-r1{display:flex;align-items:baseline;gap:.5rem;flex-wrap:wrap}.pf-name{font-weight:600;font-size:.82rem}.pf-meta{font-size:.7rem;color:var(--muted,#7a7368)}' +
+      '.pf-seq{font:.72rem var(--mono,monospace);word-break:break-all;color:#4a4139;margin:.15rem 0 .25rem;line-height:1.35}.pf-btns{display:flex;gap:.3rem;flex-wrap:wrap}' +
+      '.pf-b{padding:.15rem .5rem;font:inherit;font-size:.7rem;border:1px solid var(--border2,#cec8be);background:#fff;color:var(--text,#2c2a27);border-radius:4px;cursor:pointer}.pf-b:hover{background:var(--surface2,#f0ede8)}' +
+      '.pf-foot{padding:.35rem .6rem;border-top:1px solid var(--border,#e2ddd6);font-size:.66rem;color:var(--muted,#7a7368);line-height:1.5;display:flex;gap:.6rem;align-items:center;flex-wrap:wrap}.pf-foot a{color:var(--accent,#3d6b4f);cursor:pointer;margin-left:auto;text-decoration:underline}' +
+      '.pf-empty{padding:1.2rem .8rem;color:var(--muted,#7a7368);font-size:.8rem;text-align:center}' +
+      '#pf-help{position:fixed;inset:0;z-index:7100;display:none;align-items:center;justify-content:center;background:rgba(40,36,30,.35);padding:12px}#pf-help.open{display:flex}' +
+      '.pf-hbox{background:var(--surface,#fff);color:var(--text,#2c2a27);border-radius:10px;max-width:560px;width:100%;max-height:88vh;overflow:auto;padding:1rem 1.1rem;box-shadow:0 10px 36px rgba(0,0,0,.3);font-family:var(--sans,sans-serif)}' +
+      '.pf-hbox h3{margin:.1rem 0 .6rem;font-size:1rem}.pf-hbox h4{margin:.9rem 0 .3rem;font-size:.7rem;letter-spacing:.1em;text-transform:uppercase;color:var(--muted,#7a7368)}' +
+      '.pf-k{display:flex;gap:.7rem;align-items:baseline;padding:.2rem 0;font-size:.82rem;border-bottom:1px solid var(--border,#e2ddd6)}.pf-k kbd{flex:0 0 auto;min-width:9.5rem;font:600 .72rem var(--mono,monospace);color:#3a342d}.pf-k span{flex:1}' +
+      '@media (max-width:640px){#pf-panel{left:0!important;right:0!important;top:auto!important;bottom:0!important;width:auto!important;max-width:none;height:min(72vh,540px)!important;resize:none;border-radius:12px 12px 0 0}.pf-head{cursor:default}.pf-q{font-size:16px;min-height:38px}.pf-b{min-height:34px;padding:.2rem .7rem}.pf-ib{min-width:34px;min-height:34px}#pf-tab{padding:.8rem .4rem}.pf-k{flex-wrap:wrap}.pf-k kbd{min-width:0;flex-basis:100%}}';
+    document.head.appendChild(st);
+  })();
+
+  var panel, tab, help, listEl, qEl, countEl;
+  function build() {
+    if (panel) return;
+    panel = document.createElement('div'); panel.id = 'pf-panel'; panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-label', 'Primer list');
+    panel.innerHTML =
+      '<div class="pf-head" id="pf-head"><span class="pf-title">Primers <span class="pf-count" id="pf-count"></span></span>' +
+      '<button type="button" class="pf-ib" id="pf-refresh" title="Reload the list" aria-label="Reload the list">\u21BB</button>' +
+      '<button type="button" class="pf-ib" id="pf-close" title="Close (Esc)" aria-label="Close">\u2715</button></div>' +
+      '<input class="pf-q" id="pf-q" type="text" placeholder="Search name, sequence, use, project\u2026" autocomplete="off" spellcheck="false" aria-label="Search primers">' +
+      '<div class="pf-list" id="pf-list" role="listbox"></div>' +
+      '<div class="pf-foot"><span>\u2191\u2193 choose \u00B7 Enter copies the sequence \u00B7 Shift+Enter name + sequence \u00B7 Alt+Enter opens it in the DNA manager \u00B7 Esc closes</span><a id="pf-hide" title="Hide the Primers tab on the edge of the screen (the keys still work)">hide tab</a></div>';
+    document.body.appendChild(panel);
+    tab = document.createElement('button'); tab.id = 'pf-tab'; tab.type = 'button'; tab.textContent = 'Primers'; tab.title = 'Primer list (' + scLabel('primers', 'Alt + P') + ')'; tab.setAttribute('aria-label', 'Primer list');
+    document.body.appendChild(tab);
+    help = document.createElement('div'); help.id = 'pf-help'; help.setAttribute('role', 'dialog'); help.setAttribute('aria-label', 'Keyboard shortcuts');
+    document.body.appendChild(help);
+    listEl = panel.querySelector('#pf-list'); qEl = panel.querySelector('#pf-q'); countEl = panel.querySelector('#pf-count');
+    tab.addEventListener('click', toggle);
+    panel.querySelector('#pf-close').addEventListener('click', function () { close(); });
+    panel.querySelector('#pf-refresh').addEventListener('click', function () { load(true); });
+    panel.querySelector('#pf-hide').addEventListener('click', function () { cfg.tabHidden = true; save(); paintTab(); toast('The Primers tab is hidden. ' + scLabel('primers', 'Alt + P') + ' still opens the list; press ' + scLabel('help', '?') + ' to bring the tab back.'); });
+    qEl.addEventListener('input', function () { ST.q = qEl.value; ST.sel = 0; paintList(); });
+    qEl.addEventListener('keydown', onKey);
+    listEl.addEventListener('click', onListClick);
+    help.addEventListener('mousedown', function (e) { if (e.target === help) closeHelp(); });
+    dragSetup(); paintTab();
+    if (typeof ResizeObserver === 'function') { var t; new ResizeObserver(function () { if (!ST.open || narrow()) return; clearTimeout(t); t = setTimeout(function () { var r = panel.getBoundingClientRect(); cfg.w = Math.round(r.width); cfg.h = Math.round(r.height); save(); }, 300); }).observe(panel); }
+  }
+  function narrow() { return window.matchMedia && window.matchMedia('(max-width:640px)').matches; }
+  function paintTab() { if (tab) { tab.style.display = cfg.tabHidden ? 'none' : ''; tab.classList.toggle('on', ST.open); tab.title = 'Primer list (' + scLabel('primers', 'Alt + P') + ')'; } }
+  window.addEventListener('lab-shortcuts', function () { try { paintTab(); } catch (e) { /* the tooltip updates next time */ } });
+
+  /* ---- position: drag by the title bar, remembered, always kept on screen ---- */
+  function place() {
+    if (narrow()) { panel.style.width = panel.style.height = panel.style.left = panel.style.top = ''; return; }
+    var w = Math.min(cfg.w || 380, window.innerWidth - 12), h = Math.min(cfg.h || 460, window.innerHeight - 12);
+    var x = (typeof cfg.x === 'number') ? cfg.x : window.innerWidth - w - 16, y = (typeof cfg.y === 'number') ? cfg.y : 72;
+    x = Math.max(6, Math.min(x, window.innerWidth - Math.min(w, 120))); y = Math.max(6, Math.min(y, window.innerHeight - 44));
+    panel.style.width = w + 'px'; panel.style.height = h + 'px'; panel.style.left = x + 'px'; panel.style.top = y + 'px'; panel.style.right = panel.style.bottom = 'auto';
+  }
+  function dragSetup() {
+    var head = panel.querySelector('#pf-head'), d = null;
+    head.addEventListener('pointerdown', function (e) {
+      if (narrow() || (e.target.closest && e.target.closest('button'))) return;
+      var r = panel.getBoundingClientRect(); d = { dx: e.clientX - r.left, dy: e.clientY - r.top, id: e.pointerId };
+      try { head.setPointerCapture(e.pointerId); } catch (x) { /* older browsers: the move still works over the header */ }
+      e.preventDefault();
+    });
+    head.addEventListener('pointermove', function (e) {
+      if (!d) return;
+      var x = Math.max(6 - panel.offsetWidth + 120, Math.min(e.clientX - d.dx, window.innerWidth - 120)), y = Math.max(0, Math.min(e.clientY - d.dy, window.innerHeight - 44));
+      panel.style.left = x + 'px'; panel.style.top = y + 'px'; panel.style.right = panel.style.bottom = 'auto';
+    });
+    function end() { if (!d) return; d = null; var r = panel.getBoundingClientRect(); cfg.x = Math.round(r.left); cfg.y = Math.round(r.top); save(); }
+    head.addEventListener('pointerup', end); head.addEventListener('pointercancel', end);
+  }
+  window.addEventListener('resize', function () { if (ST.open && panel) place(); });
+
+  /* ---- data ---- */
+  function load(force) {
+    if (ST.busy) return;
+    if (!force && ST.items && Date.now() - ST.stamp < TTL) { paintList(); return; }
+    ST.busy = true; ST.failed = false; if (!ST.items) paintList();
+    api('GET', '/api/primers').then(function (r) {
+      ST.items = ((r && r.items) || []).slice().sort(function (a, b) { return nat(a.name || '', b.name || '') || (a.id - b.id); });
+      ST.stamp = Date.now(); ST.busy = false; paintList();
+    }, function () { ST.busy = false; ST.failed = true; paintList(); });
+  }
+  function clean(s) { return String(s || '').replace(/\s+/g, ''); }
+  function filtered() {
+    var q = ST.q.trim().toLowerCase(); if (!ST.items) return [];
+    if (!q) return ST.items;
+    var qs = q.replace(/\s+/g, '');
+    return ST.items.filter(function (p) { return String(p.name || '').toLowerCase().indexOf(q) >= 0 || clean(p.sequence).toLowerCase().indexOf(qs) >= 0 || [p.use, p.project, p.subcategory, p.box_number].some(function (v) { return v != null && String(v).toLowerCase().indexOf(q) >= 0 && String(v) !== 'None'; }); });
+  }
+  function paintList() {
+    if (!listEl) return;
+    var items = filtered(); ST.shown = items; if (ST.sel >= items.length) ST.sel = Math.max(0, items.length - 1);
+    countEl.textContent = ST.items ? '(' + (ST.q.trim() ? items.length + ' of ' + ST.items.length : ST.items.length) + ')' : '';
+    if (!ST.items) { listEl.innerHTML = '<div class="pf-empty">' + (ST.failed ? 'Could not load the primers. <a href="#" onclick="return false" id="pf-retry">Try again</a>' : 'Loading\u2026') + '</div>'; var rt = listEl.querySelector('#pf-retry'); if (rt) rt.addEventListener('click', function () { load(true); }); return; }
+    if (!items.length) { listEl.innerHTML = '<div class="pf-empty">' + (ST.q.trim() ? 'No primer matches \u201C' + E(ST.q.trim()) + '\u201D.' : 'No primers in the DNA manager yet.') + '</div>'; return; }
+    listEl.innerHTML = items.map(function (p, i) {
+      var seq = clean(p.sequence), meta = [seq ? seq.length + ' nt' : 'no sequence'];
+      if (p.project) meta.push(E(p.project)); if (p.box_number && p.box_number !== 'None') meta.push('box ' + E(p.box_number)); if (p.use && p.use !== 'None') meta.push(E(p.use));
+      return '<div class="pf-row' + (i === ST.sel ? ' sel' : '') + '" role="option" data-i="' + i + '"><div class="pf-r1"><span class="pf-name">' + E(p.name) + '</span><span class="pf-meta">' + meta.join(' \u00B7 ') + '</span></div>' +
+        (seq ? '<div class="pf-seq">' + E(seq) + '</div>' : '') +
+        '<div class="pf-btns"><button type="button" class="pf-b" data-act="seq"' + (seq ? '' : ' disabled') + '>Copy sequence</button><button type="button" class="pf-b" data-act="both"' + (seq ? '' : ' disabled') + '>Copy name + sequence</button><button type="button" class="pf-b" data-act="open">\u2197 DNA manager</button></div></div>';
+    }).join('');
+    var cur = listEl.querySelector('.pf-row.sel'); if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: 'nearest' });
+  }
+  function setSel(i) {
+    if (!ST.shown.length) return; ST.sel = Math.max(0, Math.min(i, ST.shown.length - 1));
+    Array.prototype.forEach.call(listEl.querySelectorAll('.pf-row'), function (r) { r.classList.toggle('sel', +r.getAttribute('data-i') === ST.sel); });
+    var cur = listEl.querySelector('.pf-row.sel'); if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: 'nearest' });
+  }
+
+  /* ---- actions ---- */
+  function fallbackCopy(t) {
+    var ta = document.createElement('textarea'); ta.value = t; ta.setAttribute('readonly', ''); ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+    document.body.appendChild(ta); ta.select(); try { ta.setSelectionRange(0, t.length); } catch (e) { /* select() is enough */ }
+    var ok = false; try { ok = document.execCommand('copy'); } catch (e) { ok = false; } ta.remove(); return ok;
+  }
+  function copyText(t) {                          // the clipboard API only exists on https or localhost; the fallback covers a plain-http server
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(t).then(function () { return true; }, function () { return fallbackCopy(t); });
+    return Promise.resolve(fallbackCopy(t));
+  }
+  function act(i, how) {
+    var p = ST.shown[i]; if (!p) return; var seq = clean(p.sequence);
+    if (how === 'open') {
+      if (typeof navigateWith !== 'function') { toast('Cannot open the DNA manager from here', true); return; }
+      close(true); navigateWith('import_data', { dnaTable: 'primers', dnaId: p.id, dnaName: p.name }); return;
+    }
+    if (!seq) { toast(p.name + ' has no sequence', true); return; }
+    var txt = (how === 'both') ? p.name + '\t' + seq : seq;
+    copyText(txt).then(function (ok) {
+      toast(ok ? 'Copied ' + (how === 'both' ? 'name + sequence of ' : 'the sequence of ') + p.name + ' (' + seq.length + ' nt)' : 'Could not copy. Select the sequence and copy it by hand.', !ok);
+      if (ST.open && qEl && document.activeElement !== qEl && !narrow()) qEl.focus();
+    });
+  }
+  function onListClick(e) {
+    var row = e.target.closest ? e.target.closest('.pf-row') : null; if (!row) return;
+    var i = +row.getAttribute('data-i'); setSel(i);
+    var b = e.target.closest ? e.target.closest('button[data-act]') : null; if (b) act(i, b.getAttribute('data-act'));
+  }
+  function onKey(e) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); setSel(ST.sel + 1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); setSel(ST.sel - 1); }
+    else if (e.key === 'Enter') { e.preventDefault(); act(ST.sel, e.altKey ? 'open' : (e.shiftKey ? 'both' : 'seq')); }
+  }
+
+  /* ---- open / close ---- */
+  function open() {
+    build(); closeHelp();
+    ST.before = document.activeElement; ST.open = true; ST.hot = true; panel.classList.add('open'); place(); paintTab(); load(false);
+    setTimeout(function () { qEl.focus(); qEl.select(); }, 0);
+  }
+  function close(keepFocus) {
+    if (!panel || !ST.open) return;
+    ST.open = false; ST.hot = false; panel.classList.remove('open'); paintTab();
+    var b = ST.before; ST.before = null;
+    if (!keepFocus && b && b.focus && document.contains(b)) { try { b.focus(); } catch (e) { /* the page keeps its focus */ } }
+  }
+  function toggle() { if (ST.open) close(); else open(); }
+
+  /* ---- the shortcut list ---- */
+  function shortcutRows() {
+    var L = function (id, d) { return scLabel(id, d); };
+    return [
+      ['Everywhere', [
+        [L('search', MOD + ' + K'), 'Search the notebook, protocols and DNA inventory'],
+        [L('primers', 'Alt + P'), 'Primer list: pops in front of anything; press again or Esc to put it away (in the DNA manager this key shows its options bar instead)'],
+        [L('help', '?'), 'This list (when you are not typing in a box)'],
+        ['Esc', 'Close the popup that is open']]],
+      ['Primer list', [
+        ['\u2191  \u2193', 'Choose a primer (type first to narrow the list)'],
+        ['Enter', 'Copy its sequence'],
+        ['Shift + Enter', 'Copy name, a tab, then the sequence'],
+        ['Alt + Enter', 'Open it in the DNA manager']]],
+      ['Workflow day page', [
+        [L('timechip', MOD + ' + T'), 'Insert a time chip'],
+        [L('tagblock', MOD + ' + G'), 'Tag the block you are in with a project (select several blocks, or ' + MOD + ' + A, to tag them all)'],
+        ['Tab  /  Shift + Tab', 'In a table: next / previous cell (Tab in the last cell adds a row)'],
+        [L('tblrow', MOD + ' + Enter') + '  /  ' + L('tblcol', MOD + ' + Shift + Enter'), 'In a table: add a row / add a column'],
+        ['Backspace', 'In an empty table cell: delete that row'],
+        [L('save', MOD + ' + Enter') + '  /  Esc', 'Editing an entry: save / cancel']]],
+      ['DNA manager', [
+        [L('primers', 'Alt + P'), 'Show / hide the options bar (Set project, Set subcategory, Move, Delete). Tick rows, or press Select all shown, then choose'],
+        ['\u270E Edit mode', 'The button beside Group by Project. Turns on the drag grips and lets you type in Name, Use, Project and the other boxes. Off, nothing can be changed by accident'],
+        ['Drag the \u283F grip', 'In edit mode: move an entry to a new place in the numbering (MR92, pMR12 ...). The ones it passes shift and are renumbered at once; the floating Undo puts them back. Needs the list sorted by Name with no search or filter on'],
+        [L('save', MOD + ' + Enter') + '  /  Esc', 'Pending tab editor: save / cancel'],
+        ['Enter  /  Esc', 'Add drawer: save / close']]]
+    ];
+  }
+  function helpHtml() {
+    var h = '<div class="pf-hbox"><div style="display:flex;align-items:center"><h3 style="flex:1">Keyboard shortcuts</h3><button type="button" class="pf-ib" id="pf-hclose" aria-label="Close">\u2715</button></div>';
+    shortcutRows().forEach(function (g) { h += '<h4>' + E(g[0]) + '</h4>'; g[1].forEach(function (k) { h += '<div class="pf-k"><kbd>' + E(k[0]) + '</kbd><span>' + E(k[1]) + '</span></div>'; }); });
+    h += '<div style="margin-top:.8rem;font-size:.74rem;color:var(--muted,#7a7368)">' + (MAC ? '\u2318 is Command.' : 'On a Mac, Ctrl is \u2318.') + ' Change any of these in <a href="#" id="pf-tosettings" style="color:var(--accent,#3d6b4f)">Settings</a>.' +
+      (cfg.tabHidden ? ' <a href="#" id="pf-showtab" style="color:var(--accent,#3d6b4f)">Show the Primers tab again</a>' : '') + '</div></div>';
+    return h;
+  }
+  function openHelp() {
+    build(); help.innerHTML = helpHtml(); help.classList.add('open');
+    var c = help.querySelector('#pf-hclose'); if (c) c.addEventListener('click', closeHelp);
+    var st = help.querySelector('#pf-tosettings'); if (st) st.addEventListener('click', function (e) { e.preventDefault(); closeHelp(); if (typeof setView === 'function') setView('settings'); });
+    var s = help.querySelector('#pf-showtab'); if (s) s.addEventListener('click', function (e) { e.preventDefault(); cfg.tabHidden = false; save(); paintTab(); openHelp(); });
+  }
+  function closeHelp() { if (help) help.classList.remove('open'); }
+  function helpOpen() { return !!(help && help.classList.contains('open')); }
+  function typing(t) { return !!(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))); }
+
+  document.addEventListener('keydown', function (e) {
+    if (scMatch(e, 'primers')) {
+      e.preventDefault(); e.stopPropagation();
+      /* the floating list wins if it is open (Alt+P puts it away); otherwise a page can claim the key for itself (the DNA manager shows its options bar); otherwise open the list */
+      if (ST.open) close(); else if (!(typeof window._pfContextHook === 'function' && window._pfContextHook())) open();
+      return;
+    }
+    if (scMatch(e, 'help') && !typing(e.target)) { e.preventDefault(); if (helpOpen()) closeHelp(); else openHelp(); return; }
+    if (e.key === 'Escape') {
+      if (helpOpen()) { e.preventDefault(); e.stopPropagation(); closeHelp(); return; }
+      if (ST.open && panel && (panel.contains(e.target) || ST.hot)) { e.preventDefault(); e.stopPropagation(); close(); }     // only while you are working in the list (focus in it, or your last click was on it), so Esc elsewhere still closes the popup under it
+    }
+  }, true);
+
+  document.addEventListener('pointerdown', function (e) { ST.hot = !!(ST.open && panel && panel.contains(e.target)); }, true);
+
+  window._pfToggle = toggle; window._pfHelp = function () { if (helpOpen()) closeHelp(); else openHelp(); };
+  var boot = function () { build(); }; if (document.body) boot(); else document.addEventListener('DOMContentLoaded', boot);
+})();
+/* END (primer-float) */
+
+/* BEGIN (dna-options-bar) */
+(function () {
+  var need = ['_dnaBulkBar', '_dnaRenderTable', '_dnaSelCount', '_dnaClearSel', '_dnaCheckboxTh', '_dnaBulkSetField', '_dnaBulkMove', '_dnaBulkDelete', 'setView'];
+  var missing = need.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length || typeof _dna === 'undefined') { if (window.console) console.warn('dna-options-bar: not installed, missing ' + (missing.join(', ') || '_dna')); return; }
+  /* The DNA manager's options bar (Set project, Set subcategory, Move to, Delete, Reindex, exports) only appeared once a row was ticked. Alt+P now shows it
+     whenever you want (the same key that opens the floating primer list elsewhere): the bar says "0 selected", has a Select all shown button (it ticks the rows
+     the current search / filter is showing), and a Close bar button. Alt+P again closes it and clears the ticks. The bar is dropped when you leave the page.
+     With nothing ticked the actions tell you so instead of silently doing nothing. */
+  var BULK_TABS = ['primers', 'plasmids', 'gblocks', 'kitParts', 'parts'];
+  (function css() {
+    if (document.getElementById('dob-css')) return; var st = document.createElement('style'); st.id = 'dob-css';
+    st.textContent = '.dna-bulk-bar{flex-wrap:wrap}.dna-bulk-bar .dob-hint{font-size:.74rem;color:#8a7f72}@media (max-width:640px){.dna-bulk-bar .btn{min-height:34px}}';
+    document.head.appendChild(st);
+  })();
+
+  var oTh = _dnaCheckboxTh;                       // called each time a table is drawn with the ids it is showing: remember them for Select all shown
+  _dnaCheckboxTh = function (tab, ids) { _dna._shown = _dna._shown || {}; _dna._shown[tab] = (ids || []).slice(); return oTh.apply(this, arguments); };
+
+  window._dnaSelectShown = function (tab) {
+    var ids = (_dna._shown || {})[tab] || [];
+    if (!ids.length) { toast('Nothing is showing in this list.', true); return; }
+    ids.forEach(function (id) { _dna.selected[tab][id] = true; });
+    _dnaRenderTable();
+  };
+
+  var oBar = _dnaBulkBar;
+  _dnaBulkBar = function (tab, endpoint) {
+    var h = oBar.apply(this, arguments); if (!h) return h;
+    try {
+      var n = _dnaSelCount(tab);
+      var extra = '<button type="button" class="btn btn-sm" style="font-size:.76rem" title="Tick every row that is showing now (respects the search and filters)" onclick="_dnaSelectShown(\'' + tab + '\')">Select all shown</button>' +
+                  (n === 0 ? '<span class="dob-hint">Tick rows, or Select all shown, then choose an action</span>' : '');
+      var close = _dna.barPinned ? '<button type="button" class="btn btn-sm" style="font-size:.76rem" title="Close the bar (' + (window._sc ? _sc.label('primers') : 'Alt + P') + ')" onclick="_dnaToggleBar()">\u2715 Close bar</button>' : '';
+      h = h.replace('</span>', '</span>' + extra);                                  // the first </span> closes the "N selected" label
+      h = h.replace(/<\/div>\s*$/, close + '</div>');
+    } catch (e) { /* the plain bar */ }
+    return h;
+  };
+
+  ['_dnaBulkSetField', '_dnaBulkMove', '_dnaBulkDelete'].forEach(function (name) {
+    var o = window[name];
+    window[name] = function (tab) {
+      if (_dnaSelCount(tab) === 0) { toast('Tick some rows first (or use Select all shown).', true); return; }
+      return o.apply(this, arguments);
+    };
+  });
+
+  window._dnaToggleBar = function () {
+    var tab = _dna.tab; if (BULK_TABS.indexOf(tab) < 0) return false;
+    if (_dna.barPinned || _dnaSelCount(tab) > 0) { _dna.barPinned = false; _dnaClearSel(tab); } else { _dna.barPinned = true; }
+    _dnaRenderTable();
+    if (_dna.barPinned) setTimeout(function () { var b = document.querySelector('.dna-bulk-bar'); if (b && b.scrollIntoView) b.scrollIntoView({ block: 'nearest' }); }, 30);
+    return true;
+  };
+  window._pfContextHook = function () {            // asked by the Alt+P handler (primer-float): true = this page used the key
+    return typeof S !== 'undefined' && S.view === 'import_data' && BULK_TABS.indexOf(_dna.tab) >= 0 ? window._dnaToggleBar() : false;
+  };
+
+  var oSV = setView;
+  setView = function (v) { if (v !== 'import_data') _dna.barPinned = false; return oSV.apply(this, arguments); };
+})();
+/* END (dna-options-bar) */
+
+/* BEGIN (dna-drag-reorder) */
+(function () {
+  if (typeof _dna === 'undefined' || typeof api !== 'function' || typeof toast !== 'function' || typeof S === 'undefined' || typeof _dnaRefresh !== 'function') { if (window.console) console.warn('dna-drag-reorder: not installed, missing _dna / api / toast / S / _dnaRefresh'); return; }
+  /* Drag an entry (by the grip at the start of its name) to a new place in the numbering. The entries it passes shift along like a queue and are
+     renumbered; the numbers in use stay the same (gaps stay gaps). Only names that are a prefix and a number (MR92, pMR12) can move, and only within their
+     own prefix. The server works the plan out; you see it and confirm before anything changes, and Undo puts the old names back.
+     It needs the list in name order with nothing filtered out, because rows you cannot see would be renumbered too. Works with a mouse and with touch.
+     The grips only exist while the DNA manager is in EDIT MODE (the Edit mode button), so a stray drag cannot renumber anything. A move happens at once; a floating
+     Undo (a stack: each press undoes the one before) puts the names back, and the projects that followed the numbers. */
+  var TABS = { primers: ['primers', 'primers'], plasmids: ['plasmids', 'plasmids'], gblocks: ['gblocks', 'gblocks'], kitParts: ['kitParts', 'kit_parts'], parts: ['parts', 'parts'] };   // tab: [list in _dna, table for the API]
+  (function css() {
+    if (document.getElementById('ddr-css')) return; var st = document.createElement('style'); st.id = 'ddr-css';
+    st.textContent = '.ddr-h{display:inline-block;width:1.1rem;margin-right:.3rem;text-align:center;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;color:#a39a8c;font-size:.95rem;line-height:1}' +
+      '.ddr-h::before{content:"\\283F"}.ddr-h:hover{color:#3d6b4f}.ddr-h.off{opacity:.35}.ddr-h.off:hover{color:#a39a8c}' +
+      'tr.ddr-src{opacity:.45}tr.ddr-up>td{box-shadow:inset 0 3px 0 #3d6b4f}tr.ddr-down>td{box-shadow:inset 0 -3px 0 #3d6b4f}' +
+      '#ddr-ghost{position:fixed;z-index:7200;pointer-events:none;padding:.25rem .6rem;border-radius:6px;background:#3d6b4f;color:#fff;font:600 .78rem var(--sans,sans-serif);box-shadow:0 4px 14px rgba(0,0,0,.3);white-space:nowrap}' +
+      '#ddr-undo{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:7200;display:flex;gap:.8rem;align-items:center;max-width:94vw;padding:.55rem .9rem;border-radius:8px;background:#2c2a27;color:#fff;font:.8rem var(--sans,sans-serif);box-shadow:0 6px 22px rgba(0,0,0,.3)}' +
+      '#ddr-undo button{border:1px solid #fff;background:transparent;color:#fff;border-radius:5px;padding:.2rem .7rem;cursor:pointer;font:inherit;font-weight:600}@media (max-width:640px){#ddr-undo button{min-height:34px}.ddr-h{width:1.6rem;font-size:1.15rem}}';
+    document.head.appendChild(st);
+  })();
+
+  function parseName(name) {                      // a prefix and a plain number (no leading zero), same rule as the server
+    var m = /^(.*?)(\d+)$/.exec(String(name || '')); if (!m) return null;
+    if (m[2] !== String(parseInt(m[2], 10))) return null;
+    return { prefix: m[1], num: parseInt(m[2], 10) };
+  }
+  function nat(a, b) { return typeof _dnaNaturalCmp === 'function' ? _dnaNaturalCmp(String(a), String(b)) : (a < b ? -1 : a > b ? 1 : 0); }
+  function errMsg(e) {
+    var m = (e && e.message) ? e.message : String(e);
+    try { var j = JSON.parse(m), d = j.detail; m = (d && typeof d === 'object') ? (d.detail || JSON.stringify(d)) : (d || m); } catch (x) { /* plain text */ }
+    return m;
+  }
+
+  /* ---- put a grip on every row that can move ---- */
+  function rowsOf(tbl, tab) {
+    var byId = {}; (_dna[TABS[tab][0]] || []).forEach(function (it) { byId[it.id] = it; });
+    var out = [];
+    Array.prototype.forEach.call(tbl.querySelectorAll('tbody tr'), function (tr) {
+      var cb = tr.querySelector('input[type=checkbox][onchange*="_dnaToggleSel"]'); if (!cb) return;
+      var m = /_dnaToggleSel\('(\w+)',(\d+)\)/.exec(cb.getAttribute('onchange') || ''); if (!m || m[1] !== tab) return;
+      var it = byId[+m[2]]; if (it) out.push({ tr: tr, it: it });
+    });
+    return out;
+  }
+  function eligibility(tab, rows) {
+    var s = _dna.sort && _dna.sort[tab];
+    if (!s || s.col !== 'name' || s.dir !== 'asc') return 'Sort by Name (A to Z) to reorder entries.';
+    if (rows.length !== (_dna[TABS[tab][0]] || []).length) return 'Clear the search and filters first: rows you cannot see would be renumbered as well.';
+    var names = rows.map(function (r) { return r.it.name; }), sorted = names.slice().sort(nat);
+    for (var i = 0; i < names.length; i++) if (names[i] !== sorted[i]) return 'The list is not in plain name order (grouping or another sort is on). Turn it off to reorder.';
+    return '';
+  }
+  function decorate() {
+    if (S.view !== 'import_data' || !TABS[_dna.tab] || !_dna.editMode) return;
+    var tab = _dna.tab, tbl = document.querySelector('.dna-table'); if (!tbl || tbl.getAttribute('data-ddr')) return;
+    var rows = rowsOf(tbl, tab), why = eligibility(tab, rows);
+    rows.forEach(function (r) {
+      var pn = parseName(r.it.name); if (!pn) return;
+      var cell = r.tr.querySelector('td.dna-cell-name') || r.tr.children[1]; if (!cell || cell.querySelector('.ddr-h')) return;
+      var h = document.createElement('span'); h.className = 'ddr-h' + (why ? ' off' : '');
+      h.title = why || 'Drag to move this entry. The entries it passes shift and are renumbered.';
+      h.setAttribute('data-id', r.it.id); h.setAttribute('data-prefix', pn.prefix); h.setAttribute('aria-hidden', 'true');
+      h.addEventListener('click', function (e) { e.stopPropagation(); });                 // the name cell opens the editor; the grip must not
+      cell.insertBefore(h, cell.firstChild);
+    });
+    tbl.setAttribute('data-ddr', tab);
+  }
+  var pending = false;
+  new MutationObserver(function () { if (pending) return; pending = true; requestAnimationFrame(function () { pending = false; try { decorate(); } catch (e) { /* no grips this time */ } }); }).observe(document.body, { childList: true, subtree: true });
+
+  /* ---- the drag ---- */
+  var D = null;                                    // { tab, id, name, prefix, srcTr, ghost, target, dir, raf, py, scroller }
+  function scrollerOf(el) { for (var e = el.parentElement; e; e = e.parentElement) { var o = getComputedStyle(e).overflowY; if ((o === 'auto' || o === 'scroll') && e.scrollHeight > e.clientHeight) return e; } return document.scrollingElement || document.documentElement; }
+  function clearMarks() { Array.prototype.forEach.call(document.querySelectorAll('tr.ddr-up,tr.ddr-down'), function (r) { r.classList.remove('ddr-up', 'ddr-down'); }); }
+  function end() {
+    if (!D) return; cancelAnimationFrame(D.raf); clearMarks();
+    if (D.srcTr) D.srcTr.classList.remove('ddr-src');
+    if (D.ghost && D.ghost.parentNode) D.ghost.parentNode.removeChild(D.ghost);
+    document.body.style.userSelect = ''; document.body.style.webkitUserSelect = '';
+    var d = D; D = null; return d;
+  }
+  function overRow(x, y) {
+    if (D.ghost) D.ghost.style.display = 'none';
+    var el = document.elementFromPoint(x, y); if (D.ghost) D.ghost.style.display = '';
+    var tr = el && el.closest ? el.closest('.dna-table tbody tr') : null; if (!tr) return null;
+    var h = tr.querySelector('.ddr-h'); return h ? { tr: tr, h: h } : null;
+  }
+  function onMove(e) {
+    if (!D || e.pointerId !== D.pid) return;
+    D.ghost.style.left = (e.clientX + 14) + 'px'; D.ghost.style.top = (e.clientY + 10) + 'px'; D.py = e.clientY;
+    clearMarks(); D.target = null;
+    var o = overRow(e.clientX, e.clientY);
+    if (o && o.tr !== D.srcTr && o.h.getAttribute('data-prefix') === D.prefix) {
+      D.target = { id: +o.h.getAttribute('data-id'), tr: o.tr };
+      o.tr.classList.add((D.srcTr.compareDocumentPosition(o.tr) & Node.DOCUMENT_POSITION_PRECEDING) ? 'ddr-up' : 'ddr-down');
+    }
+    e.preventDefault();
+  }
+  function tick() {                                // scroll while the pointer is near the top or bottom edge of the list's scroll area
+    if (!D) return;
+    var r = D.scroller === document.scrollingElement || D.scroller === document.documentElement ? { top: 0, bottom: window.innerHeight } : D.scroller.getBoundingClientRect();
+    if (D.py < r.top + 56) D.scroller.scrollTop -= 14; else if (D.py > r.bottom - 56) D.scroller.scrollTop += 14;
+    D.raf = requestAnimationFrame(tick);
+  }
+  function swallowClick() {                      // releasing a drag over a name cell makes the browser click it, which would open the editor: eat that one click
+    var f = function (e) { e.stopPropagation(); e.preventDefault(); };
+    document.addEventListener('click', f, true); setTimeout(function () { document.removeEventListener('click', f, true); }, 350);
+  }
+  function onUp(e) {
+    if (!D || e.pointerId !== D.pid) return;
+    swallowClick();
+    document.removeEventListener('pointermove', onMove, true); document.removeEventListener('pointerup', onUp, true); document.removeEventListener('pointercancel', onCancel, true); document.removeEventListener('keydown', onKey, true);
+    var tgt = D.target, d = end();
+    if (tgt && d) move(d.tab, d.id, d.name, tgt.id);
+  }
+  function onCancel() { if (D) swallowClick(); document.removeEventListener('pointermove', onMove, true); document.removeEventListener('pointerup', onUp, true); document.removeEventListener('pointercancel', onCancel, true); document.removeEventListener('keydown', onKey, true); end(); }
+  function onKey(e) { if (e.key === 'Escape' && D) { e.preventDefault(); e.stopPropagation(); onCancel(); } }
+
+  document.addEventListener('pointerdown', function (e) {
+    var h = e.target && e.target.closest ? e.target.closest('.ddr-h') : null; if (!h || D) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    var tab = _dna.tab, tr = h.closest('tr');
+    if (h.classList.contains('off')) { e.preventDefault(); toast(h.title, true); return; }
+    var it = null; (_dna[TABS[tab][0]] || []).forEach(function (x) { if (x.id === +h.getAttribute('data-id')) it = x; });
+    if (!it || !tr) return;
+    e.preventDefault();
+    var ghost = document.createElement('div'); ghost.id = 'ddr-ghost'; ghost.textContent = it.name; ghost.style.left = (e.clientX + 14) + 'px'; ghost.style.top = (e.clientY + 10) + 'px'; document.body.appendChild(ghost);
+    tr.classList.add('ddr-src'); document.body.style.userSelect = 'none'; document.body.style.webkitUserSelect = 'none';
+    D = { tab: tab, id: it.id, name: it.name, prefix: h.getAttribute('data-prefix'), srcTr: tr, ghost: ghost, target: null, pid: e.pointerId, py: e.clientY, scroller: scrollerOf(tr), raf: 0 };
+    document.addEventListener('pointermove', onMove, true); document.addEventListener('pointerup', onUp, true); document.addEventListener('pointercancel', onCancel, true); document.addEventListener('keydown', onKey, true);
+    D.raf = requestAnimationFrame(tick);
+  }, true);
+
+  /* ---- the move: preview, confirm, apply, offer Undo ---- */
+  /* ---- Undo: a floating stack ---- */
+  var UNDO = [], undoTimer = 0;
+  function paintUndo() {
+    var bar = document.getElementById('ddr-undo');
+    if (!UNDO.length) { if (bar) bar.remove(); return; }
+    if (!bar) { bar = document.createElement('div'); bar.id = 'ddr-undo'; document.body.appendChild(bar); }
+    var top = UNDO[UNDO.length - 1];
+    bar.textContent = '';
+    var span = document.createElement('span'); span.textContent = top.label + (UNDO.length > 1 ? '  (' + (UNDO.length - 1) + ' earlier)' : '');
+    var b = document.createElement('button'); b.type = 'button'; b.textContent = 'Undo'; b.setAttribute('data-act', 'undo');
+    var x = document.createElement('button'); x.type = 'button'; x.textContent = '\u2715'; x.setAttribute('aria-label', 'Dismiss'); x.setAttribute('data-act', 'dismiss'); x.style.borderColor = 'transparent';
+    b.addEventListener('click', function () { var op = UNDO.pop(); paintUndo(); if (op) op.fn(); });
+    x.addEventListener('click', function () { UNDO.length = 0; paintUndo(); });
+    bar.appendChild(span); bar.appendChild(b); bar.appendChild(x);
+    clearTimeout(undoTimer); undoTimer = setTimeout(function () { UNDO.length = 0; paintUndo(); }, 90000);
+  }
+  function pushUndo(label, fn) { UNDO.push({ label: label, fn: fn }); if (UNDO.length > 30) UNDO.shift(); paintUndo(); }
+  window._dnaUndo = { push: pushUndo, clear: function () { UNDO.length = 0; paintUndo(); }, size: function () { return UNDO.length; } };
+  async function move(tab, id, name, targetId) {
+    var table = TABS[tab][1], res;
+    try { res = await api('POST', '/api/dna/reorder', { table: table, id: id, target_id: targetId, execute: true }); } catch (e) { toast(errMsg(e), true); return; }
+    var ch = res.changes || []; if (!ch.length) return;
+    _dna._scrollToId = id; _dna._scrollToTab = tab;
+    _dnaRefresh();
+    var mine = ch.filter(function (c) { return c.id === id; })[0];
+    var followed = ch.filter(function (c) { return c.new_project != null && c.new_project !== c.old_project; }).length;
+    pushUndo('Moved ' + name + ' to ' + (mine ? mine.new_name : '') + ' (' + ch.length + ' renamed' + (followed ? ', ' + followed + ' project' + (followed === 1 ? '' : 's') + ' followed the numbers' : '') + ')', async function () {
+      try {
+        await api('POST', '/api/dna/rename-batch', { table: table, renames: ch.map(function (c) { return { id: c.id, name: c.old_name, project: c.old_project == null ? null : c.old_project }; }) });
+        toast('Put back: ' + ch.length + ' name(s) restored.');
+      } catch (e) { toast('Could not undo: ' + errMsg(e), true); }
+      _dnaRefresh();
+    });
+  }
+  window._ddrDecorate = decorate;
+})();
+/* END (dna-drag-reorder) */
+
+/* BEGIN (dna-edit-mode) */
+(function () {
+  if (typeof _dna === 'undefined' || typeof api !== 'function' || typeof toast !== 'function' || typeof S === 'undefined' || typeof _dnaRenderTable !== 'function' || typeof _dnaRefresh !== 'function' || typeof setView !== 'function') { if (window.console) console.warn('dna-edit-mode: not installed, missing a DNA manager function'); return; }
+  /* DNA manager: Edit mode, groups, and projects by the hundred.
+     EDIT MODE (a button beside Group by Project). Off: the table is read-only, there are no drag grips, clicking a name opens the editor as before, so nothing can be
+     changed or renumbered by accident. On: drag grips appear (reorder, see the drag block), Name / Use / Project and the other text columns become boxes you type in (saved when you
+     leave the box; Esc puts it back), and each hundred gets a project chooser.
+     GROUPS: "Group by prefix" folds the list under a heading per prefix (pMR, pET ...), each with a caret to hide it, so entries outside your own numbering sit together.
+     PROJECTS BY THE HUNDRED: switch it on for a prefix (edit mode, banner) and its entries fall under headings pMR 1-99, 100-199 ... Choose what project each hundred is. An
+     entry with no project shows its hundred's project dimmed (and shows up when you filter by that project) without being changed; "Fill empty" / "Set all" write it into the
+     entries, and the server keeps it true when entries are renumbered. Every change here can be undone from the floating Undo. */
+  var TABS = { primers: ['primers', 'primers', 'primers'], plasmids: ['plasmids', 'plasmids', 'plasmids'], gblocks: ['gblocks', 'gblocks', 'gblocks'], kitParts: ['kitParts', 'kit_parts', 'kit-parts'], parts: ['parts', 'parts', 'parts'] };   // tab: [list in _dna, table, API path]
+  var EDIT = {
+    primers: { use: 'use', project: 'project' }, plasmids: { use: 'use', project: 'project' },
+    gblocks: { use: 'use', project: 'project', supplier: 'supplier', 'order id': 'order_id' },
+    kitParts: { kit: 'kit_name', type: 'part_type', description: 'description', project: 'project' },
+    parts: { type: 'part_type', description: 'description', project: 'project' }
+  };
+  var LABEL = { name: 'name', use: 'use', project: 'project', supplier: 'supplier', order_id: 'order ID', kit_name: 'kit', part_type: 'type', description: 'description' };
+  (function css() {
+    if (document.getElementById('dem-css')) return; var st = document.createElement('style'); st.id = 'dem-css';
+    st.textContent = '#dem-banner{margin:0 0 .8rem;padding:.6rem .8rem;border:1px solid #3d6b4f;border-radius:8px;background:#eef5ee;font-size:.8rem;color:#2f4a38;line-height:1.5}#dem-banner b{font-weight:600}#dem-banner .dem-row{display:flex;gap:.8rem;flex-wrap:wrap;align-items:center;margin-top:.45rem}' +
+      '#dem-banner .dem-pfx{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;font-size:.78rem}#dem-banner input[type=number]{width:4.2rem}' +
+      '.dem-in{width:100%;min-width:5rem;box-sizing:border-box;padding:.2rem .35rem;font-size:.82rem}.dem-in.ok{border-color:#3d6b4f;background:#f2f8f2}.dem-in.bad{border-color:#c0392b}td .dem-in{margin:0}td.dna-cell-name .dem-in{width:calc(100% - 1.5rem);min-width:6rem}' +
+      'tr.dgp-h>td{background:#f0ede8;font-size:.8rem;padding:.35rem .6rem;cursor:pointer;user-select:none}tr.dgp-h.b>td{background:#f7f4ee;padding-left:1.6rem}tr.dgp-hide{display:none}' +
+      '.dgp-caret{display:inline-block;width:1rem;color:#7a7368}.dgp-range{font-weight:600;margin:0 .3rem}.dgp-proj{width:12rem;max-width:42vw;padding:.15rem .35rem;font-size:.78rem;margin-left:.4rem}.dgp-b{margin-left:.4rem;padding:.12rem .5rem;font-size:.72rem;border:1px solid #cfc7b8;background:#fff;border-radius:4px;cursor:pointer}.dgp-b[disabled]{opacity:.4;cursor:default}' +
+      '.dem-auto{opacity:.6;font-style:italic}@media (max-width:640px){.dgp-proj{width:100%;max-width:none;margin:.3rem 0 0}.dgp-b{min-height:34px;padding:.2rem .7rem}.dna-input.dem-in,.dna-input.dgp-proj{font-size:16px!important;min-height:34px}}';
+    document.head.appendChild(st);
+  })();
+
+  /* ---------- helpers ---------- */
+  function parseName(name) { var m = /^(.*?)(\d+)$/.exec(String(name || '')); if (!m || m[2] !== String(parseInt(m[2], 10))) return null; return { prefix: m[1], num: parseInt(m[2], 10) }; }
+  function leadKey(name) { var m = /^[A-Za-z]+/.exec(String(name || '')); return m ? m[0] : '#'; }
+  function nat(a, b) { return typeof _dnaNaturalCmp === 'function' ? _dnaNaturalCmp(String(a), String(b)) : (a < b ? -1 : a > b ? 1 : 0); }
+  function errMsg(e) { var m = (e && e.message) ? e.message : String(e); try { var j = JSON.parse(m), d = j.detail; m = (d && typeof d === 'object') ? (d.detail || JSON.stringify(d)) : (d || m); } catch (x) { /* plain text */ } return m; }
+  function items(tab) { return _dna[TABS[tab][0]] || []; }
+  function headerTexts(tbl) { var r = tbl.tHead && tbl.tHead.rows[0]; return r ? Array.prototype.map.call(r.cells, function (th) { return th.textContent.replace(/[\u25B2\u25BC\u2195]/g, '').trim().toLowerCase(); }) : []; }
+  function rowsOf(tbl, tab) {
+    var by = {}; items(tab).forEach(function (it) { by[it.id] = it; }); var out = [];
+    Array.prototype.forEach.call(tbl.querySelectorAll('tbody tr'), function (tr) {
+      var cb = tr.querySelector('input[type=checkbox][onchange*="_dnaToggleSel"]'); if (!cb) return;
+      var m = /_dnaToggleSel\('(\w+)',(\d+)\)/.exec(cb.getAttribute('onchange') || ''); if (!m || m[1] !== tab) return;
+      var it = by[+m[2]]; if (it) out.push({ tr: tr, it: it });
+    });
+    return out;
+  }
+  function rerender() { if (S.view === 'import_data') { try { _dnaRenderTable(); } catch (e) { /* drawn on the next visit */ } } }
+  function undo(label, fn) { if (window._dnaUndo) window._dnaUndo.push(label, fn); }
+
+  /* ---------- stored preferences (this browser) ---------- */
+  var PREF = {}; try { PREF = JSON.parse(localStorage.getItem('lab_dna_view') || '{}') || {}; } catch (e) { PREF = {}; }
+  function savePref() { try { localStorage.setItem('lab_dna_view', JSON.stringify(PREF)); } catch (e) { /* kept for this visit */ } }
+  function collapsed(tab) { PREF.collapsed = PREF.collapsed || {}; PREF.collapsed[tab] = PREF.collapsed[tab] || {}; return PREF.collapsed[tab]; }
+
+  /* ---------- projects by the hundred (server) ---------- */
+  var BL = { loaded: false, loading: false, cfg: {}, proj: {} };
+  function loadBlocks() {
+    if (BL.loading) return; BL.loading = true;
+    api('GET', '/api/dna/blocks').then(function (r) {
+      BL.cfg = {}; BL.proj = {};
+      (r.cfg || []).forEach(function (c) { BL.cfg[c.tbl + '|' + c.prefix] = { size: c.size, enabled: !!c.enabled }; });
+      (r.proj || []).forEach(function (p) { BL.proj[p.tbl + '|' + p.prefix + '|' + p.block] = p.project; });
+      BL.loaded = true; BL.loading = false; paintBanner(); rerender();
+    }, function () { BL.loading = false; BL.loaded = true; });
+  }
+  function cfgOf(tab, prefix) { var c = BL.cfg[TABS[tab][1] + '|' + prefix]; return c && c.enabled ? c : null; }
+  function projOf(tab, prefix, block) { return BL.proj[TABS[tab][1] + '|' + prefix + '|' + block] || ''; }
+  function derived(tab, it) { var pn = parseName(it.name); if (!pn) return ''; var c = cfgOf(tab, pn.prefix); return c ? projOf(tab, pn.prefix, Math.floor(pn.num / c.size)) : ''; }
+  function anyEnabled(tab) { var t = TABS[tab][1]; return Object.keys(BL.cfg).some(function (k) { return k.indexOf(t + '|') === 0 && BL.cfg[k].enabled; }); }
+  function groupOn(tab) { PREF.group = PREF.group || {}; return (tab in PREF.group) ? !!PREF.group[tab] : anyEnabled(tab); }
+
+  /* ---------- toolbar and banner ---------- */
+  function injectToolbar() {
+    var anchor = document.querySelector('button[onclick="_dnaToggleGroup()"]'); if (!anchor) return;
+    if (!document.getElementById('dem-edit-btn')) {
+      var e = document.createElement('button'); e.type = 'button'; e.id = 'dem-edit-btn'; e.className = 'btn'; e.style.fontSize = '.85rem'; e.onclick = window._dnaEditToggle;
+      var g = document.createElement('button'); g.type = 'button'; g.id = 'dem-group-btn'; g.className = 'btn'; g.style.fontSize = '.85rem'; g.onclick = window._dnaGroupToggle; g.title = 'Fold the list under a heading for each prefix (pMR, pET ...)';
+      anchor.parentNode.insertBefore(g, anchor.nextSibling); anchor.parentNode.insertBefore(e, anchor.nextSibling);
+    }
+    var eb = document.getElementById('dem-edit-btn'), gb = document.getElementById('dem-group-btn');
+    var et = _dna.editMode ? '\u2714 Done editing' : '\u270E Edit mode', gt = '\u25A4 Group by prefix';
+    if (eb.textContent !== et) eb.textContent = et;                    // only change what differs: every change to the page starts another pass of decorate()
+    if (gb.textContent !== gt) gb.textContent = gt;
+    eb.className = 'btn' + (_dna.editMode ? ' dna-btn-active' : ''); eb.title = _dna.editMode ? 'Leave edit mode' : 'Reorder entries and edit fields in place';
+    gb.className = 'btn' + (groupOn(_dna.tab) ? ' dna-btn-active' : '');
+    paintBanner();
+  }
+  function paintBanner() {
+    var tabs = document.querySelector('.dna-tabs'), old = document.getElementById('dem-banner');
+    if (!_dna.editMode || !tabs || !TABS[_dna.tab]) { if (old) old.remove(); return; }
+    var tab = _dna.tab, counts = {};
+    items(tab).forEach(function (it) { var pn = parseName(it.name); if (pn) counts[pn.prefix] = (counts[pn.prefix] || 0) + 1; });
+    var pfx = Object.keys(counts).filter(function (p) { return counts[p] >= 3; }).sort(function (a, b) { return counts[b] - counts[a] || nat(a, b); });
+    var sig = tab + '|' + JSON.stringify(counts) + '|' + JSON.stringify(BL.cfg);
+    if (old && old.getAttribute('data-sig') === sig) return;          // nothing to redraw
+    var box = old || document.createElement('div'); box.id = 'dem-banner'; box.setAttribute('data-sig', sig); box.textContent = '';
+    var head = document.createElement('div'); head.innerHTML = '<b>Edit mode.</b> Drag the \u283F grip to move an entry: the ones it passes are renumbered (Undo appears at the bottom). Type in Name, Use, Project and the other boxes; each saves when you leave it, and Esc puts it back.';
+    box.appendChild(head);
+    if (pfx.length) {
+      var row = document.createElement('div'); row.className = 'dem-row'; row.style.cssText = 'max-height:7.5rem;overflow:auto;align-items:flex-start'; var lab = document.createElement('span'); lab.textContent = 'Projects by the hundred:'; lab.style.fontWeight = '600'; row.appendChild(lab);
+      pfx.forEach(function (p) {
+        var c = BL.cfg[TABS[tab][1] + '|' + p], on = !!(c && c.enabled), wrap = document.createElement('label'); wrap.className = 'dem-pfx'; wrap.style.cursor = 'pointer';
+        var cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = on;
+        var sz = document.createElement('input'); sz.type = 'number'; sz.min = 2; sz.max = 100000; sz.value = c ? c.size : 100; sz.title = 'Numbers per block'; sz.style.display = on ? '' : 'none';
+        function save() { putConfig(tab, p, parseInt(sz.value, 10) || 100, cb.checked); }
+        cb.addEventListener('change', save); sz.addEventListener('change', save);
+        wrap.appendChild(cb); wrap.appendChild(document.createTextNode(' ' + p + ' (' + counts[p] + ') ')); wrap.appendChild(sz); if (on) wrap.appendChild(document.createTextNode(' per block'));
+        row.appendChild(wrap);
+      });
+      box.appendChild(row);
+    } else { var none = document.createElement('div'); none.className = 'dem-row'; none.textContent = 'Projects by the hundred need a prefix with a few numbered entries (pMR1, pMR2 ...).'; none.style.opacity = '.7'; box.appendChild(none); }
+    if (!old) tabs.parentNode.insertBefore(box, tabs);
+  }
+  async function putConfig(tab, prefix, size, enabled) {
+    try { await api('PUT', '/api/dna/blocks/config', { tbl: TABS[tab][1], prefix: prefix, size: size, enabled: enabled }); } catch (e) { toast('Could not save: ' + errMsg(e), true); return; }
+    PREF.group = PREF.group || {}; if (enabled) PREF.group[tab] = true; savePref();
+    BL.loaded = false; BL.loading = false; loadBlocks();
+  }
+
+  window._dnaEditToggle = function () {
+    _dna.editMode = !_dna.editMode; if (!_dna.editMode && window._dnaUndo) { /* the stack stays: leaving edit mode does not forget what you did */ }
+    if (_dna.editMode && !BL.loaded) loadBlocks();
+    rerender(); setTimeout(injectToolbar, 0);
+  };
+  window._dnaGroupToggle = function () { PREF.group = PREF.group || {}; PREF.group[_dna.tab] = !groupOn(_dna.tab); savePref(); rerender(); setTimeout(injectToolbar, 0); };
+
+  /* ---------- the table ---------- */
+  function colOf(heads, name) { return heads.indexOf(name); }
+  function showInherited(tbl, tab, rows, heads) {
+    var pc = colOf(heads, 'project'); if (pc < 0 || _dna.editMode) return;
+    rows.forEach(function (r) {
+      if ((r.it.project || '').trim()) return; var d = derived(tab, r.it); if (!d) return;
+      var cell = r.tr.cells[pc]; if (!cell) return;
+      cell.innerHTML = '<span class="dna-project-badge dem-auto" title="From the hundred this number is in. Not saved on the entry (use Edit mode, then Fill empty).">' + esc(d) + '</span>';
+    });
+  }
+  function flash(inp, ok) { inp.classList.remove('ok', 'bad'); inp.classList.add(ok ? 'ok' : 'bad'); setTimeout(function () { inp.classList.remove('ok', 'bad'); }, 1200); }
+  function editify(cell, field, it, tab, isName) {
+    var orig = it[field] == null ? '' : String(it[field]);
+    var inp = document.createElement('input'); inp.type = 'text'; inp.className = 'dna-input dem-in'; inp.value = orig; inp.setAttribute('aria-label', (LABEL[field] || field) + ' of ' + it.name);
+    if (field === 'project') { inp.setAttribute('list', 'global-projects'); var d = derived(tab, it); if (d) inp.placeholder = '(' + d + ')'; }
+    var grip = isName ? cell.querySelector('.ddr-h') : null;
+    if (isName) { cell.removeAttribute('onclick'); cell.classList.remove('dna-editable'); }
+    cell.textContent = ''; if (grip) cell.appendChild(grip); cell.appendChild(inp);
+    inp.addEventListener('click', function (e) { e.stopPropagation(); });
+    inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); inp.blur(); } else if (e.key === 'Escape') { e.stopPropagation(); inp.value = orig; inp.blur(); } });
+    inp.addEventListener('change', async function () {
+      var nv = inp.value.trim(), ov = it[field] == null ? '' : String(it[field]); if (nv === ov) return;
+      if (field === 'name' && !nv) { inp.value = ov; toast('A name is needed.', true); return; }
+      if (field === 'name' && items(tab).some(function (x) { return x.id !== it.id && String(x.name) === nv; })) { inp.value = ov; flash(inp, false); toast('Another entry is already called ' + nv + '.', true); return; }     // the server would accept two entries with one name
+      var path = '/api/' + TABS[tab][2] + '/' + it.id, body = {}; body[field] = nv;
+      try { await api('PUT', path, body); } catch (e) { inp.value = ov; flash(inp, false); toast('Could not save ' + (LABEL[field] || field) + ': ' + errMsg(e), true); return; }
+      it[field] = nv; orig = nv; flash(inp, true);
+      undo('Changed the ' + (LABEL[field] || field) + ' of ' + (field === 'name' ? ov : it.name), async function () {
+        var b2 = {}; b2[field] = ov; try { await api('PUT', path, b2); } catch (e) { toast('Could not undo: ' + errMsg(e), true); } _dnaRefresh();
+      });
+      if (field === 'name') { _dna._scrollToId = it.id; _dna._scrollToTab = tab; _dnaRefresh(); }
+    });
+  }
+  function decorateEdit(tbl, tab, rows, heads) {
+    var map = EDIT[tab] || {}, colField = {};
+    heads.forEach(function (h, i) { if (map[h]) colField[i] = map[h]; });
+    rows.forEach(function (r) {
+      var nameCell = r.tr.querySelector('td.dna-cell-name'); if (nameCell) editify(nameCell, 'name', r.it, tab, true);
+      Object.keys(colField).forEach(function (i) { var cell = r.tr.cells[+i]; if (cell) editify(cell, colField[i], r.it, tab, false); });
+    });
+  }
+
+  function decorateGroups(tbl, tab, rows) {
+    var s = _dna.sort && _dna.sort[tab];
+    if (!groupOn(tab) || _dna.groupByProject || !s || s.col !== 'name' || s.dir !== 'asc' || !rows.length) return;
+    var cols = (tbl.tHead && tbl.tHead.rows[0]) ? tbl.tHead.rows[0].cells.length : 9, col = collapsed(tab), tid = TABS[tab][1];
+    var lastPre = null, lastBlk = null, preCount = {}, blkInfo = {};
+    rows.forEach(function (r) {                                   // first pass: which group and block each row is in, and what is in them
+      var pn = parseName(r.it.name), pre = leadKey(r.it.name), c = pn ? cfgOf(tab, pn.prefix) : null, blk = c ? Math.floor(pn.num / c.size) : null;
+      r.pre = pre; r.blk = blk != null ? pn.prefix + ':' + blk : null; r.pn = pn; r.size = c ? c.size : 0;
+      r.tr.setAttribute('data-gp', pre); if (r.blk) r.tr.setAttribute('data-gb', r.blk);
+      preCount[pre] = (preCount[pre] || 0) + 1;
+      if (r.blk) { var b = blkInfo[r.blk] = blkInfo[r.blk] || { prefix: pn.prefix, block: blk, size: c.size, n: 0, empty: 0, off: 0 }; b.n++; var want = projOf(tab, pn.prefix, blk), cur = (r.it.project || '').trim(); if (want && !cur) b.empty++; if (want && cur !== want) b.off++; }
+    });
+    rows.forEach(function (r) {
+      if (r.pre !== lastPre) {
+        lastPre = r.pre; lastBlk = null;
+        var h = document.createElement('tr'); h.className = 'dna-group-row dgp-h p'; h.setAttribute('data-gp', r.pre); h.setAttribute('data-k', 'p:' + r.pre);
+        h.innerHTML = '<td colspan="' + cols + '"><span class="dgp-caret"></span><span class="dna-group-label">' + esc(r.pre === '#' ? '(other)' : r.pre) + '</span> <span class="muted" style="font-size:.76rem">(' + preCount[r.pre] + ')</span></td>';
+        r.tr.parentNode.insertBefore(h, r.tr);
+      }
+      if (r.blk && r.blk !== lastBlk) {
+        lastBlk = r.blk; var bi = blkInfo[r.blk], lo = bi.block === 0 ? 1 : bi.block * bi.size, hi = bi.block * bi.size + bi.size - 1, pj = projOf(tab, bi.prefix, bi.block);
+        var bh = document.createElement('tr'); bh.className = 'dna-group-row dgp-h b'; bh.setAttribute('data-gp', r.pre); bh.setAttribute('data-k', 'b:' + r.blk);
+        var td = document.createElement('td'); td.colSpan = cols;
+        td.innerHTML = '<span class="dgp-caret"></span><b>' + esc(bi.prefix) + '</b> <span class="dgp-range">' + lo + '\u2013' + hi + '</span> <span class="muted" style="font-size:.76rem">(' + bi.n + ')</span>';
+        if (_dna.editMode) {
+          var inp = document.createElement('input'); inp.type = 'text'; inp.className = 'dna-input dgp-proj'; inp.setAttribute('list', 'global-projects'); inp.placeholder = 'Project for ' + lo + '\u2013' + hi; inp.value = pj; inp.setAttribute('aria-label', 'Project for ' + bi.prefix + ' ' + lo + ' to ' + hi);
+          inp.addEventListener('click', function (e) { e.stopPropagation(); });
+          inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); inp.blur(); } else if (e.key === 'Escape') { e.stopPropagation(); inp.value = pj; inp.blur(); } });
+          inp.addEventListener('change', function () { setBlockProject(tab, bi, inp.value.trim(), pj); });
+          td.appendChild(inp);
+          [['empty', 'Fill empty', bi.empty], ['all', 'Set all', bi.off]].forEach(function (d) {
+            var b = document.createElement('button'); b.type = 'button'; b.className = 'dgp-b'; b.textContent = d[1] + ' (' + (pj ? d[2] : 0) + ')'; b.disabled = !pj || !d[2];
+            b.title = d[0] === 'empty' ? 'Write this project into the entries of this hundred that have none' : 'Write this project into every entry of this hundred';
+            b.addEventListener('click', function (e) { e.stopPropagation(); applyBlock(tab, bi, d[0]); }); td.appendChild(b);
+          });
+        } else if (pj) { td.appendChild(document.createTextNode('  \u2192 ')); var bd = document.createElement('span'); bd.className = 'dna-project-badge'; bd.textContent = pj; td.appendChild(bd); }
+        else td.appendChild(document.createElement('span')).textContent = '  (no project chosen)';
+        bh.appendChild(td); r.tr.parentNode.insertBefore(bh, r.tr);
+      }
+    });
+    Array.prototype.forEach.call(tbl.querySelectorAll('tr.dgp-h'), function (h) {
+      h.addEventListener('click', function () { var k = h.getAttribute('data-k'); col[k] = !col[k]; if (!col[k]) delete col[k]; savePref(); applyCollapse(tbl, tab); });
+    });
+    applyCollapse(tbl, tab);
+  }
+  function applyCollapse(tbl, tab) {
+    var col = collapsed(tab);
+    Array.prototype.forEach.call(tbl.querySelectorAll('tbody tr'), function (tr) {
+      var gp = tr.getAttribute('data-gp'); if (gp == null) return;
+      var isHead = tr.classList.contains('dgp-h'), isP = isHead && tr.classList.contains('p'), gb = tr.getAttribute('data-gb');
+      var hide = isP ? false : !!(col['p:' + gp] || (gb && col['b:' + gb] && !isHead));
+      tr.classList.toggle('dgp-hide', hide);
+      if (isHead) { var key = tr.getAttribute('data-k'); tr.querySelector('.dgp-caret').textContent = col[key] ? '\u25B8' : '\u25BE'; }
+    });
+  }
+  async function setBlockProject(tab, bi, project, previous) {
+    if (project === previous) return;
+    try { await api('PUT', '/api/dna/blocks/project', { tbl: TABS[tab][1], prefix: bi.prefix, block: bi.block, project: project }); } catch (e) { toast('Could not save: ' + errMsg(e), true); rerender(); return; }
+    BL.proj[TABS[tab][1] + '|' + bi.prefix + '|' + bi.block] = project; if (!project) delete BL.proj[TABS[tab][1] + '|' + bi.prefix + '|' + bi.block];
+    rerender();
+    undo('Project for ' + bi.prefix + ' ' + (bi.block === 0 ? 1 : bi.block * bi.size) + '\u2013' + (bi.block * bi.size + bi.size - 1) + ' set to ' + (project || 'nothing'), async function () {
+      try { await api('PUT', '/api/dna/blocks/project', { tbl: TABS[tab][1], prefix: bi.prefix, block: bi.block, project: previous || '' }); BL.proj[TABS[tab][1] + '|' + bi.prefix + '|' + bi.block] = previous || ''; if (!previous) delete BL.proj[TABS[tab][1] + '|' + bi.prefix + '|' + bi.block]; } catch (e) { toast('Could not undo: ' + errMsg(e), true); }
+      rerender();
+    });
+  }
+  async function applyBlock(tab, bi, mode) {
+    var res; try { res = await api('POST', '/api/dna/blocks/apply', { tbl: TABS[tab][1], prefix: bi.prefix, mode: mode, block: bi.block, execute: true }); } catch (e) { toast('Could not fill: ' + errMsg(e), true); return; }
+    var ch = res.changes || []; if (!ch.length) { toast('Nothing to change.'); return; }
+    _dnaRefresh();
+    undo('Set the project of ' + ch.length + ' ' + (ch.length === 1 ? 'entry' : 'entries') + ' in ' + bi.prefix + ' ' + (bi.block === 0 ? 1 : bi.block * bi.size) + '\u2013' + (bi.block * bi.size + bi.size - 1), async function () {
+      try { await api('POST', '/api/dna/set-projects', { table: TABS[tab][1], items: ch.map(function (c) { return { id: c.id, project: c.old_project || '' }; }) }); toast('Put back: ' + ch.length + ' project(s) restored.'); } catch (e) { toast('Could not undo: ' + errMsg(e), true); }
+      _dnaRefresh();
+    });
+  }
+
+  /* ---------- run after every draw ---------- */
+  function decorate() {
+    if (S.view !== 'import_data' || !TABS[_dna.tab]) return;
+    injectToolbar();
+    if (!BL.loaded && !BL.loading) loadBlocks();
+    var tab = _dna.tab, tbl = document.querySelector('.dna-table'); if (!tbl || tbl.getAttribute('data-dem')) return;
+    tbl.setAttribute('data-dem', tab);                            // marked first, so the changes below do not start another pass
+    var rows = rowsOf(tbl, tab), heads = headerTexts(tbl); if (!rows.length) return;
+    showInherited(tbl, tab, rows, heads);
+    if (_dna.editMode) decorateEdit(tbl, tab, rows, heads);
+    decorateGroups(tbl, tab, rows);
+  }
+  var pending = false;
+  new MutationObserver(function () { if (pending) return; pending = true; requestAnimationFrame(function () { pending = false; try { decorate(); } catch (e) { if (window.console) console.warn('dna-edit-mode:', e && e.message ? e.message : e); } }); }).observe(document.body, { childList: true, subtree: true });
+
+  /* a project filter should also find entries that only inherit the project from their hundred */
+  var oFilter = _dnaFilterByProject;
+  _dnaFilterByProject = function (list) {
+    var proj = _dna.filter && _dna.filter.project, tab = _dna.tab;
+    if (!proj || !BL.loaded || !TABS[tab]) return oFilter.apply(this, arguments);
+    return list.filter(function (it) { var p = (it.project || '').trim(); return p === proj || (!p && derived(tab, it) === proj); });
+  };
+
+  var oSV = setView;
+  setView = function (v) { if (v !== 'import_data') { _dna.editMode = false; if (window._dnaUndo) window._dnaUndo.clear(); } return oSV.apply(this, arguments); };
+  window._demState = function () { return { blocks: BL, pref: PREF }; };
+})();
+/* END (dna-edit-mode) */
+
+/* BEGIN (dna-stock) */
+(function () {
+  if (typeof _dnaStockCell !== 'function' || typeof _dnaBulkBar !== 'function' || typeof _dnaStockCycle !== 'function' || typeof _dna === 'undefined' || typeof api !== 'function') { if (window.console) console.warn('dna-stock: not installed, a DNA manager function is missing'); return; }
+  /* Stock status: the three small circles (DNA / Glycerol / Verified) become ONE rectangle split into segments, larger, each segment carrying its letter and its colour
+     (blue not made / on order, green have, amber low, red out, grey not set). Clicking a segment still cycles that light, exactly as the circle did.
+     BULK: the options bar gets "Set stock": choose the light (or all three), choose the state, Apply to the ticked rows. It can be undone from the floating Undo. */
+  var LETTER = { stock_dna: 'D', stock_glycerol: 'G', stock_verified: 'V' };
+  var FIELDS = { primers: ['stock_dna'], plasmids: ['stock_dna', 'stock_glycerol', 'stock_verified'], gblocks: ['stock_dna'], kitParts: ['stock_dna', 'stock_glycerol', 'stock_verified'], parts: ['stock_dna', 'stock_glycerol', 'stock_verified'] };
+  var LIST = { primers: function () { return _dna.primers; }, plasmids: function () { return _dna.plasmids; }, gblocks: function () { return _dna.gblocks; }, kitParts: function () { return _dna.kitParts; }, parts: function () { return _dna.parts; } };
+  (function css() {
+    if (document.getElementById('dsr-css')) return; var st = document.createElement('style'); st.id = 'dsr-css';
+    st.textContent = '.dsr{display:inline-flex;vertical-align:middle;border-radius:7px;overflow:hidden;border:1px solid rgba(0,0,0,.12);box-shadow:0 1px 2px rgba(0,0,0,.08)}' +
+      '.dsr-s{display:flex;align-items:center;justify-content:center;width:30px;height:24px;font:700 .72rem var(--sans,sans-serif);cursor:pointer;user-select:none;-webkit-user-select:none;border-left:2px solid #fff}.dsr-s:first-child{border-left:0}' +
+      '.dsr-s:hover{filter:brightness(1.12)}.dsr-s:focus-visible{outline:2px solid #2f4a38;outline-offset:-2px}' +
+      '.dsr-s.s-none{background:#e6e1d8;color:#8f8678}.dsr-s.s-blue{background:#4682B4;color:#fff}.dsr-s.s-green{background:#5b7a5e;color:#fff}.dsr-s.s-amber{background:#d4a017;color:#2e2400}.dsr-s.s-red{background:#c0392b;color:#fff}' +
+      '@media (max-width:640px){.dsr-s{width:36px;height:34px;font-size:.85rem}}';
+    document.head.appendChild(st);
+  })();
+  _dnaStockCell = function (endpoint, item, fields) {
+    var h = '<span class="dsr" role="group" aria-label="Stock status">';
+    fields.forEach(function (f) {
+      var v = item[f] || '', title = (_dnaStockLabels[f] || f) + ': ' + (_dnaStockTitles[v] || 'Not set') + ' (click to change)';
+      h += '<span class="dsr-s ' + (v ? 's-' + v : 's-none') + '" role="button" tabindex="0" title="' + esc(title) + '" aria-label="' + esc(title) + '" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();this.click()}" ' +
+           'onclick="event.stopPropagation();_dnaStockCycle(\'' + endpoint + '\',' + item.id + ',\'' + f + '\',\'' + v + '\')">' + (LETTER[f] || '?') + '</span>';
+    });
+    return h + '</span>';
+  };
+
+  var oBar = _dnaBulkBar;
+  _dnaBulkBar = function (tab, endpoint) {
+    var h = oBar.apply(this, arguments); if (!h) return h;
+    try {
+      var fs = FIELDS[tab] || ['stock_dna'], g = '<div class="dna-bulk-group">';
+      if (fs.length > 1) {
+        g += '<select id="dna-bulk-stockf-' + tab + '" class="dna-input dna-bulk-select" title="Which stock light to set">';
+        fs.forEach(function (f) { g += '<option value="' + f + '">' + esc(_dnaStockLabels[f] || f) + '</option>'; });
+        g += '<option value="__all__">All three</option></select>';
+      }
+      g += '<select id="dna-bulk-stocks-' + tab + '" class="dna-input dna-bulk-select" title="The state to give the ticked rows"><option value="">Set stock\u2026</option>' +
+           '<option value="blue">\uD83D\uDD35 Not made / on order</option><option value="green">\uD83D\uDFE2 Have / arrived</option><option value="amber">\uD83D\uDFE1 Low / running out</option><option value="red">\uD83D\uDD34 Out / failed</option><option value="__clear__">Clear (not set)</option></select>' +
+           '<button type="button" class="btn btn-sm dna-bulk-apply" onclick="_dnaBulkStock(\'' + tab + '\',\'' + endpoint + '\')">Apply</button></div>';
+      var marker = '<button class="btn btn-sm" style="background:#c0392b', i = h.indexOf(marker);
+      if (i >= 0) h = h.slice(0, i) + g + h.slice(i);
+    } catch (e) { /* the bar without the stock group */ }
+    return h;
+  };
+  window._dnaBulkStock = async function (tab, endpoint) {
+    if (_dnaSelCount(tab) === 0) { toast('Tick some rows first (or use Select all shown).', true); return; }
+    var ss = document.getElementById('dna-bulk-stocks-' + tab), val = ss ? ss.value : ''; if (!val) { toast('Choose a stock state first.', true); return; }
+    var fsel = document.getElementById('dna-bulk-stockf-' + tab), pick = fsel ? fsel.value : 'stock_dna';
+    var fields = pick === '__all__' ? (FIELDS[tab] || ['stock_dna']) : [pick], value = val === '__clear__' ? '' : val;
+    var list = (LIST[tab] ? LIST[tab]() : []) || [], ids = Object.keys(_dna.selected[tab]).map(Number), old = {}, changed = [], errors = 0;
+    for (var i = 0; i < ids.length; i++) {
+      var it = list.filter(function (x) { return x.id === ids[i]; })[0], body = {}, was = {}, any = false;
+      fields.forEach(function (f) { var cur = it ? (it[f] || '') : ''; was[f] = cur; if (cur !== value) { body[f] = value; any = true; } });
+      if (!any) continue;
+      try { await api('PUT', '/api/' + endpoint + '/' + ids[i], body); old[ids[i]] = was; changed.push(ids[i]); if (it) Object.keys(body).forEach(function (f) { it[f] = value; }); } catch (e) { errors++; }
+    }
+    if (errors) toast(errors + ' item(s) failed to update.', true);
+    else toast(changed.length ? changed.length + ' item(s) updated.' : 'Nothing to change: they already have that.');
+    if (!changed.length) return;
+    _dnaRefresh();
+    if (window._dnaUndo) window._dnaUndo.push('Set stock on ' + changed.length + (changed.length === 1 ? ' entry' : ' entries'), async function () {
+      for (var k = 0; k < changed.length; k++) { try { await api('PUT', '/api/' + endpoint + '/' + changed[k], old[changed[k]]); } catch (e) { toast('Could not undo one of them.', true); } }
+      _dnaRefresh();
+    });
+  };
+})();
+/* END (dna-stock) */
+
+/* BEGIN (dna-edit-log) */
+(function () {
+  if (typeof api !== 'function' || typeof _dna === 'undefined') { if (window.console) console.warn('dna-edit-log: not installed, api() or _dna is missing'); return; }
+  /* Edits made to DNA in the DNA manager are written into the day's DNA tab (and so into the Work log's copy-from-workflow), next to the saves from Cloning.
+     Everything the DNA manager does to an entry goes through api(), so this wraps api(): a PUT, DELETE or POST on a DNA route is compared with the entry as it was
+     in the list a moment before, and one plain line is made for what changed ("MR5 (primer): project (none) -> ProjA"). The renumbering, fill and undo routes get a line of
+     their own. Lines are queued and sent together after a short pause (one request for a bulk edit), and the server puts a spell of edits into ONE block. */
+  var EP = { primers: ['primers', 'primer'], plasmids: ['plasmids', 'plasmid'], gblocks: ['gblocks', 'gBlock'], 'kit-parts': ['kitParts', 'kit part'], parts: ['parts', 'part'] };
+  var LABEL = { use: 'use', project: 'project', subcategory: 'subcategory', box_number: 'box #', box_location: 'box', glycerol_location: 'glycerol box', stock_dna: 'DNA stock', stock_glycerol: 'glycerol stock', stock_verified: 'verified',
+                supplier: 'supplier', order_id: 'order ID', kit_name: 'kit', part_type: 'type', description: 'description', notes: 'notes', resistance: 'resistance', private: 'archived', tm: 'Tm' };
+  var STOCK = { '': 'not set', blue: 'not made / on order', green: 'have', amber: 'low', red: 'out' };
+  var SKIP = { id: 1, created: 1, updated: 1, gb_file: 1, length: 1, gc: 1, import_id: 1, tm_polymerase: 1 };
+  var oApi = api, Q = [], T0 = null, timer = 0;
+  function two(n) { return String(n).padStart(2, '0'); }
+  function now() { var d = new Date(); return { date: d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate()), time: two(d.getHours()) + ':' + two(d.getMinutes()) }; }
+  function flush() {
+    clearTimeout(timer); timer = 0; if (!Q.length) return;
+    var lines = Q.splice(0, Q.length), t = T0 || now(); T0 = null;
+    oApi('POST', '/api/dna-log/edit', { date: t.date, time: t.time, lines: lines }).catch(function () { /* a logging problem never matters */ });
+  }
+  function push(lines) {
+    lines = (lines || []).filter(Boolean); if (!lines.length) return;
+    if (!Q.length) T0 = now(); Array.prototype.push.apply(Q, lines);
+    clearTimeout(timer); timer = setTimeout(flush, 900);
+  }
+  window.addEventListener('pagehide', function () {                      // do not lose what is still queued when the page closes
+    if (!Q.length) return; var t = T0 || now(), blob = new Blob([JSON.stringify({ date: t.date, time: t.time, lines: Q.splice(0, Q.length) })], { type: 'application/json' });
+    try { navigator.sendBeacon('/api/dna-log/edit', blob); } catch (e) { /* lost */ }
+  });
+  function show(f, v) {
+    if (f.indexOf('stock_') === 0) return STOCK[v == null ? '' : v] || String(v);
+    if (v == null || v === '') return '(none)'; v = String(v); return v.length > 60 ? v.slice(0, 57) + '\u2026' : v;
+  }
+  function route(path) { var m = /^\/api\/(primers|plasmids|gblocks|kit-parts|parts)(?:\/(\d+))?$/.exec(path); return m ? { ep: m[1], id: m[2] ? parseInt(m[2], 10) : null } : null; }
+  function oldOf(ep, id) { var l = _dna[EP[ep][0]] || [], it = null; l.forEach(function (x) { if (x.id === id) it = x; }); return it ? Object.assign({}, it) : null; }
+  function putLine(ep, old, body) {
+    var bits = [];
+    Object.keys(body || {}).forEach(function (f) {
+      if (SKIP[f] || typeof body[f] === 'object') return;
+      var a = old[f] == null ? '' : String(old[f]), b = body[f] == null ? '' : String(body[f]); if (a === b) return;
+      if (f === 'name') bits.push('renamed to ' + b);
+      else if (f === 'sequence') bits.push('sequence changed (' + a.replace(/\s/g, '').length + ' to ' + b.replace(/\s/g, '').length + ' nt)');
+      else bits.push((LABEL[f] || f) + ' ' + show(f, a) + ' \u2192 ' + show(f, b));
+    });
+    return bits.length ? old.name + ' (' + EP[ep][1] + '): ' + bits.join('; ') : '';
+  }
+  function names(ch, n) { return ch.slice(0, n).map(function (c) { return c.old_name + '\u2192' + c.new_name; }).join(', ') + (ch.length > n ? ', \u2026' : ''); }
+
+  api = async function (method, path, body) {
+    var m = String(method || 'GET').toUpperCase(), p = String(path || ''), r = null, old = null;
+    if (m === 'PUT' || m === 'DELETE' || m === 'POST') { r = route(p); if (r && r.id && m !== 'POST') old = oldOf(r.ep, r.id); }
+    var res = await oApi.apply(this, arguments);
+    try {
+      if (r && m === 'PUT' && old) push([putLine(r.ep, old, body)]);
+      else if (r && m === 'DELETE' && old) push(['deleted ' + old.name + ' (' + EP[r.ep][1] + ')']);
+      else if (r && m === 'POST' && !r.id && res && res.name) push(['added ' + res.name + ' (' + EP[r.ep][1] + ')']);
+      else if (m === 'POST' && p === '/api/dna/reorder' && body && body.execute && res && res.changes && res.changes.length) {
+        var mv = res.changes.filter(function (c) { return c.id === body.id; })[0], fo = res.changes.filter(function (c) { return c.new_project != null && c.new_project !== c.old_project; }).length;
+        push(['Moved ' + (mv ? mv.old_name + ' to ' + mv.new_name : 'an entry') + ': ' + res.changes.length + ' renamed (' + names(res.changes, 4) + ')' + (fo ? '; ' + fo + ' project' + (fo === 1 ? '' : 's') + ' followed the numbers' : '')]);
+      } else if (m === 'POST' && p === '/api/dna/rename-batch' && body && body.renames) push(['Undid a move: ' + body.renames.length + ' name' + (body.renames.length === 1 ? '' : 's') + ' put back']);
+      else if (m === 'POST' && p === '/api/dna/set-projects' && body && body.items) push(['Put back the project of ' + body.items.length + ' entr' + (body.items.length === 1 ? 'y' : 'ies')]);
+      else if (m === 'POST' && p === '/api/dna/blocks/apply' && body && body.execute && res && res.count) push(['Filled the project ' + ((res.changes && res.changes[0] && res.changes[0].new_project) || '') + ' into ' + res.count + ' ' + body.prefix + ' entr' + (res.count === 1 ? 'y' : 'ies') + (body.mode === 'all' ? ' (all of them)' : ' (the empty ones)')]);
+      else if (m === 'PUT' && p === '/api/dna/blocks/project' && body) {
+        var st = window._demState ? window._demState() : null, cfg = st && st.blocks && st.blocks.cfg[body.tbl + '|' + body.prefix], size = (cfg && cfg.size) || 100;
+        push([body.prefix + ' ' + (body.block === 0 ? 1 : body.block * size) + '\u2013' + (body.block * size + size - 1) + ': project ' + (body.project ? 'set to ' + body.project : 'cleared')]);
+      } else if (m === 'POST' && p === '/api/dna/reindex' && body && body.execute && res && res.changes && res.changes.length) push(['Renumbered ' + res.changes.length + ' ' + body.prefix + ' entr' + (res.changes.length === 1 ? 'y' : 'ies') + ' (reindex)']);
+    } catch (e) { /* the edit itself went through; only its log line is missing */ }
+    return res;
+  };
+  window._dnaEditLogFlush = flush;
+})();
+/* END (dna-edit-log) */
+
+/* BEGIN (dna-tm) */
+(function () {
+  if (typeof _dnaBulkBar !== 'function' || typeof _dnaSelCount !== 'function' || typeof _dnaRefresh !== 'function' || typeof _dna === 'undefined' || typeof api !== 'function') { if (window.console) console.warn('dna-tm: not installed, a DNA manager function is missing'); return; }
+  /* Primers tab, options bar: "Calculate Tm" for the ticked primers. It uses the Tm Calculator's engine on the polymerase chosen beside the button, works out a primer with a lower-case
+     tail on its binding (upper-case) part only, stores the number and the polymerase in the Tm column's record, and says what it skipped and which primers could fold back on themselves.
+     It can be undone from the floating Undo, and it is written to the DNA tab like any other edit. */
+  var POLY = [{ id: 'q5', name: 'Q5 High-Fidelity' }], KEY = 'lab_tm_poly';
+  function chosen() { try { return localStorage.getItem(KEY) || 'q5'; } catch (e) { return 'q5'; } }
+  api('GET', '/api/tm/polymerases').then(function (r) { if (r && r.items && r.items.length) POLY = r.items.map(function (p) { return { id: p.id, name: p.name }; }); }, function () { /* the Q5 default */ });
+  var oBar = _dnaBulkBar;
+  _dnaBulkBar = function (tab, endpoint) {
+    var h = oBar.apply(this, arguments); if (!h || tab !== 'primers') return h;
+    try {
+      var cur = chosen(), g = '<div class="dna-bulk-group"><select id="dna-bulk-tmpoly" class="dna-input dna-bulk-select" title="Polymerase to calculate Tm for" onchange="_dnaTmRemember(this.value)">';
+      POLY.forEach(function (p) { g += '<option value="' + esc(p.id) + '"' + (p.id === cur ? ' selected' : '') + '>' + esc(p.name) + '</option>'; });
+      g += '</select><button type="button" class="btn btn-sm dna-bulk-apply" title="Work out Tm for the ticked primers and keep it in the Tm column" onclick="_dnaBulkTm()">Calculate Tm</button></div>';
+      var marker = '<button class="btn btn-sm" style="background:#c0392b', i = h.indexOf(marker);
+      if (i >= 0) h = h.slice(0, i) + g + h.slice(i);
+    } catch (e) { /* the bar without the Tm group */ }
+    return h;
+  };
+  window._dnaTmRemember = function (v) { try { localStorage.setItem(KEY, v); } catch (e) { /* this visit only */ } };
+  window._dnaBulkTm = async function () {
+    if (_dnaSelCount('primers') === 0) { toast('Tick some rows first (or use Select all shown).', true); return; }
+    var sel = document.getElementById('dna-bulk-tmpoly'), poly = sel ? sel.value : 'q5', ids = Object.keys(_dna.selected.primers).map(Number), res;
+    var before = {}; (_dna.primers || []).forEach(function (p) { if (ids.indexOf(p.id) >= 0) before[p.id] = { tm: p.tm == null ? null : p.tm, tm_polymerase: p.tm_polymerase || null }; });
+    try { res = await api('POST', '/api/dna/calc-tm', { ids: ids, polymerase: poly }); } catch (e) { toast('Could not calculate: ' + (e && e.message ? e.message : e), true); return; }
+    var rows = res.results || [], fold = rows.filter(function (r) { return (r.hairpin_tm != null && r.hairpin_tm >= 40) || (r.homodimer_tm != null && r.homodimer_tm >= 40); }).length;
+    rows.forEach(function (r) { (_dna.primers || []).forEach(function (p) { if (p.id === r.id && !r.skipped) { p.tm = r.tm; p.tm_polymerase = r.polymerase; } }); });
+    var msg = 'Tm calculated for ' + res.updated + ' primer' + (res.updated === 1 ? '' : 's') + ' (' + res.polymerase + ')';
+    if (res.skipped) msg += '. Skipped ' + res.skipped + ': ' + rows.filter(function (r) { return r.skipped; }).slice(0, 3).map(function (r) { return r.name + ' (' + r.skipped + ')'; }).join(', ') + (res.skipped > 3 ? ', \u2026' : '');
+    if (fold) msg += '. ' + fold + ' could fold back on themselves (hairpin or self-dimer Tm of 40 \u00B0C or more)';
+    toast(msg + '.', !!res.skipped && !res.updated);
+    if (!res.updated) return;
+    _dnaRefresh();
+    api('POST', '/api/dna-log/edit', { lines: ['Calculated Tm (' + res.polymerase + ') for ' + res.updated + ' primer' + (res.updated === 1 ? '' : 's')], date: (function () { var d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); })(), time: (function () { var d = new Date(); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); })() }).catch(function () { /* the log is optional */ });
+    if (window._dnaUndo) window._dnaUndo.push('Calculated Tm for ' + res.updated + ' primer' + (res.updated === 1 ? '' : 's'), async function () {
+      try { await api('POST', '/api/dna/set-tm', { items: rows.filter(function (r) { return !r.skipped; }).map(function (r) { return { id: r.id, tm: r.old_tm == null ? null : r.old_tm, tm_polymerase: r.old_polymerase || null }; }) }); toast('Put back: the Tm values are as they were.'); } catch (e) { toast('Could not undo: ' + (e && e.message ? e.message : e), true); }
+      _dnaRefresh();
+    });
+  };
+})();
+/* END (dna-tm) */

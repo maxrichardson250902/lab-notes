@@ -649,7 +649,7 @@ async function _hoursRenderModal(entry) {
     // Empty allowed; some categories (research/writing/learning) benefit from
     // one but nothing's rejected.
     '<label>Project <span style="color:#8a7f72;font-size:11px;font-weight:normal">(optional)</span></label>' +
-    '<input list="hrs-mod-project-options" id="hrs-mod-project" placeholder="e.g. Iron Binding, Pol I, ..."/>' +
+    '<input list="global-projects" id="hrs-mod-project" placeholder="e.g. Iron Binding, Pol I, ..."/>' +
     '<datalist id="hrs-mod-project-options"></datalist>' +
     // Secondary activities — per user spec, each has its own duration and
     // contributes independently to category totals. Rendered as a list of
@@ -785,7 +785,7 @@ function _hoursUpdateCopyBtnState() {
   var wfDate = (document.getElementById('hrs-mod-wfdate') || {}).value || '';
   btn.disabled = !wfDate;
   btn.title = wfDate
-    ? 'Copy chips + step ticks from workflow day ' + wfDate + ' in the current hour range'
+    ? 'Copy chips, step ticks and DNA saves from workflow day ' + wfDate + ' in the current hour range'
     : 'Link a workflow day first';
 }
 

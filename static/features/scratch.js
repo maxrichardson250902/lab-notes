@@ -2225,3 +2225,133 @@ registerView('scratch', renderScratch);
   };
 })();
 /* END (protocol-dna) */
+
+/* BEGIN (protocol-dna-field) */
+(function () {
+  var needs = ['_spRenderMetaField', '_spRenderMetaPanel', '_saveRun', '_spParseSchema'], missing = needs.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length) { if (window.console) console.warn('protocol-dna-field: not installed, missing ' + missing.join(', ')); return; }
+  /* A metadata field of type "DNA manager" is drawn as a drop-down of the DNA manager's own lists (every entry, with or without a sequence),
+     filtered to the kinds the protocol allows. The choice is kept as the entry's name (so the log and every other view show it like any field)
+     plus run.metadata.__dna[field] = {type, id, name, ...}, which is what the "Open in DNA manager" link uses. */
+  var ALL = ['primer', 'plasmid', 'gblock', 'part', 'kitpart'];
+  var GROUP = { primer: 'Primers', plasmid: 'Plasmids', gblock: 'gBlocks', part: 'Parts', kitpart: 'Kit parts' };
+  var ONE = { primer: 'primer', plasmid: 'plasmid', gblock: 'gBlock', part: 'part', kitpart: 'kit part' };
+  var SRC = { primer: '/api/primers', plasmid: '/api/plasmids', gblock: '/api/gblocks', part: '/api/parts', kitpart: '/api/kit-parts' };
+  var TABLE = { primer: 'primers', plasmid: 'plasmids', gblock: 'gblocks', part: 'parts', kitpart: 'kit_parts' };
+  var FILTER_OVER = 25, TTL = 120000;
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function fmt(n) { return Number(n).toLocaleString(); }
+  (function css() {
+    if (document.getElementById('sp-dnaf-css')) return; var st = document.createElement('style'); st.id = 'sp-dnaf-css';
+    st.textContent = '.sp-dnaf select,.sp-dnaf input[type=text]{width:100%;box-sizing:border-box;padding:5px 8px;border:1px solid #d5cec0;border-radius:4px;font-family:inherit;font-size:13px;background:#fff}' +
+      '.sp-dnaf input[type=text]{margin-bottom:4px}.sp-dnaf-row{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:4px}' +
+      '.sp-dnaf-btn{padding:3px 9px;font-size:11px;border:1px solid #8E44AD;color:#8E44AD;background:#fff;border-radius:4px;cursor:pointer;font-family:inherit}.sp-dnaf-btn:hover{background:#f6eefa}' +
+      '.sp-dnaf-st{font-size:11px;color:#4a4139;line-height:1.5;flex:1 1 140px;min-width:0;overflow-wrap:anywhere}' +
+      '@media (max-width:640px){.sp-dnaf select,.sp-dnaf input[type=text]{font-size:16px;min-height:36px}.sp-dnaf-btn{min-height:34px}}';
+    document.head.appendChild(st);
+  })();
+  function run() { return typeof _scratchProtoRun !== 'undefined' ? _scratchProtoRun : null; }
+  function fieldsOf(rs) { var s = _spParseSchema(rs && rs.protocol && rs.protocol.metadata_schema); return (s && s.fields) || []; }
+  function typesOf(f) { var t = Array.isArray(f.dna_types) ? f.dna_types.filter(function (x) { return ALL.indexOf(x) >= 0; }) : []; return t.length ? t : ALL.slice(); }
+  function dnaMap(rs) { if (!rs.metadata) rs.metadata = {}; if (!rs.metadata.__dna) rs.metadata.__dna = {}; return rs.metadata.__dna; }
+  function nat(a, b) { return typeof _dnaNaturalCmp === 'function' ? _dnaNaturalCmp(String(a), String(b)) : (String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0); }
+
+  /* the DNA manager's lists, fetched when a field needs them and refreshed when they are older than two minutes */
+  var CACHE = {}, STAMP = {}, BUSY = {}, FAILED = {};
+  function sig(list) { return (list || []).map(function (x) { return x.id + ':' + x.name; }).join('|'); }
+  function ensure(types) {
+    types.forEach(function (t) {
+      if (BUSY[t] || (CACHE[t] && Date.now() - (STAMP[t] || 0) < TTL)) return;
+      BUSY[t] = 1;
+      api('GET', SRC[t]).then(function (r) {
+        var list = ((r && r.items) || []).map(function (x) { x.type = t; return x; }).sort(function (a, b) { return nat(a.name || '', b.name || '') || (a.id - b.id); });
+        var changed = !CACHE[t] || sig(CACHE[t]) !== sig(list);
+        CACHE[t] = list; STAMP[t] = Date.now(); delete BUSY[t]; delete FAILED[t];
+        if (changed) refreshFields();
+      }, function () { delete BUSY[t]; FAILED[t] = 1; STAMP[t] = Date.now(); if (!CACHE[t]) CACHE[t] = []; refreshFields(); });
+    });
+  }
+  function itemsFor(types) { var out = []; types.forEach(function (t) { (CACHE[t] || []).forEach(function (x) { out.push(x); }); }); return out; }
+  function entryOf(it) { return { type: it.type, id: it.id, name: it.name, seq: it.type === 'primer' ? String(it.sequence || '') : '', length: it.sequence ? String(it.sequence).length : (it.length || null) }; }
+  function keyOf(x) { return x.type + ':' + x.id; }
+  function findByKey(types, key) { var hit = null; itemsFor(types).forEach(function (x) { if (!hit && keyOf(x) === key) hit = x; }); return hit; }
+
+  function selectedKey(rs, f, types) {
+    var cur = rs.metadata && rs.metadata[f.id], name = cur == null ? '' : String(cur).trim(), e = rs.metadata && rs.metadata.__dna && rs.metadata.__dna[f.id];
+    if (e && findByKey(types, e.type + ':' + e.id)) return e.type + ':' + e.id;
+    if (name) { var hit = null; itemsFor(types).forEach(function (x) { if (!hit && String(x.name).toLowerCase() === name.toLowerCase()) hit = x; }); if (hit) return keyOf(hit); }
+    return '';
+  }
+  function optionsHtml(types, selKey, orphan, q) {
+    var items = itemsFor(types), lq = String(q || '').toLowerCase().trim(), grouped = types.length > 1, h = '<option value="">Choose from the DNA manager\u2026</option>';
+    if (orphan) h += '<option value="__keep" selected>' + E(orphan) + ' (not in the DNA manager)</option>';
+    types.forEach(function (t) {
+      var rows = items.filter(function (x) { return x.type === t && (!lq || String(x.name).toLowerCase().indexOf(lq) >= 0 || keyOf(x) === selKey); });
+      if (!rows.length) return;
+      var o = rows.map(function (x) { return '<option value="' + E(keyOf(x)) + '"' + (keyOf(x) === selKey ? ' selected' : '') + '>' + E(x.name) + '</option>'; }).join('');
+      h += grouped ? '<optgroup label="' + E(GROUP[t]) + '">' + o + '</optgroup>' : o;
+    });
+    return h;
+  }
+  function statusHtml(rs, f, types, selKey, orphan) {
+    var it = selKey ? findByKey(types, selKey) : null, loading = types.some(function (t) { return BUSY[t] && !CACHE[t]; });
+    if (it) {
+      var bits = ['<b>' + E(it.name) + '</b>', E(ONE[it.type])];
+      var n = it.sequence ? String(it.sequence).length : it.length; if (n) bits.push(fmt(n) + (it.type === 'primer' ? ' nt' : ' bp'));
+      if (it.project) bits.push(E(it.project)); if (it.kit_name) bits.push(E(it.kit_name));
+      return bits.join(' \u00B7 ');
+    }
+    if (loading) return '<span style="color:#8a7f72;">Loading your DNA manager\u2026</span>';
+    if (types.some(function (t) { return FAILED[t]; }) && !itemsFor(types).length) return '<span style="color:#a85a0c;">Could not load the DNA manager just now.</span>';
+    if (orphan) return '<span style="color:#8a7f72;">That name is not in your DNA manager any more (the name is kept).</span>';
+    if (!itemsFor(types).length) return '<span style="color:#8a7f72;">Your DNA manager has no ' + types.map(function (t) { return GROUP[t].toLowerCase(); }).join(' or ') + ' yet.</span>';
+    return '';
+  }
+  function render(f, values) {
+    var rs = run() || { metadata: values }, types = typesOf(f); ensure(types);
+    var cur = values[f.id], name = cur == null ? '' : String(cur).trim(), selKey = selectedKey(rs, f, types), orphan = (!selKey && name) ? name : '';
+    var many = itemsFor(types).length > FILTER_OVER, id = E(f.id);
+    return '<div class="sp-meta-field sp-dnaf" data-dnaf="' + id + '"><label>' + E(f.label || f.id) + '</label>' +
+      (many ? '<input type="text" placeholder="Type to narrow the list\u2026" aria-label="Filter the list" oninput="_spDnaFFilter(\'' + id + '\',this.value)">' : '') +
+      '<select id="sp-dnaf-sel-' + id + '" aria-label="' + E(f.label || f.id) + '" onchange="_spDnaFSel(\'' + id + '\',this.value)">' + optionsHtml(types, selKey, orphan, '') + '</select>' +
+      '<div class="sp-dnaf-row">' + (selKey ? '<button type="button" class="sp-dnaf-btn" onclick="_spDnaFOpen(\'' + id + '\')" title="Open this entry in the DNA manager">\u2197 Open in DNA manager</button>' : '') +
+      '<div class="sp-dnaf-st">' + statusHtml(rs, f, types, selKey, orphan) + '</div></div></div>';
+  }
+  /* repaint only the DNA manager fields (the rest of the panel, and whatever is being typed in it, is left alone) */
+  function refreshFields() {
+    var rs = run(); if (!rs) return;
+    Array.prototype.forEach.call(document.querySelectorAll('.sp-dnaf[data-dnaf]'), function (el) {
+      var f = fieldsOf(rs).filter(function (x) { return x.id === el.getAttribute('data-dnaf'); })[0]; if (!f) return;
+      var t = document.createElement('div'); t.innerHTML = render(f, rs.metadata || {}); if (t.firstChild) el.replaceWith(t.firstChild);
+    });
+  }
+  function repaintPanel(rs) { var el = document.getElementById('sp-meta-panel'); if (el && run() === rs) el.innerHTML = _spRenderMetaPanel(rs); }
+  function fieldById(rs, id) { return fieldsOf(rs).filter(function (x) { return x.id === id; })[0] || null; }
+
+  window._spDnaFSel = function (fid, key) {
+    var rs = run(); if (!rs) return; var f = fieldById(rs, fid); if (!f || f.type !== 'dna') return;
+    if (key === '__keep') return;
+    if (!rs.metadata) rs.metadata = {}; var m = dnaMap(rs);
+    if (!key) { rs.metadata[fid] = ''; delete m[fid]; }
+    else { var it = findByKey(typesOf(f), key); if (!it) return; rs.metadata[fid] = it.name; m[fid] = entryOf(it); }
+    _saveRun(rs); repaintPanel(rs);
+  };
+  window._spDnaFFilter = function (fid, q) {
+    var rs = run(); if (!rs) return; var f = fieldById(rs, fid), sel = document.getElementById('sp-dnaf-sel-' + fid); if (!f || !sel) return;
+    var types = typesOf(f), selKey = selectedKey(rs, f, types), cur = rs.metadata[fid], name = cur == null ? '' : String(cur).trim();
+    sel.innerHTML = optionsHtml(types, selKey, (!selKey && name) ? name : '', q);
+  };
+  window._spDnaFOpen = function (fid) {
+    var rs = run(); if (!rs) return; var f = fieldById(rs, fid); if (!f) return;
+    var it = findByKey(typesOf(f), selectedKey(rs, f, typesOf(f))); if (!it) return;
+    if (typeof navigateWith !== 'function') { if (typeof toast === 'function') toast('Cannot open the DNA manager from here', true); return; }
+    navigateWith('import_data', { dnaTable: TABLE[it.type], dnaId: it.id, dnaName: it.name });
+  };
+
+  var oField = _spRenderMetaField;
+  _spRenderMetaField = function (f, values) {
+    if (!f || f.type !== 'dna') return oField.apply(this, arguments);
+    try { return render(f, values || {}); } catch (e) { if (window.console) console.warn('protocol-dna-field:', e && e.message ? e.message : e); return oField.apply(this, arguments); }
+  };
+})();
+/* END (protocol-dna-field) */

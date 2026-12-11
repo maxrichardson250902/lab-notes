@@ -265,6 +265,13 @@ def save_items(items):
         return {"ok": False, "saved": [], "conflicts": clash + dup}
     saved = []
     for c in clean:
+        if not (c.get("project") or "").strip():          # no project given: the project of the name's hundred, if there is one
+            try:
+                from features.dna_blocks.router import project_for_name
+                with get_db() as _pc:
+                    c["project"] = project_for_name(_pc, c["kind"], c["name"])
+            except Exception:
+                pass
         topo = c.get("topology") or ("circular" if c["kind"] == "plasmid" else "linear")
         if c["kind"] == "part":
             with get_db() as conn:
@@ -316,6 +323,13 @@ def _log_save(src, lst, res, pend):
     for p in pend:
         rows.append({"name": p.name.strip(), "kind": (p.kind or "primer").lower(), "seq": p.seq or "", "dest": "pending", "use": p.use or ""})
     proj = next((i.get("project") for i in lst if i.get("project")), "") or next((p.project for p in pend if p.project), "")
+    if not proj:                                   # a project the server filled in from the number (see dna_blocks) is not in the request items
+        try:
+            from features.dna_blocks.router import project_for_name
+            with get_db() as _lc:
+                proj = next((p for p in (project_for_name(_lc, sv["kind"], sv["name"]) for sv in (res.get("saved") or [])) if p), "")
+        except Exception:
+            pass
     return dl.log_save(dict(src, project=proj), rows)
 
 
@@ -360,11 +374,8 @@ def next_primer_names(n: int = 1):
         except sqlite3.OperationalError:
             pass
         try:
-            last = conn.execute("SELECT name FROM primers WHERE name LIKE ? ORDER BY id DESC LIMIT 1", (prefix + "%",)).fetchone()
-            if last:
-                digits = "".join(c for c in dict(last)["name"][len(prefix):] if c.isdigit())
-                if digits:
-                    nxt = int(digits) + 1
+            from features.dna_order.router import next_number          # the highest number in use, not the newest row
+            nxt = next_number(conn, "primers", prefix)
         except sqlite3.OperationalError:
             pass
     n = max(1, min(int(n), 200))

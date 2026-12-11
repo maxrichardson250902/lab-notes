@@ -199,10 +199,14 @@ def _parse_metadata_block(block: str) -> Optional[str]:
         fid = f.get("id"); label = f.get("label"); ftype = f.get("type", "text")
         if not isinstance(fid, str) or not fid.strip(): continue
         if not isinstance(label, str) or not label.strip(): continue
-        if ftype not in ("text", "number", "table"): continue
+        if ftype not in ("text", "number", "table", "dna"): continue
         clean = {"id": fid.strip(), "label": label.strip(), "type": ftype}
         if "default" in f and f["default"] not in (None, ""):
             clean["default"] = f["default"]
+        if ftype == "dna":
+            _ok = ("primer", "plasmid", "gblock", "part", "kitpart")
+            _dt = [x for x in f.get("dna_types") if x in _ok] if isinstance(f.get("dna_types"), list) else []
+            clean["dna_types"] = _dt or list(_ok)
         if ftype == "table":
             cols = f.get("columns")
             if not isinstance(cols, list) or not cols: continue

@@ -230,6 +230,7 @@ def create_project(body: ProjectCreate):
             "VALUES (?, ?, ?, ?, ?)",
             (name, body.color_override, body.description or "", now, now)
         )
+        conn.commit()            # get_db() only closes the connection: without this the new project was never saved
         row = conn.execute("SELECT * FROM projects WHERE name = ?", (name,)).fetchone()
     d = dict(row) if row else {"name": name}
     d["hue"] = _hash_hue(name)
@@ -262,6 +263,7 @@ def update_project(name: str, body: ProjectUpdate):
                 values.append(now)
                 values.append(name)
                 conn.execute(f"UPDATE projects SET {', '.join(fields)} WHERE name = ?", values)
+        conn.commit()            # without this a colour or description edit was accepted and then discarded
         row = conn.execute("SELECT * FROM projects WHERE name = ?", (name,)).fetchone()
     d = dict(row)
     d["hue"] = _hash_hue(name)
@@ -275,4 +277,5 @@ def delete_project(name: str):
     pointing at nothing, effectively an "implicit" project again."""
     with get_db() as conn:
         cur = conn.execute("DELETE FROM projects WHERE name = ?", (name,))
+        conn.commit()
     return {"deleted": cur.rowcount}

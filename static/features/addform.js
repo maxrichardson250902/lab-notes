@@ -11,7 +11,7 @@ function _showAddForm(){
   form.innerHTML='<h3>New notebook entry</h3>'+
     '<div class="field-grid">'+
       '<div class="field full"><label>Title / Task</label><input type="text" id="na-title" placeholder="What did you do?" spellcheck="false"/></div>'+
-      '<div class="field"><label>Project group</label><input type="text" id="na-group" placeholder="e.g. NorV" value="'+esc(S.nbBook||S.filterGroup)+'" spellcheck="false"/></div>'+
+      '<div class="field"><label>Project group</label><input type="text" id="na-group" list="global-projects" placeholder="e.g. NorV" value="'+esc(S.nbBook||S.filterGroup)+'" spellcheck="false"/></div>'+
       '<div class="field"><label>Subgroup</label><input type="text" id="na-sub" placeholder="e.g. Experiments" spellcheck="false"/></div>'+
       '<div class="field full"><label>Notes</label><textarea id="na-notes" placeholder="What happened, observations..."></textarea></div>'+
       '<div class="field"><label>Results</label><textarea id="na-results" placeholder="Outcomes, data..." style="min-height:60px"></textarea></div>'+

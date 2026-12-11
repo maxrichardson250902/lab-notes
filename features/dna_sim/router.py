@@ -38,6 +38,7 @@ class SimPiece(BaseModel):
     rev: Optional[str] = None
     fwd_name: Optional[str] = None
     rev_name: Optional[str] = None
+    annotations: Optional[List[dict]] = None     # the piece's features, as positions on ITS OWN sequence
 
 
 class SimBody(BaseModel):
@@ -71,7 +72,7 @@ def diagram(a, b, a_start, b_start, ol, flank=14):
 def _assemble(frs, circular, min_overlap):
     cl = _cl()
     try:
-        asm = cl.run_gibson_assembly([{"name": f["name"], "seq": f["seq"], "annotations": []} for f in frs], bool(circular), int(min_overlap or 15), 60, 90.0)
+        asm = cl.run_gibson_assembly([{"name": f["name"], "seq": f["seq"], "annotations": f.get("annotations") or []} for f in frs], bool(circular), int(min_overlap or 15), 60, 90.0)
     except HTTPException as e:
         return None, False, str(e.detail)
     need = len(frs) if circular else len(frs) - 1
@@ -98,6 +99,36 @@ def _candidates(n, auto_orient, auto_order):
     return out[:MAX_ATTEMPTS]
 
 
+def _anns(p):
+    """The piece's features as the assembler wants them: name, start, end, direction, color, type. Rows without a usable span are dropped."""
+    out = []
+    for a in (getattr(p, "annotations", None) or []):
+        try:
+            s, e = int(a.get("start", 0)), int(a.get("end", 0))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if e > s >= 0:
+            d = a.get("direction", 1)
+            out.append({"name": a.get("name") or a.get("label") or "feature", "start": s, "end": e, "direction": d if d in (-1, 0, 1) else 1,
+                        "color": a.get("color") or "#95A5A6", "type": a.get("type") or "misc_feature"})
+    return out
+
+
+def _keep(pr):
+    """The features of a PCR product that came from the template. The PCR also adds its own primer and overhang marks; the assembled product does not need them."""
+    own = {pr.get("fwd_primer", "") + " overhang", pr.get("fwd_primer", "") + " (fwd)", pr.get("rev_primer", "") + " (rev)", pr.get("rev_primer", "") + " overhang"}
+    return [a for a in (pr.get("product_annotations") or []) if not (a.get("type") in ("overhang", "primer_bind") and a.get("name") in own)]
+
+
+def _flip(anns, n):
+    """Features on a piece that is used as its reverse complement: positions are counted from the other end and the strand turns over."""
+    out = []
+    for a in (anns or []):
+        d = a.get("direction", 1)
+        out.append(dict(a, start=n - a["end"], end=n - a["start"], direction=-d if d in (-1, 1) else d))
+    return out
+
+
 def run_simulation(pieces, circular=True, min_overlap=15, auto_orient=True, auto_order=True):
     cl = _cl()
     rc = cl._reverse_complement
@@ -112,7 +143,7 @@ def run_simulation(pieces, circular=True, min_overlap=15, auto_orient=True, auto
             if not (p.fwd or "").strip() or not (p.rev or "").strip():
                 return {"success": False, "stage": "input", "error": "%s is set to PCR but needs a forward and a reverse primer" % p.name, "pieces": info}
             try:
-                r = cl.in_silico_pcr(seq, _clean(p.fwd), _clean(p.rev), bool(p.circular), 2, None, p.name, p.fwd_name or "forward primer", p.rev_name or "reverse primer")
+                r = cl.in_silico_pcr(seq, _clean(p.fwd), _clean(p.rev), bool(p.circular), 2, _anns(p), p.name, p.fwd_name or "forward primer", p.rev_name or "reverse primer")
             except TypeError:
                 r = cl.in_silico_pcr(seq, _clean(p.fwd), _clean(p.rev), bool(p.circular), 2)
             except HTTPException as e:
@@ -124,18 +155,18 @@ def run_simulation(pieces, circular=True, min_overlap=15, auto_orient=True, auto
                          "fwd": {"name": p.fwd_name, "start": pr.get("fwd_pos"), "anneal_len": pr.get("fwd_anneal_len"), "tail_len": pr.get("fwd_tail_len"), "mismatches": pr.get("fwd_mismatches", 0), "tm": pr.get("fwd_tm")},
                          "rev": {"name": p.rev_name, "end": pr.get("rev_end"), "anneal_len": pr.get("rev_anneal_len"), "tail_len": pr.get("rev_tail_len"), "mismatches": pr.get("rev_mismatches", 0), "tm": pr.get("rev_tm")},
                          "extra_products": max(0, n - 1)})
-            frs.append({"name": p.name, "seq": out})
+            frs.append({"name": p.name, "seq": out, "annotations": _keep(pr), "given": len(_anns(p))})
         else:
             if p.circular:
                 return {"success": False, "stage": "input", "piece": p.name, "error": "%s is circular DNA. To use part of it, set it to PCR and choose two primers; a whole plasmid cannot be a fragment as it is." % p.name, "pieces": info}
             info.append({"name": p.name, "method": "used as it is", "template_length": len(seq), "product_length": len(seq)})
-            frs.append({"name": p.name, "seq": seq})
+            frs.append({"name": p.name, "seq": seq, "annotations": _anns(p), "given": len(_anns(p))})
     tried, best = 0, None
     for order, flips in _candidates(len(frs), auto_orient, auto_order):
         use = []
         for idx, fl in zip(order, flips):
             f = frs[idx]
-            use.append({"name": f["name"] + (" (reverse complement)" if fl else ""), "seq": rc(f["seq"]) if fl else f["seq"], "orig": idx, "flipped": fl})
+            use.append({"name": f["name"] + (" (reverse complement)" if fl else ""), "seq": rc(f["seq"]) if fl else f["seq"], "annotations": _flip(f.get("annotations"), len(f["seq"])) if fl else (f.get("annotations") or []), "orig": idx, "flipped": fl})
         asm, ok, err = _assemble(use, circular, min_overlap)
         tried += 1
         if best is None:
@@ -152,6 +183,8 @@ def run_simulation(pieces, circular=True, min_overlap=15, auto_orient=True, auto
         res["product_seq"] = asm.get("product_seq") if ok else ""
         res["product_length"] = len(asm.get("product_seq") or "") if ok else 0
         res["warnings"] = asm.get("warnings") or []
+        res["product_annotations"] = (asm.get("product_annotations") or []) if ok else []
+        res["features"] = {"given": sum(f.get("given", 0) for f in frs), "carried": len([a for a in res["product_annotations"] if a.get("type") != "overlap"])}
         jn = []
         for j in asm.get("junctions") or []:
             a_i, b_i = j.get("from_idx"), j.get("to_idx")

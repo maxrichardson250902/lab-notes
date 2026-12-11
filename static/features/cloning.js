@@ -460,8 +460,10 @@ function _clRenderSeqViz() {
       onSelection: _clOnSeqVizSelection,
     };
 
-    // Add translations from CDS annotations or ORFs
-    if (_cl.showTranslation) {
+    // Add translations from CDS annotations or ORFs. By default (aaAuto) the CDS are translated without being asked; the Aa button cycles auto -> off -> all
+    // (all = the CDS plus the ORF-finder / three-frame fallbacks, which is what Aa used to do).
+    var _aaAll = !!_cl.showTranslation, _aaOn = _aaAll || _cl.aaAuto !== false;
+    if (_aaOn) {
       var translations = [];
       // From CDS/gene annotations
       (annotations || []).forEach(function(a) {
@@ -473,7 +475,7 @@ function _clRenderSeqViz() {
         }
       });
       // If no CDS annotations found, show from ORF finder results
-      if (translations.length === 0 && _cl.sa.orfs.result && _cl.sa.orfs.result.orfs) {
+      if (_aaAll && translations.length === 0 && _cl.sa.orfs.result && _cl.sa.orfs.result.orfs) {
         _cl.sa.orfs.result.orfs.forEach(function(o, idx) {
           if (!_cl.sa.orfs.hiddenOrfs[idx]) {
             translations.push({ start: o.start, end: o.end, direction: o.direction });
@@ -481,13 +483,13 @@ function _clRenderSeqViz() {
         });
       }
       // If still nothing, show all 3 forward reading frames for the full sequence
-      if (translations.length === 0) {
+      if (_aaAll && translations.length === 0) {
         var slen = (_cl.parsed.seq || '').length;
         translations.push({ start: 0, end: slen, direction: 1 });
         translations.push({ start: 1, end: slen, direction: 1 });
         translations.push({ start: 2, end: slen, direction: 1 });
       }
-      viewerProps.translations = translations;
+      if (translations.length) viewerProps.translations = translations;
     }
 
     if (window.seqviz.Viewer && typeof window.seqviz.Viewer === 'function') {
@@ -1026,7 +1028,7 @@ function _seqVizFP() {
   if (_cl.search.results && _cl.search.results.length > 0) parts.push('srch:' + _cl.search.activeIdx);
   // Product preview
   if (_cl.pd._viewingProduct) parts.push('product');
-  if (_cl.showTranslation) parts.push('aa');
+  parts.push('aa:' + (_cl.showTranslation ? 'all' : (_cl.aaAuto !== false ? 'auto' : 'off')));
   if (_cl.ipcr.expanded) parts.push('ipcr:' + (_cl.ipcr.result ? 'y' : 'n'));
   return parts.join('|');
 }
@@ -1161,7 +1163,7 @@ function _clRenderViewerTab() {
     
     h += '<span style="font-weight:600;color:#4a4139;font-size:.9rem;">' + esc(_cl.parsed.name) + '</span>';
     h += '<span style="font-size:.75rem;color:#8a7f72;">' + _cl.parsed.length.toLocaleString() + ' bp</span>';
-    h += '<span style="font-size:.72rem;color:#8a7f72;padding:.15rem .4rem;background:#f0ebe3;border-radius:3px;">' + esc(_cl.parsed.topology) + '</span>';
+    h += '<span style="font-size:.72rem;color:#8a7f72;padding:.15rem .4rem;background:#f0ebe3;border-radius:3px;">' + esc(_cl.parsed.topology) + '</span>' + (typeof _clTopoBtn === 'function' ? _clTopoBtn() : '');
     h += '</div>';
 
     h += '<div style="display:flex;gap:.3rem;align-items:center;">';
@@ -1176,7 +1178,7 @@ function _clRenderViewerTab() {
     h += '<button onclick="_clToggleView(\x27linear\x27)" style="padding:.25rem .5rem;font-size:.72rem;border:none;cursor:pointer;' +
           (_cl.showLinear || _isLinear ? 'background:#5b7a5e;color:#fff;' : 'background:#faf8f4;color:#8a7f72;text-decoration:line-through;') + '">\u2501 Linear</button>';
     h += '<button onclick="_clToggleView(\x27translation\x27)" style="padding:.25rem .5rem;font-size:.72rem;border:none;border-left:1px solid #d5cec0;cursor:pointer;' +
-          (_cl.showTranslation ? 'background:#5b7a5e;color:#fff;' : 'background:#faf8f4;color:#8a7f72;') + '">Aa</button>';
+          (_cl.showTranslation ? 'background:#5b7a5e;color:#fff;' : (_cl.aaAuto !== false ? 'background:#e3ede4;color:#3d6b4f;font-weight:600;' : 'background:#faf8f4;color:#8a7f72;text-decoration:line-through;')) + '" title="Amino acids: ' + (_cl.showTranslation ? 'CDS, plus ORFs or all three frames when there is no CDS' : (_cl.aaAuto !== false ? 'CDS only (automatic)' : 'off')) + ' (click to change)">Aa</button>';
     h += '</div>';
 
     // Action Buttons
@@ -3086,17 +3088,17 @@ function _saAutoAdd() {
   setTimeout(function() { _clRenderSeqViz(); }, 80);
 }
 
-var _AUTO_SRC = { mine: ['\uD83E\uDDEC', 'learned from your plasmids'], bundled: ['\uD83D\uDCDA', 'common feature'], motif: ['\uD83D\uDD0E', 'short motif'] };
+var _AUTO_SRC = { mine: ['\uD83E\uDDEC', 'learned from your past DNA files'], bundled: ['\uD83D\uDCDA', 'common feature'], motif: ['\uD83D\uDD0E', 'short motif'] };
 
 function _clRenderAutoTab() {
   var au = _cl.sa.auto, h = '';
   var ck = function(key, label, on) { return '<label style="display:flex;align-items:center;gap:.3rem;font-size:.74rem;color:#4a4139;cursor:pointer;"><input type="checkbox" ' + (on ? 'checked ' : '') + 'onchange="_saAutoOpt(\x27' + key + '\x27,this.checked)" /> ' + label + '</label>'; };
-  h += '<p style="font-size:.78rem;color:#8a7f72;margin:0 0 .6rem;">Finds known features in this sequence \u2014 <b>full-length</b> matches, mismatches allowed, on both strands and across the origin \u2014 using common features plus ones learned from your own annotated plasmids. Review the suggestions, then add the ones you want.</p>';
+  h += '<p style="font-size:.78rem;color:#8a7f72;margin:0 0 .6rem;">Finds known features in this sequence \u2014 <b>full-length</b> matches, mismatches allowed, on both strands and across the origin \u2014 using common features plus ones learned from your own annotated DNA files (plasmids, gBlocks, parts). Review the suggestions, then add the ones you want.</p>';
   h += '<div style="display:flex;gap:.8rem;align-items:center;flex-wrap:wrap;margin-bottom:.6rem;">';
   h += '<label style="font-size:.74rem;color:#4a4139;">Min. identity <select onchange="_saAutoOpt(\x27minIdentity\x27,parseFloat(this.value))" class="cl-input" style="font-size:.74rem;padding:.15rem .3rem;border:1px solid #d5cec0;border-radius:4px;">';
   [1, 0.95, 0.9, 0.85, 0.8].forEach(function(v) { h += '<option value="' + v + '"' + (au.minIdentity === v ? ' selected' : '') + '>' + Math.round(v * 100) + '%</option>'; });
   h += '</select></label>';
-  h += ck('useBundled', 'Common features', au.useBundled) + ck('useMine', 'From my plasmids', au.useMine) + ck('includeShort', 'Short motifs (&lt;20 bp)', au.includeShort);
+  h += ck('useBundled', 'Common features', au.useBundled) + ck('useMine', 'From my past DNA files', au.useMine) + ck('includeShort', 'Short motifs (&lt;20 bp)', au.includeShort);
   h += '</div>';
   h += '<div style="display:flex;gap:.5rem;align-items:center;margin-bottom:.7rem;flex-wrap:wrap;">';
   h += '<button onclick="_saAutoRun()" style="padding:.45rem 1rem;font-size:.82rem;font-weight:600;background:#5b7a5e;color:#fff;border:none;border-radius:5px;cursor:pointer;' + (au.loading ? 'opacity:.6;pointer-events:none;' : '') + '">' + (au.loading ? '\u23f3 Annotating\u2026' : '\u2728 Auto-annotate') + '</button>';
@@ -3107,8 +3109,8 @@ function _clRenderAutoTab() {
 
   var r = au.result, feats = r.features || [], lib = r.library || {};
   var nNew = feats.filter(function(f) { return !f.overlaps_existing && !f._added; }).length;
-  h += '<div style="font-size:.76rem;color:#8a7f72;margin-bottom:.5rem;"><strong style="color:#4a4139;">' + feats.length + '</strong> suggestion' + (feats.length !== 1 ? 's' : '') + ' (' + nNew + ' new) \u00b7 library: ' + (lib.bundled || 0) + ' common, ' + (lib.mine || 0) + ' from your plasmids, ' + (lib.motif || 0) + ' motifs \u00b7 ' + r.elapsed + 's' + (r.truncated ? ' \u00b7 <span style="color:#c0392b;">stopped early (time limit)</span>' : '') + '</div>';
-  if (!feats.length) { h += '<div style="font-size:.78rem;color:#8a7f72;">Nothing found at this identity. Try a lower threshold or add more plasmids with annotated .gb files.</div>'; return h; }
+  h += '<div style="font-size:.76rem;color:#8a7f72;margin-bottom:.5rem;"><strong style="color:#4a4139;">' + feats.length + '</strong> suggestion' + (feats.length !== 1 ? 's' : '') + ' (' + nNew + ' new) \u00b7 library: ' + (lib.bundled || 0) + ' common, ' + (lib.mine || 0) + ' from your past DNA files, ' + (lib.motif || 0) + ' motifs \u00b7 ' + r.elapsed + 's' + (r.truncated ? ' \u00b7 <span style="color:#c0392b;">stopped early (time limit)</span>' : '') + '</div>';
+  if (!feats.length) { h += '<div style="font-size:.78rem;color:#8a7f72;">Nothing found at this identity. Try a lower threshold, or add more DNA files that have annotated .gb files.</div>'; return h; }
 
   var nSel = Object.keys(au.selected).filter(function(k) { return au.selected[k]; }).length;
   h += '<div style="display:flex;gap:.5rem;align-items:center;margin-bottom:.4rem;font-size:.72rem;color:#8a7f72;">Select: <a href="javascript:void(0)" onclick="_saAutoSelect(\x27new\x27)">new</a> \u00b7 <a href="javascript:void(0)" onclick="_saAutoSelect(\x27all\x27)">all</a> \u00b7 <a href="javascript:void(0)" onclick="_saAutoSelect(\x27none\x27)">none</a>';
@@ -3125,7 +3127,7 @@ function _clRenderAutoTab() {
     if (f.partial) notes.push('partial (' + Math.round(f.coverage * 100) + '% of the feature)');
     if (f.wraps) notes.push('spans the origin');
     if (f.alternatives && f.alternatives.length) notes.push('also: ' + f.alternatives.map(esc).join(', '));
-    if (f.source === 'mine' && f.seen_in > 1) notes.push('in ' + f.seen_in + ' of your plasmids');
+    if (f.source === 'mine' && f.seen_in > 1) notes.push('in ' + f.seen_in + ' of your DNA files');
     var cds = '';
     if (f.cds_status && f.cds_status !== 'ok') cds = ' <span title="' + esc((f.cds_messages || []).join('\n')) + '" style="color:' + _CDS_COL[f.cds_status] + ';font-weight:700;">' + _CDS_SYM[f.cds_status] + '</span>';
     h += '<tr style="border-bottom:1px solid #f0ebe3;' + (f._added ? 'opacity:.5;' : '') + '">';
@@ -4096,7 +4098,14 @@ function _saToolsCopy() {
 function _clSetTab(tab) { _cl.tab = tab; _clRender(); }
 function _clToggleView(which) {
   if (which === 'circular') _cl.showCircular = !_cl.showCircular;
-  else if (which === 'translation') { _cl.showTranslation = !_cl.showTranslation; _seqVizForceRefresh(); _clRender(); return; }
+  else if (which === 'translation') {
+    /* auto (the CDS are translated) -> off -> all (CDS + ORF / three-frame fallbacks) -> auto */
+    var _aaMsg;
+    if (!_cl.showTranslation && _cl.aaAuto !== false) { _cl.aaAuto = false; _aaMsg = 'Amino acids: off'; }
+    else if (!_cl.showTranslation) { _cl.showTranslation = true; _aaMsg = 'Amino acids: CDS, plus ORFs or all three frames when there is no CDS'; }
+    else { _cl.showTranslation = false; _cl.aaAuto = true; _aaMsg = 'Amino acids: CDS only (automatic)'; }
+    toast(_aaMsg); _seqVizForceRefresh(); _clRender(); return;
+  }
   else _cl.showLinear = !_cl.showLinear;
   // Ensure at least one is visible
   if (!_cl.showCircular && !_cl.showLinear) {
@@ -8151,7 +8160,18 @@ registerView('cloning', renderCloning, {wide:true});
     try { await _clLoadSequences(); } catch (e) { /* the server still refuses a clash */ }
     if (!CH) return;
     (_cl.sequences || []).forEach(function (x) { (CH.taken[x.type] = CH.taken[x.type] || {})[x.name] = 1; });
+    try { if (window._clLoadProjMap) await window._clLoadProjMap(true); } catch (e) { /* no hundreds known */ }
+    if (!CH) return;
     drawCh();
+  }
+  function derivedProj(r) { return (window._clDerivedProject && window._clDerivedProject(r.kind, san(r.name))) || ''; }
+  function rowProj(r, c) { var own = r.projManual ? (r.project || '').trim() : (derivedProj(r) || (r.project || '').trim()); return own || ((c && c.project) || '').trim(); }
+  function needProject(c) { return c.parts.filter(function (r) { return r.dest !== 'skip' && !rowProj(r, c); }); }
+  function rowExtra(r, i) {
+    var d = derivedProj(r), shown = r.projManual ? (r.project || '') : (d || r.project || ''), auto = !r.projManual && !!d, none = !rowProj(r, CH);
+    return '<div style="flex-basis:100%;display:flex;gap:.4rem;flex-wrap:wrap;">' +
+      '<input type="text" value="' + E(r.use) + '" oninput="_alEdit(' + i + ',\'use\',this.value)" placeholder="Use (blank: ' + E(CH.src.title || 'none') + ')" aria-label="Use" style="flex:2 1 160px;padding:.24rem .4rem;border:1px solid #d5cec0;border-radius:3px;font-size:.74rem;box-sizing:border-box;">' +
+      '<input type="text" list="global-projects" value="' + E(shown) + '" oninput="_alEdit(' + i + ',\'project\',this.value)" onchange="_alRedraw()" placeholder="Project' + (r.kind === 'primer' ? ' (which project is this for?)' : '') + '" aria-label="Project" title="' + (auto ? 'Filled in from this number\u2019s hundred. Type to change it.' : 'The project this belongs to') + '" style="flex:1 1 140px;padding:.24rem .4rem;border:1px solid ' + (none ? '#d4a017' : '#d5cec0') + ';border-radius:3px;font-size:.74rem;box-sizing:border-box;' + (auto ? 'background:#eef5ee;' : '') + '"></div>';
   }
   function clash(r) { return r.dest === 'list' && !!(CH.taken[r.kind] && CH.taken[r.kind][san(r.name)]); }
   function destLabel(r, d) { return d === 'list' ? '\uD83D\uDCDA ' + KIND_LIST[r.kind] + ' list' : (d === 'pending' ? '\u23F3 Pending' : 'Skip'); }
@@ -8167,20 +8187,20 @@ registerView('cloning', renderCloning, {wide:true});
       '<div style="display:flex;gap:.35rem;flex-wrap:wrap;align-items:center;font-size:.74rem;margin-bottom:.3rem;">Set all: ' + [['list', 'Their lists'], ['pending', 'Pending'], ['skip', 'Skip']].map(function (d) { return '<button type="button" class="al-b" onclick="_alAll(\'' + d[0] + '\')" style="padding:.2rem .55rem;font-size:.72rem;border:1px solid #d5cec0;border-radius:4px;background:#fff;color:#4a4139;cursor:pointer;">' + d[1] + '</button>'; }).join('') +
       '<button type="button" class="al-b" onclick="_alAutoName()" style="padding:.2rem .55rem;font-size:.72rem;border:1px solid #5b7a5e;border-radius:4px;background:#fff;color:#5b7a5e;cursor:pointer;" title="Name the primers the way your DNA settings do: your prefix, then the next numbers">Name primers by your numbering</button>' +
       '<button type="button" class="al-b" onclick="_alCopy()" style="padding:.2rem .55rem;font-size:.72rem;border:1px solid #4682B4;border-radius:4px;background:#fff;color:#4682B4;cursor:pointer;">Copy (name \u21E5 sequence)</button></div>' +
-      byType + '<div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;font-size:.74rem;margin-bottom:.2rem;">Project (optional) <input id="al-proj" type="text" value="' + E(CH.project) + '" oninput="_alProj(this.value)" placeholder="applies to everything saved to a list" style="flex:1 1 180px;min-width:0;padding:.25rem .4rem;border:1px solid #d5cec0;border-radius:3px;font-size:.78rem;box-sizing:border-box;"></div>';
-    if (CH.msg) h += '<div style="font-size:.74rem;color:' + (/Already|Problem|clash/i.test(CH.msg) ? '#c0392b' : '#5b7a5e') + ';margin:.2rem 0;">' + E(CH.msg) + '</div>';
+      byType + '<div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;font-size:.74rem;margin-bottom:.2rem;">Default project <input id="al-proj" list="global-projects" type="text" value="' + E(CH.project) + '" oninput="_alProj(this.value)" placeholder="used for any row below that has no project of its own" style="flex:1 1 180px;min-width:0;padding:.25rem .4rem;border:1px solid #d5cec0;border-radius:3px;font-size:.78rem;box-sizing:border-box;"></div>';
+    if (CH.msg) h += '<div style="font-size:.74rem;color:' + (/Already|Problem|clash|no project/i.test(CH.msg) ? '#c0392b' : '#5b7a5e') + ';margin:.2rem 0;">' + E(CH.msg) + '</div>';
     CH.parts.forEach(function (r, i) {
       var c = clash(r);
       h += '<div class="al-part"><input type="text" value="' + E(r.name) + '" oninput="_alEdit(' + i + ',\'name\',this.value)" onchange="_alRedraw()" style="flex:1 1 150px;padding:.28rem .4rem;border:1px solid ' + (c ? '#c0392b' : '#d5cec0') + ';border-radius:3px;font-size:.78rem;box-sizing:border-box;" aria-label="Name">' +
         '<select class="al-sel" onchange="_alEdit(' + i + ',\'kind\',this.value);_alRedraw()" aria-label="Type">' + [['primer', 'primer'], ['gblock', 'gBlock'], ['part', 'part'], ['plasmid', 'plasmid']].map(function (k) { return '<option value="' + k[0] + '"' + (r.kind === k[0] ? ' selected' : '') + '>' + k[1] + '</option>'; }).join('') + '</select>' +
-        (r.kind === 'plasmid' ? '<select class="al-sel" onchange="_alEdit(' + i + ',\'topology\',this.value)" aria-label="Topology"><option value="circular"' + ((r.topology || 'circular') === 'circular' ? ' selected' : '') + '>circular</option><option value="linear"' + (r.topology === 'linear' ? ' selected' : '') + '>linear</option></select>' : '') +
+        (r.kind !== 'primer' ? '<select class="al-sel" onchange="_alEdit(' + i + ',\'topology\',this.value)" aria-label="Topology"><option value="circular"' + ((r.topology || (r.kind === 'plasmid' ? 'circular' : 'linear')) === 'circular' ? ' selected' : '') + '>circular</option><option value="linear"' + ((r.topology || (r.kind === 'plasmid' ? 'circular' : 'linear')) === 'linear' ? ' selected' : '') + '>linear</option></select>' : '') +
         '<span style="font-size:.72rem;color:#8a7f72;min-width:54px;" title="' + E(r.seq.slice(0, 200)) + '">' + r.seq.length + ' nt</span>' +
         '<select class="al-sel" data-dest="' + i + '" onchange="_alEdit(' + i + ',\'dest\',this.value);_alRedraw()" style="font-weight:600;" aria-label="Where it goes">' + ['list', 'pending', 'skip'].map(function (d) { return '<option value="' + d + '"' + (r.dest === d ? ' selected' : '') + '>' + destLabel(r, d) + '</option>'; }).join('') + '</select>' +
-        (c ? '<div style="flex-basis:100%;font-size:.7rem;color:#c0392b;">\u26A0 \u201C' + E(san(r.name)) + '\u201D is already in your ' + KIND_LIST[r.kind] + ' list: rename it, or send it to Pending.</div>' : '') +
+        rowExtra(r, i) + (c ? '<div style="flex-basis:100%;font-size:.7rem;color:#c0392b;">\u26A0 \u201C' + E(san(r.name)) + '\u201D is already in your ' + KIND_LIST[r.kind] + ' list: rename it, or send it to Pending.</div>' : '') +
         (r.note ? '<div style="flex-basis:100%;font-size:.7rem;color:#8a7f72;">' + E(r.note) + '</div>' : '') + '</div>';
     });
     h += '<div style="position:sticky;bottom:-1px;background:#faf8f4;padding:.6rem 0 .1rem;border-top:1px solid #e5dfd4;margin-top:.4rem;display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;">' +
-      '<button type="button" class="al-b" onclick="_alApply()" ' + (off ? 'disabled ' : '') + 'style="padding:.4rem .9rem;font-size:.8rem;font-weight:600;color:#fff;background:#5b7a5e;border:none;border-radius:5px;cursor:pointer;' + (off ? 'opacity:.45;' : '') + '">' + (CH.busy ? 'Saving\u2026' : 'Save') + '</button>' +
+      '<button type="button" class="al-b" onclick="_alApply()" ' + (off ? 'disabled ' : '') + 'style="padding:.4rem .9rem;font-size:.8rem;font-weight:600;color:#fff;background:#5b7a5e;border:none;border-radius:5px;cursor:pointer;' + (off ? 'opacity:.45;' : '') + '">' + (CH.busy ? 'Saving\u2026' : (CH.askedProject && needProject(CH).length ? 'Save anyway' : 'Save')) + '</button>' +
       '<span style="font-size:.76rem;color:#4a4139;">' + cnt.list + ' to their lists \u00B7 ' + cnt.pending + ' to Pending \u00B7 ' + cnt.skip + ' skipped</span>' +
       (bad ? '<span style="font-size:.72rem;color:#c0392b;">' + bad + ' name clash' + (bad === 1 ? '' : 'es') + '</span>' : '') + (blank ? '<span style="font-size:.72rem;color:#c0392b;">a name is empty</span>' : '') + '</div>';
     var keep = box.scrollTop; box.innerHTML = h; box.scrollTop = keep;
@@ -8189,8 +8209,8 @@ registerView('cloning', renderCloning, {wide:true});
   window._alOpen = openChooser;                                   // the one entry point: other tools (KLD bin, Ends, Simulate...) call this too
   window._alKind = function (kind, d) { if (CH && d) { CH.parts.forEach(function (r) { if (r.kind === kind) r.dest = d; }); drawCh(); } };
   window._alAll = function (d) { if (CH) { CH.parts.forEach(function (r) { r.dest = d; }); drawCh(); } };
-  window._alEdit = function (i, k, v) { if (CH && CH.parts[i]) CH.parts[i][k] = v; };
-  window._alProj = function (v) { if (CH) CH.project = v; };
+  window._alEdit = function (i, k, v) { if (CH && CH.parts[i]) { CH.parts[i][k] = v; if (k === 'project') { CH.parts[i].projManual = true; CH.askedProject = false; } } };
+  window._alProj = function (v) { if (CH) { CH.project = v; CH.askedProject = false; } };
   window._alRedraw = function () { drawCh(); };
   window._alCopy = function () {
     if (!CH) return; var t = CH.parts.filter(function (r) { return r.dest !== 'skip'; }).map(function (r) { return r.name + '\t' + r.seq; }).join('\n'); if (!t) { toast2('Everything is on Skip', true); return; }
@@ -8204,7 +8224,13 @@ registerView('cloning', renderCloning, {wide:true});
   };
   window._alApply = async function () {
     if (!CH || CH.busy) return; var c = CH, opts = c.opts, src = c.src;
-    var items = c.parts.filter(function (r) { return r.dest !== 'skip'; }).map(function (r) { return { name: r.name.trim(), seq: r.seq, kind: r.kind, dest: r.dest, use: r.use || src.title || '', project: c.project || '', annotations: r.annotations, topology: r.kind === 'plasmid' ? (r.topology || 'circular') : (r.topology || null) }; });
+    var lack = needProject(c);
+    if (lack.length && !c.askedProject) {                      // ask about the missing project once, then let it save without
+      c.askedProject = true; var nParts = c.parts.filter(function (r) { return r.dest !== 'skip'; }).length;
+      c.msg = lack.length + ' of ' + nParts + ' have no project (' + lack.slice(0, 4).map(function (r) { return san(r.name) || 'unnamed'; }).join(', ') + (lack.length > 4 ? ', \u2026' : '') + '). Fill the Project boxes, or press Save anyway.';
+      drawCh(); return;
+    }
+    var items = c.parts.filter(function (r) { return r.dest !== 'skip'; }).map(function (r) { return { name: r.name.trim(), seq: r.seq, kind: r.kind, dest: r.dest, use: r.use || src.title || '', project: rowProj(r, c), annotations: r.annotations, topology: r.kind === 'plasmid' ? (r.topology || 'circular') : (r.topology || null) }; });
     c.busy = true; c.msg = ''; drawCh();
     try {
       var res = await api('POST', '/api/dna/save', { items: items, source: { mode: src.mode || '', title: src.title || '', history_id: src.hid || null, date: localDate(), time: hhmm(), explain: (src.explain && src.explain.length ? src.explain : explainFor(src.mode)), context: ctxLine() } });
@@ -8894,7 +8920,7 @@ registerView('cloning', renderCloning, {wide:true});
     window._dlPick({ title: 'Add DNA from your lists', types: ['plasmid', 'gblock', 'part', 'kitpart'], multi: true, okLabel: 'Add', onPick: async function (items) {
       var s = S(), added = 0;
       for (var i = 0; i < items.length; i++) {
-        try { var d = await window._dlLoad(items[i]); if (!d.seq) continue; while (s.pieces.length && !s.pieces[s.pieces.length - 1].seq) s.pieces.pop(); s.n++; var circ = d.topology === 'circular'; s.pieces.push({ name: d.name, auto: false, seq: d.seq, circular: circ, source: items[i].name + ' (' + items[i].type + ')', mode: circ ? 'pcr' : 'asis', fwd: '', fwdName: '', rev: '', revName: '' }); added++; }
+        try { var d = await window._dlLoad(items[i]); if (!d.seq) continue; while (s.pieces.length && !s.pieces[s.pieces.length - 1].seq) s.pieces.pop(); s.n++; var circ = d.topology === 'circular'; s.pieces.push({ name: d.name, auto: false, seq: d.seq, annotations: d.annotations || [], circular: circ, source: items[i].name + ' (' + items[i].type + ')', mode: circ ? 'pcr' : 'asis', fwd: '', fwdName: '', rev: '', revName: '' }); added++; }
         catch (e) { toast2('Could not load ' + items[i].name + ': ' + errText(e), true); }
       }
       s.result = null; if (added) toast2('Added ' + added + ' piece' + (added === 1 ? '' : 's')); _clRender();
@@ -8917,11 +8943,11 @@ registerView('cloning', renderCloning, {wide:true});
   window._dsTopo = function (i, c) { S().pieces[i].circular = !!c; S().result = null; _clRender(); };
   window._dsLoaded = function (i) {
     if (!_cl.parsed || !_cl.parsed.seq) { toast2('Open a sequence first', true); return; }
-    var p = S().pieces[i], q = _cl.parsed; p.seq = q.seq; p.circular = String(q.topology || '').toLowerCase() === 'circular'; p.source = q.name || 'open sequence'; if (p.auto) p.name = q.name || p.name; p.mode = p.circular ? 'pcr' : p.mode; S().result = null; _clRender();
+    var p = S().pieces[i], q = _cl.parsed; p.seq = q.seq; p.annotations = q.annotations || []; p.circular = String(q.topology || '').toLowerCase() === 'circular'; p.source = q.name || 'open sequence'; if (p.auto) p.name = q.name || p.name; p.mode = p.circular ? 'pcr' : p.mode; S().result = null; _clRender();
   };
   window._dsDNA = async function (i, val) {
     var it = DNA[val]; if (!it) return; var p = S().pieces[i];
-    try { var d = await api('GET', '/api/cloning/sequences/' + it.type + '/' + it.id + '/parse'); p.seq = d.seq || d.sequence || ''; p.circular = String(d.topology || '').toLowerCase() === 'circular'; p.source = it.name + ' (' + it.type + ')'; if (p.auto) p.name = it.name; p.mode = p.circular ? 'pcr' : p.mode; S().result = null; }
+    try { var d = await api('GET', '/api/cloning/sequences/' + it.type + '/' + it.id + '/parse'); p.seq = d.seq || d.sequence || ''; p.annotations = d.annotations || []; p.circular = String(d.topology || '').toLowerCase() === 'circular'; p.source = it.name + ' (' + it.type + ')'; if (p.auto) p.name = it.name; p.mode = p.circular ? 'pcr' : p.mode; S().result = null; }
     catch (e) { toast2('Could not load ' + it.name + ': ' + errText(e), true); }
     _clRender();
   };
@@ -8949,7 +8975,7 @@ registerView('cloning', renderCloning, {wide:true});
     s.running = true; s.result = null; _clRender();
     try {
       s.result = await api('POST', '/api/cloning/gibson-simulate', { circular: s.circular, min_overlap: s.minOverlap, auto_orient: s.autoOrient, auto_order: s.autoOrder,
-        pieces: s.pieces.map(function (p) { return { name: p.name || 'piece', seq: clean(p.seq), circular: !!p.circular, mode: p.mode, fwd: clean(p.fwd), rev: clean(p.rev), fwd_name: p.fwdName || null, rev_name: p.revName || null }; }) });
+        pieces: s.pieces.map(function (p) { return { name: p.name || 'piece', seq: clean(p.seq), annotations: p.annotations || [], circular: !!p.circular, mode: p.mode, fwd: clean(p.fwd), rev: clean(p.rev), fwd_name: p.fwdName || null, rev_name: p.revName || null }; }) });
     } catch (e) { s.result = { success: false, stage: 'request', error: errText(e), pieces: [] }; }
     s.running = false; _clRender();
   };
@@ -8962,6 +8988,7 @@ registerView('cloning', renderCloning, {wide:true});
     if (r.flipped && r.flipped.length) h += '<div style="font-size:.74rem;color:#8a6d3b;">\u21C5 To make them join, ' + r.flipped.map(E).join(', ') + ' had to be used as the <b>reverse complement</b>.</div>';
     if (r.reordered) h += '<div style="font-size:.74rem;color:#8a6d3b;">\u21C4 The pieces were put in a different order from the one you gave.</div>';
     if (r.attempts > 1) h += '<div style="font-size:.7rem;color:#8a7f72;">' + r.attempts + ' orientation / order combinations were tried.</div>';
+    if (ok && r.features && r.features.given) h += '<div style="font-size:.74rem;color:#4a4139;">' + r.features.carried + ' of ' + r.features.given + ' feature' + (r.features.given === 1 ? '' : 's') + ' carried over to the product' + (r.features.carried < r.features.given ? ' (the rest lie outside the amplified part, or are cut by an overlap)' : '') + '.</div>';
     h += '</div>';
     if ((r.pieces || []).length) {
       h += '<div class="ds-lab" style="margin:.7rem 0 .25rem;">PCR of each piece</div>';
@@ -8988,8 +9015,8 @@ registerView('cloning', renderCloning, {wide:true});
   }
   window._dsPreview = function () {
     var r = S().result; if (!r || !r.product_seq) return; history.pushState({ cl: 'product' }, '', '#product');
-    var topo = r.circular ? 'circular' : 'linear', product = { name: 'Gibson simulation', seq: r.product_seq, sequence: r.product_seq, length: r.product_seq.length, annotations: [], topology: topo };
-    _cl.pd._productPreview = product; _cl.pd._productBaseBody = { mode: 'gibson-run', product_seq: r.product_seq, product_annotations: [] }; _cl.parsed = product; _cl.pd._viewingProduct = true; _cl.pd._saveTopo = topo; _clRender();
+    var topo = r.circular ? 'circular' : 'linear', product = { name: 'Gibson simulation', seq: r.product_seq, sequence: r.product_seq, length: r.product_seq.length, annotations: r.product_annotations || [], topology: topo };
+    _cl.pd._productPreview = product; _cl.pd._productBaseBody = { mode: 'gibson-run', product_seq: r.product_seq, product_annotations: r.product_annotations || [] }; _cl.parsed = product; _cl.pd._viewingProduct = true; _cl.pd._saveTopo = topo; _clRender();
   };
   window._dsCopy = function () { var r = S().result; if (!r) return; try { navigator.clipboard.writeText('>Gibson_simulation_' + r.product_length + 'bp\n' + r.product_seq).then(function () { toast2('Product copied'); }, function () { toast2('Copying was blocked by the browser', true); }); } catch (e) { toast2('Copying is not available here', true); } };
 
@@ -9027,3 +9054,299 @@ registerView('cloning', renderCloning, {wide:true});
   };
 })();
 /* END (gibson-simulate) */
+
+/* BEGIN (natural-order) */
+(function () {
+  if (typeof _clLoadSequences !== 'function') { if (window.console) console.warn('natural-order: not installed, missing _clLoadSequences'); return; }
+  /* One place decides the order of the whole DNA library (the picker table, the Cloning sidebar, the designer
+     dropdowns and the name lists all read _cl.sequences). Names compare the way people count: p5 before p11.
+     The comparison is the DNA manager's own (_dnaNaturalCmp), so every list agrees. */
+  var PRIMERS_BY_NAME = true;      // false keeps primers in the order they were made
+  function str(v) { return String(v == null ? '' : v); }
+  function natSort(list) {
+    if (!Array.isArray(list) || list.length < 2 || typeof _dnaNaturalCmp !== 'function') return list;
+    var rank = {}, n = 0;
+    list.forEach(function (x) { if (!(x.type in rank)) rank[x.type] = n++; });   // the type blocks stay in the order the server sent them
+    var pairs = list.map(function (x, i) { return [x, i]; });
+    pairs.sort(function (a, b) {
+      var x = a[0], y = b[0];
+      if (rank[x.type] !== rank[y.type]) return rank[x.type] - rank[y.type];
+      if (x.type === 'primer' && !PRIMERS_BY_NAME) return a[1] - b[1];
+      if (x.type === 'kitpart') { var k = _dnaNaturalCmp(str(x.kit_name), str(y.kit_name)); if (k) return k; }
+      return _dnaNaturalCmp(str(x.name), str(y.name)) || (a[1] - b[1]);
+    });
+    return pairs.map(function (p) { return p[0]; });
+  }
+  var orig = _clLoadSequences;
+  _clLoadSequences = function () {
+    var p = orig.apply(this, arguments);
+    if (!p || typeof p.then !== 'function') return p;
+    return p.then(function (r) { try { _cl.sequences = natSort(_cl.sequences); } catch (e) { /* keep the server's order */ } return r; });
+  };
+})();
+/* END (natural-order) */
+
+/* BEGIN (gibson-sim-annotations) */
+(function () {
+  if (typeof window._dsSet !== 'function' || typeof _cl === 'undefined') { if (window.console) console.warn('gibson-sim-annotations: not installed, missing _dsSet'); return; }
+  /* A piece's features are positions on ITS sequence. If that sequence is edited by hand, the positions are wrong, so they are dropped
+     (and you are told once). Changes of case or spaces do not count. */
+  function norm(s) { return String(s || '').replace(/\s+/g, '').toUpperCase(); }
+  var orig = window._dsSet;
+  window._dsSet = function (i, k, v) {
+    var sim = _cl.ad && _cl.ad.sim, p = sim && sim.pieces && sim.pieces[i], before = p ? norm(p.seq) : '';
+    var r = orig.apply(this, arguments);
+    try {
+      if (k === 'seq' && p && p.annotations && p.annotations.length && norm(p.seq) !== before) {
+        p.annotations = [];
+        if (typeof toast === 'function') toast('The features of that piece were dropped because its sequence was edited');
+      }
+    } catch (e) { /* the edit itself is already made */ }
+    return r;
+  };
+})();
+/* END (gibson-sim-annotations) */
+
+/* BEGIN (topology-tools) */
+(function () {
+  var need = ['_clRenderIPCRPanel', '_ipcrPreview', '_ipcrSave', '_clRender', '_clLoadSequences', '_clSelectSequence'], missing = need.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length || typeof _cl === 'undefined') { if (window.console) console.warn('topology-tools: not installed, missing ' + (missing.join(', ') || '_cl')); return; }
+  /* 1. iPCR: the product can be made circular.  Linear | Circular above the Save buttons (state: _cl.ipcr._saveTopo, which the Save already read).
+        Circular joins the two ends. If they share an overlap (Gibson-style tails) one copy of it is dropped, as the assembled circle contains it
+        once. View in Map, Save and Copy then use the circle.
+     2. Any saved sequence: a "Make circular / Make linear" button by the topology label in the Cloning toolbar (the server flips the .gb's LOCUS line,
+        keeps a backup, and refuses to linearise across features that wrap the origin). */
+  var MIN_OVERLAP = 15;
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function fmt(n) { return Number(n).toLocaleString(); }
+  (function css() {
+    if (document.getElementById('ti-css')) return; var st = document.createElement('style'); st.id = 'ti-css';
+    st.textContent = '.ti-row{padding:.4rem .7rem;display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;border-top:1px solid #e8e2d8;background:#faf8f4}' +
+      '.ti-lab{font-size:.68rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:600}.ti-seg{display:inline-flex;border:1px solid #5b7a5e;border-radius:4px;overflow:hidden}' +
+      '.ti-b{padding:.25rem .65rem;font-size:.74rem;border:none;background:#fff;color:#5b7a5e;cursor:pointer;font-family:inherit}.ti-b+.ti-b{border-left:1px solid #5b7a5e}.ti-b.on{background:#5b7a5e;color:#fff;font-weight:600}' +
+      '.ti-note{font-size:.72rem;color:#6b6054;line-height:1.45;flex:1 1 200px;min-width:0}.ti-tb{padding:.15rem .45rem;font-size:.7rem;color:#5b7a5e;border:1px solid #5b7a5e;border-radius:3px;background:#fff;cursor:pointer;margin-left:.4rem;font-family:inherit}' +
+      '@media (max-width:640px){.ti-b{min-height:34px}.ti-tb{min-height:30px}}';
+    document.head.appendChild(st);
+  })();
+
+  /* ---- the iPCR product as a circle ---- */
+  function overlapLen(seq) {                      // the longest stretch (at least MIN_OVERLAP) that the end of the product shares with its own start
+    var s = String(seq || '').toUpperCase(), n = s.length;
+    for (var k = Math.floor(n / 2); k >= MIN_OVERLAP; k--) if (s.slice(n - k) === s.slice(0, k)) return k;
+    return 0;
+  }
+  function circ(p) {
+    var seq = String(p.product_seq || ''), k = overlapLen(seq), L = seq.length, keep = L - k;
+    if (!k) return { primary: p, k: 0, from: L, to: L };
+    var anns = [];
+    (p.product_annotations || []).forEach(function (a) {          // features inside the dropped copy go with it; one that runs into it is cut at the junction
+      if (a.start >= keep) return;
+      var b = {}; for (var key in a) b[key] = a[key];
+      if (b.end > keep) b.end = keep;
+      if (b.end > b.start) anns.push(b);
+    });
+    anns.push({ name: 'End overlap (' + k + ' bp)', start: 0, end: k, direction: 1, color: 'rgba(41,128,185,0.3)', type: 'overlap' });
+    var c = {}; for (var key2 in p) c[key2] = p[key2];
+    c.product_seq = seq.slice(0, keep); c.product_length = keep; c.product_annotations = anns;
+    return { primary: c, k: k, from: L, to: keep };
+  }
+  window._ipcrTopo = function (v) { _cl.ipcr._saveTopo = (v === 'circular') ? 'circular' : 'linear'; _clRender(); };
+
+  var oPanel = _clRenderIPCRPanel;
+  _clRenderIPCRPanel = function () {
+    var h = oPanel.apply(this, arguments);
+    try {
+      var ip = _cl.ipcr, r = ip && ip.result, p = r && r.primary; if (!p || !p.product_seq) return h;
+      var circular = ip._saveTopo === 'circular', c = circ(p), note;
+      if (circular) note = c.k ? 'Circular: the ' + c.k + ' bp overlap shared by the two ends is merged, so the circle is <b>' + fmt(c.to) + ' bp</b> (the PCR product is ' + fmt(c.from) + ' bp). View in Map, Save and Copy use the circle.'
+                               : 'Circular: the two ends are joined as they are (blunt-end ligation or KLD), <b>' + fmt(c.from) + ' bp</b>. View in Map, Save and Copy use the circle.';
+      else note = c.k ? 'The two ends share a ' + c.k + ' bp overlap. Choose Circular to merge it, as a Gibson assembly would.' : 'A linear fragment. Choose Circular to join its two ends.';
+      var row = '<div id="cl-ipcr-topo" class="ti-row"><span class="ti-lab">Product</span><span class="ti-seg">' +
+        '<button type="button" class="ti-b' + (circular ? '' : ' on') + '" onclick="_ipcrTopo(\'linear\')">Linear</button>' +
+        '<button type="button" class="ti-b' + (circular ? ' on' : '') + '" onclick="_ipcrTopo(\'circular\')">Circular</button></span><span class="ti-note">' + note + '</span></div>';
+      var mark = h.indexOf('Primary Product'), anchor = '<div style="padding:.4rem .7rem;display:flex;gap:.4rem;border-top:1px solid #e8e2d8;flex-wrap:wrap;align-items:center;">';
+      var at = mark < 0 ? -1 : h.indexOf(anchor, mark);
+      if (at < 0) return h;
+      h = h.slice(0, at) + row + h.slice(at);
+      if (circular && c.k) h = h.split("writeText('" + esc(p.product_seq) + "')").join("writeText('" + esc(c.primary.product_seq) + "')");     // the Copy button
+    } catch (e) { /* the panel is drawn without the extra row */ }
+    return h;
+  };
+
+  function asCircle(fn) {                         // run an original with the circle in place of the linear product, then put the product back
+    return function () {
+      var ip = _cl.ipcr, r = ip && ip.result, p = r && r.primary;
+      if (!p || ip._saveTopo !== 'circular') return fn.apply(this, arguments);
+      r.primary = circ(p).primary;
+      try { return fn.apply(this, arguments); } finally { r.primary = p; }
+    };
+  }
+  var oPreview = _ipcrPreview;
+  _ipcrPreview = function () {
+    var circular = _cl.ipcr && _cl.ipcr._saveTopo === 'circular';
+    var out = asCircle(oPreview).apply(this, arguments);
+    if (circular && _cl.pd && _cl.pd._productPreview) {          // the original always says linear
+      _cl.pd._productPreview.topology = 'circular'; if (_cl.parsed) _cl.parsed.topology = 'circular'; _cl.pd._saveTopo = 'circular';
+      if (typeof _seqVizForceRefresh === 'function') _seqVizForceRefresh();
+      _clRender();
+    }
+    return out;
+  };
+  _ipcrSave = asCircle(_ipcrSave);
+
+  /* ---- any saved sequence: Make circular / Make linear ---- */
+  window._clTopoBtn = function () {
+    try {
+      var sel = _cl.selected, q = _cl.parsed;
+      if (!sel || !q || (_cl.pd && _cl.pd._viewingProduct) || sel.type === 'primer') return '';
+      var isCirc = String(q.topology || '').toLowerCase().indexOf('circular') >= 0;
+      return '<button type="button" class="ti-tb" onclick="_clSetTopology()" title="' + (isCirc ? 'Store this sequence as linear (a backup of the .gb is kept)' : 'Store this sequence as circular (a backup of the .gb is kept)') + '">' + (isCirc ? '\u2192 Make linear' : '\u21BB Make circular') + '</button>';
+    } catch (e) { return ''; }
+  };
+  window._clSetTopology = async function () {
+    var sel = _cl.selected, q = _cl.parsed; if (!sel || !q) return;
+    var was = String(q.topology || '').toLowerCase().indexOf('circular') >= 0 ? 'circular' : 'linear';
+    try {
+      var r = await api('POST', '/api/cloning/sequences/' + sel.type + '/' + sel.id + '/toggle-topology');
+      var now = (r && r.new_topology) ? r.new_topology : (was === 'circular' ? 'linear' : 'circular');
+      toast('Now ' + now + '. The old .gb is backed up.');
+      /* re-selecting an open sequence only switches to its cached tab, so the open sequence is updated here (the tab snapshots it when you switch away) */
+      if (_cl.parsed && _cl.selected && _cl.selected.type === sel.type && _cl.selected.id === sel.id) _cl.parsed.topology = now;
+      if (typeof _seqVizForceRefresh === 'function') _seqVizForceRefresh();
+      try { await _clLoadSequences(); } catch (x) { /* the lists catch up on the next visit */ }      // a database-only sequence now has a .gb
+      _clRender();
+    } catch (e) {
+      var msg = (e && e.message) ? e.message : String(e);
+      try { var j = JSON.parse(msg), d = j.detail; msg = (d && typeof d === 'object') ? ((d.error || '') + (d.detail ? ': ' + d.detail : '')) : (d || msg); } catch (x) { /* plain text */ }
+      toast('Could not change the topology. ' + msg, true);
+    }
+  };
+})();
+/* END (topology-tools) */
+
+/* BEGIN (back-to-template) */
+(function () {
+  var need = ['_pdExitProductPreview', '_clTabSwitch', '_clRender'], missing = need.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length || typeof _cl === 'undefined') { if (window.console) console.warn('back-to-template: not installed, missing ' + (missing.join(', ') || '_cl')); return; }
+  /* Previewing a product (iPCR "View in Map", an assembly's "Preview product", a designer's product) puts the PRODUCT into the open sequence's slot.
+     "Back to Template" used to switch the preview off but leave the product there: re-selecting an open sequence only re-focuses its tab, so you had to
+     close the tab and open the sequence again. Now whenever a product is on screen WITHOUT being in preview mode (however you got there: the Back to
+     Template button, the browser's Back, clicking the tab or the sequence's name, switching tabs and back) the template is reloaded from the library.
+     Everything else you had stays: the iPCR result and its Circular choice, the assembly designer's pieces and result. */
+  var healing = {};
+
+  function reload(sel) {
+    return api('GET', '/api/cloning/sequences/' + sel.type + '/' + sel.id + '/parse').then(function (d) {
+      var cur = _cl.selected;
+      if (!cur || cur.type !== sel.type || cur.id !== sel.id || (_cl.pd && _cl.pd._viewingProduct)) return;     // you have moved on
+      _cl.parsed = d;
+      if (typeof _seqVizForceRefresh === 'function') _seqVizForceRefresh();
+      _clRender();
+      setTimeout(function () { try { if (typeof _clRenderSeqViz === 'function') _clRenderSeqViz(); } catch (e) { /* the map draws on the next render */ } }, 50);
+    }, function (e) { if (typeof toast === 'function') toast('Could not reload the template: ' + ((e && e.message) ? e.message : e), true); });
+  }
+  function heal() {                                 // a product is showing as if it were the sequence: bring the template back
+    var q = _cl.parsed, sel = _cl.selected;
+    if (!q || !q.__isProduct || (_cl.pd && _cl.pd._viewingProduct) || !sel) return;
+    var key = sel.type + ':' + sel.id; if (healing[key]) return; healing[key] = 1;
+    var done = function () { delete healing[key]; };
+    reload(sel).then(done, done);
+  }
+  function leave() {                                // what the Back to Template button does: the same resets as before, no history.back()
+    var sel = _cl.selected; if (!sel || !(_cl.pd && _cl.pd._viewingProduct)) return;
+    _cl.pd._viewingProduct = false; _cl.pd._productPreview = null; _cl.pd._productBaseBody = null; _cl.pd._saveTopo = 'circular';
+    try { if (history.state && history.state.cl === 'product') history.replaceState({ cl: 'seq', type: sel.type, id: sel.id }, '', '#' + sel.type + '/' + sel.id); } catch (e) { /* the address bar keeps #product */ }
+    heal();
+  }
+
+  var oRender = _clRender;
+  _clRender = function () {
+    if (_cl.pd && _cl.pd._viewingProduct && _cl.parsed && !_cl.parsed.__isProduct) {   // remember which object is the product (it is not copied to anything that is sent anywhere)
+      try { Object.defineProperty(_cl.parsed, '__isProduct', { value: true, configurable: true }); } catch (e) { /* untagged: the old behaviour */ }
+    }
+    var out = oRender.apply(this, arguments);
+    try { heal(); } catch (e) { /* the page is drawn as it was */ }
+    return out;
+  };
+  window._clRender = _clRender;
+
+  _pdExitProductPreview = function () { leave(); };
+  window._pdExitProductPreview = _pdExitProductPreview;
+
+  var oSwitch = _clTabSwitch;
+  _clTabSwitch = function (idx) {
+    if (idx === _clActiveTab && _cl.pd && _cl.pd._viewingProduct && _cl.selected) { leave(); return idx; }     // clicking the sequence you are already on while previewing = back to it
+    return oSwitch.apply(this, arguments);
+  };
+  window._clTabSwitch = _clTabSwitch;
+
+  window.addEventListener('popstate', function () { setTimeout(function () { try { heal(); } catch (e) { /* nothing to do */ } }, 0); });   // the app's own handler has run by then
+})();
+/* END (back-to-template) */
+
+/* BEGIN (cloning-aa-annotate) */
+(function () {
+  var need = ['_clTopoBtn', '_saAutoRun', '_clRender'], missing = need.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length || typeof _cl === 'undefined') { if (window.console) console.warn('cloning-aa-annotate: not installed, missing ' + (missing.join(', ') || '_cl')); return; }
+  /* ✨ Annotate: auto-annotation from your own past DNA files (and the common features) already exists, but it was three clicks deep (Analysis, the Annotate tab,
+     Find features). This button next to the topology label opens the Annotate tab and runs it at once, with the options you last used (and never with both
+     sources switched off). It lists suggestions to tick and add; nothing is added by itself.
+     (The amino-acid change in this patch is made by edits in the main cloning code: CDS features are translated automatically, and the Aa button cycles
+     automatic -> off -> all.) */
+  function eligible() { var sel = _cl.selected, q = _cl.parsed; return !!(sel && q && !(_cl.pd && _cl.pd._viewingProduct) && sel.type !== 'primer'); }
+  var oTopo = _clTopoBtn;
+  _clTopoBtn = function () {
+    var h = oTopo.apply(this, arguments) || '';
+    try { if (eligible()) h += '<button type="button" class="ti-tb" onclick="_clAutoNow()" title="Find known features in this sequence: ones learned from your past DNA files and the common features. You choose which to add.">\u2728 Annotate</button>'; } catch (e) { /* the toolbar is drawn without it */ }
+    return h;
+  };
+  window._clAutoNow = function () {
+    if (!eligible()) return;
+    var au = _cl.sa.auto;
+    _cl.sa.expanded = true; _cl.sa.mode = 'auto';
+    if (!au.useBundled && !au.useMine) au.useMine = true;        // never run with nothing to look in
+    _clRender();
+    setTimeout(function () {
+      _saAutoRun();
+      var b = document.querySelector('button[onclick="_saAutoRun()"]'); if (b && b.scrollIntoView) b.scrollIntoView({ block: 'nearest' });
+    }, 30);
+  };
+})();
+/* END (cloning-aa-annotate) */
+
+/* BEGIN (cl-save-details) */
+(function () {
+  if (typeof api !== 'function' || typeof _cl === 'undefined') { if (window.console) console.warn('cl-save-details: not installed, api() or _cl is missing'); return; }
+  /* Cloning has ONE save popup ("Save DNA"): the iPCR, product, fragment and Add Primer saves all open it. It now asks for what the DNA manager needs, per row: a Use and a
+     Project (edited into the popup's own code). This block supplies the project of a NUMBER: a plasmid called pMR312 belongs to whatever project you chose for that hundred in the
+     DNA manager (Edit mode > Projects by the hundred). window._clLoadProjMap() reads those choices when the popup opens, and window._clDerivedProject(kind, name) answers for a name.
+     The server fills the same project in for any save that arrives without one (so it holds whichever way a save is made).
+     The older primer design "Save primers" button posted straight to a route that knew no project; it now opens the same popup, with the primers numbered by your prefix. */
+  var TBL = { plasmid: 'plasmids', primer: 'primers', gblock: 'gblocks', part: 'parts', kitpart: 'kit_parts' }, MAP = null, mapP = null;
+  window._clLoadProjMap = function (force) {
+    if (force) { MAP = null; mapP = null; }
+    if (MAP) return Promise.resolve(MAP);
+    if (!mapP) mapP = api('GET', '/api/dna/blocks').then(function (r) {
+      MAP = { cfg: {}, proj: {} };
+      ((r && r.cfg) || []).forEach(function (c) { MAP.cfg[c.tbl + '|' + c.prefix] = { size: c.size, enabled: !!c.enabled }; });
+      ((r && r.proj) || []).forEach(function (p) { MAP.proj[p.tbl + '|' + p.prefix + '|' + p.block] = p.project; });
+      return MAP;
+    }, function () { MAP = { cfg: {}, proj: {} }; return MAP; });
+    return mapP;
+  };
+  window._clDerivedProject = function (kind, name) {
+    if (!MAP) return ''; var tbl = TBL[kind]; if (!tbl) return '';
+    var m = /^(.*?)(\d+)$/.exec(String(name || '')); if (!m || m[2] !== String(parseInt(m[2], 10))) return '';
+    var c = MAP.cfg[tbl + '|' + m[1]]; if (!c || !c.enabled) return '';
+    return MAP.proj[tbl + '|' + m[1] + '|' + Math.floor(parseInt(m[2], 10) / c.size)] || '';
+  };
+  if (typeof _pdSavePrimers === 'function' && typeof window._alOpen === 'function') {
+    _pdSavePrimers = function () {
+      var items = window._pdSaveItems; if (!items || !items.length) { toast('Nothing to save', true); return; }
+      Promise.resolve(window._alOpen(items.map(function (it) { return { name: '', seq: it.seq, kind: 'primer', use: it.label || '' }; }), { mode: 'primers', title: 'Primer design' }))
+        .then(function () { if (window._alAutoName) window._alAutoName(); });
+    };
+    window._pdSavePrimers = _pdSavePrimers;
+  }
+})();
+/* END (cl-save-details) */

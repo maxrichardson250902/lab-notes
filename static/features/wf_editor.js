@@ -779,10 +779,12 @@ window.wfRenderRich = function(html) {
 
   /* ---- keyboard ---- */
   document.addEventListener('keydown', function (e) {
-    if (e.key !== 'Enter' || !(e.ctrlKey || e.metaKey) || e.altKey) return;
+    var _scRow = window._sc ? _sc.match(e, 'tblrow') : (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey);
+    var _scCol = window._sc ? _sc.match(e, 'tblcol') : (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.altKey && e.shiftKey);
+    if (!_scRow && !_scCol) return;
     var c = selCell(); if (!c || merged(c.closest('table'))) return;
     e.preventDefault(); e.stopPropagation();
-    if (e.shiftKey) addCol(c, true); else addRow(c, true);
+    if (_scCol) addCol(c, true); else addRow(c, true);
     place();
   }, true);
 

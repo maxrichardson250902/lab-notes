@@ -203,7 +203,7 @@ async function renderReminders(el) {
   html += '<div class="rem-composer" style="background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:12px 14px;margin-bottom:16px">' +
     '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px">' +
       '<input type="text" id="rem-text" placeholder="What to remember..." spellcheck="false" style="flex:1;min-width:200px;background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:4px;outline:none;font-family:var(--sans);font-size:14px" onkeydown="if(event.key===\'Enter\')submitReminder()"/>' +
-      '<input type="text" id="rem-group" list="rem-groups-dl" placeholder="Project (optional)" style="width:160px;background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:8px 10px;border-radius:4px;outline:none;font-family:var(--sans);font-size:13px"/>' +
+      '<input type="text" id="rem-group" list="global-projects" placeholder="Project (optional)" style="width:160px;background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:8px 10px;border-radius:4px;outline:none;font-family:var(--sans);font-size:13px"/>' +
       '<datalist id="rem-groups-dl">' + groupOpts + '</datalist>' +
       '<button class="btn primary" onclick="submitReminder()" style="padding:8px 16px">Add</button>' +
     '</div>' +

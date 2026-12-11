@@ -21,7 +21,7 @@ function renderImport(el){
       '<div style="font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--muted);font-family:var(--mono);margin-bottom:10px">Batch controls</div>'+
       '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">'+
         '<span style="font-size:12px;color:var(--muted)">Set group for all:</span>'+
-        '<input type="text" id="imp-batch-group" placeholder="e.g. NorV, Protein X..." spellcheck="false" style="background:var(--surface2);border:1px solid var(--border);color:var(--text);font-family:var(--sans);font-size:12px;padding:5px 10px;border-radius:4px;outline:none;width:180px"/>'+
+        '<input type="text" id="imp-batch-group" list="global-projects" placeholder="e.g. NorV, Protein X..." spellcheck="false" style="background:var(--surface2);border:1px solid var(--border);color:var(--text);font-family:var(--sans);font-size:12px;padding:5px 10px;border-radius:4px;outline:none;width:180px"/>'+
         '<button class="btn" onclick="importBatchGroup()">Apply to all</button>'+
         '<span style="width:1px;height:20px;background:var(--border);margin:0 4px"></span>'+
         '<button class="btn" onclick="importSetAllType(\'entry\')">All &#8594; entries</button>'+
@@ -61,7 +61,7 @@ function renderImport(el){
             '<option value="protocol"'+(p.content_type==='protocol'?' selected':'')+'>Protocol</option>'+
             '<option value="skip"'+(p.content_type==='skip'?' selected':'')+'>Skip</option>'+
           '</select>'+
-          '<input class="import-group-inp" type="text" data-idx="'+i+'" id="imp-group-'+i+'" value="'+esc(p.group_name)+'" placeholder="group..." spellcheck="false" style="width:120px" onclick="event.stopPropagation()"/>'+
+          '<input class="import-group-inp" type="text" data-idx="'+i+'" id="imp-group-'+i+'" list="global-projects" value="'+esc(p.group_name)+'" placeholder="group..." spellcheck="false" style="width:120px" onclick="event.stopPropagation()"/>'+
           '<input class="import-date-inp" type="date" data-idx="'+i+'" id="imp-date-'+i+'" value="'+esc(p.date||'')+'" onclick="event.stopPropagation()"/>'+
           '<span style="font-size:10px;color:var(--dim)">'+(isExpanded?'&#9660;':'&#9654;')+'</span>'+
         '</div>';

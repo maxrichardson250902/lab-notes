@@ -1512,3 +1512,67 @@ window._openProtocolEdit = function(pid) {
   if (typeof protoTogglePanel === 'function') protoTogglePanel(pid);
   setTimeout(function() { if (typeof protoEdit === 'function') protoEdit(pid); }, 120);
 };
+
+/* BEGIN (protocol-dna-field-setup) */
+(function () {
+  var need = ['_msRenderField', '_msAddField', '_msLoadPresets', '_msRefresh', '_msSlug'];
+  var missing = need.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length || typeof _editState === 'undefined') { if (window.console) console.warn('protocol-dna-field-setup: not installed, missing ' + (missing.join(', ') || '_editState')); return; }
+  /* A new kind of metadata field, "DNA manager": in a run it is a drop-down of your DNA manager entries that links back to the entry.
+     Here you pick which kinds of DNA it offers. Stored as {type:"dna", dna_types:["primer",...]} (the schema is saved as sent). */
+  var TYPES = [['primer', 'Primers'], ['plasmid', 'Plasmids'], ['gblock', 'gBlocks'], ['part', 'Parts'], ['kitpart', 'Kit parts']];
+  var ALL = TYPES.map(function (t) { return t[0]; });
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function chosen(f) { var t = Array.isArray(f.dna_types) ? f.dna_types.filter(function (x) { return ALL.indexOf(x) >= 0; }) : []; return t.length ? t : ALL.slice(); }
+
+  var oRender = _msRenderField;
+  _msRenderField = function (pid, f, i) {
+    var h = oRender.apply(this, arguments);
+    if (!f || f.type !== 'dna') return h;
+    try {
+      var sel = chosen(f);
+      h = h.replace('>dna</span>', '>DNA manager</span>');
+      var row = '<div style="margin-top:6px;padding-left:12px;border-left:2px solid #8E44AD">' +
+        '<div style="font-size:11px;color:#8a7f72;margin-bottom:4px">Offer these from the DNA manager (a run shows them as a drop-down, each linking to its DNA manager entry):</div>' +
+        '<div style="display:flex;flex-wrap:wrap;gap:4px 14px">' + TYPES.map(function (t) {
+          return '<label style="font-size:12px;display:flex;align-items:center;gap:5px;cursor:pointer;min-height:28px"><input type="checkbox" ' + (sel.indexOf(t[0]) >= 0 ? 'checked ' : '') +
+            'onchange="_msDnaType(' + pid + ',' + i + ',\'' + t[0] + '\',this.checked)">' + E(t[1]) + '</label>';
+        }).join('') + '</div></div>';
+      var k = h.lastIndexOf('</div>');
+      if (k >= 0) h = h.slice(0, k) + row + h.slice(k);
+    } catch (e) { /* the plain field row stays */ }
+    return h;
+  };
+
+  window._msDnaType = function (pid, i, type, on) {
+    var es = _editState[pid], f = es && es.metadata_schema && es.metadata_schema.fields && es.metadata_schema.fields[i]; if (!f) return;
+    var cur = chosen(f), ix = cur.indexOf(type);
+    if (on && ix < 0) cur.push(type); else if (!on && ix >= 0) cur.splice(ix, 1);
+    if (!cur.length) { if (typeof toast === 'function') toast('Keep at least one kind of DNA ticked', true); _msRefresh(pid); return; }
+    f.dna_types = ALL.filter(function (x) { return cur.indexOf(x) >= 0; });
+  };
+
+  var oAdd = _msAddField;
+  _msAddField = function (pid, type) {
+    if (type !== 'dna') return oAdd.apply(this, arguments);
+    var es = _editState[pid]; if (!es) return;
+    if (!es.metadata_schema) es.metadata_schema = { fields: [] };
+    var ids = es.metadata_schema.fields.map(function (f) { return f.id; });
+    es.metadata_schema.fields.push({ id: _msSlug('field', ids), label: '', type: 'dna', dna_types: ALL.slice() });
+    _msRefresh(pid);
+  };
+
+  /* the add buttons are drawn inside the editor's big render function; _msLoadPresets runs at the end of every render, so the new button is added there */
+  var oLoad = _msLoadPresets;
+  _msLoadPresets = function (pid) {
+    var r = oLoad.apply(this, arguments);
+    try {
+      var tb = document.querySelector('button[onclick="_msAddField(' + pid + ',\'table\')"]');
+      if (tb && !document.getElementById('ms-add-dna-' + pid)) {
+        tb.insertAdjacentHTML('afterend', '<button class="btn" id="ms-add-dna-' + pid + '" onclick="_msAddField(' + pid + ',\'dna\')" title="A drop-down of your DNA manager entries that links back to the DNA manager">+ DNA manager</button>');
+      }
+    } catch (e) { /* the editor works without the extra button */ }
+    return r;
+  };
+})();
+/* END (protocol-dna-field-setup) */
