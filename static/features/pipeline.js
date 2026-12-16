@@ -781,6 +781,328 @@ async function renderPipeline(el) {
 
 registerView('pipeline', renderPipeline, {wide:true});
 
+/* BEGIN (pipeline-plus) */
+  /* Pipeline plus (pipeline-plus). This block sits INSIDE the Pipeline page's closure (it needs its private PL, NW, NH, plDraw ...) and replaces functions there.
+     * Nodes carry what a stage needs ("Needs"), what it makes ("Output"), the project and the DNA it uses, and a check circle: click it to tick the stage off (its reminder follows). A stage is "ready" when
+       everything connected into it is done and "waiting on N" until then.
+     * Fit to page lays the stages out as a SNAKE in order (left to right, then right to left, row by row) and zooms so all of them are on screen; Make linear spreads them in one line. Both save the places,
+       the nodes stay draggable, and Undo layout goes back. Ctrl / Cmd + wheel zooms.
+     * Import from Claude: copy a template (it lists YOUR protocol names) into a Claude chat, paste the reply back, check the preview, import. (server: features/pipeline_plus)
+     * The Workflow link: a stage can name a protocol, a project and the DNA it uses. When a protocol run is saved the app matches it to a stage (same protocol, same project, the stage's DNA among what the run
+       used) and ticks it; "Run this" starts the run for a stage (the planner); "Link a run" links one by hand; a stage lists its linked runs with a link to that day in Workflow, and the run's block in Workflow
+       links back here. */
+  NW = 188; NH = 116;
+  PL.zoom = 1; PL.undo = null; PL.links = {}; PL.imp = null;
+  var PLA = '/api/pipelines/';
+  function plJ(s) { try { return JSON.parse(s || '[]') || []; } catch (e) { return []; } }
+  function plUses(s) { return plJ(s.dna); }
+  function plUp(s) { return PL.current.edges.filter(function (e) { return e.to_step === s.id; }).map(function (e) { return plStep(e.from_step); }).filter(Boolean); }
+  function plState(s) { if (isDone(s)) return 'done'; var up = plUp(s); return up.some(function (u) { return !isDone(u); }) ? 'blocked' : 'ready'; }
+  function plNice(iso) { var d = new Date((iso || '') + 'T00:00:00'); return isNaN(d.getTime()) ? (iso || '') : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }); }
+  function plApplyT() { var w = document.getElementById('pl-world'); if (w) w.setAttribute('transform', 'translate(' + PL.pan.x + ',' + PL.pan.y + ') scale(' + (PL.zoom || 1) + ')'); }
+
+  (function css() {
+    if (document.getElementById('pl-plus-css')) return; var st = document.createElement('style'); st.id = 'pl-plus-css';
+    st.textContent = '.pl-chkc{fill:#fff;stroke:#b5aca0;stroke-width:1.6;cursor:pointer}.pl-chk:hover .pl-chkc{stroke:#5b7a5e}.pl-ndone .pl-chkc{fill:#5b7a5e;stroke:#5b7a5e}.pl-chkm{fill:none;stroke:#fff;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}' +
+      '.pl-nuse,.pl-nin,.pl-nout{font-size:10.5px;fill:#6b6054}.pl-nout{fill:#3d6b4f}.pl-nft{font-size:10px;fill:#8a7f72}.pl-nft-ready{fill:#3d6b4f;font-weight:600}.pl-nft-blocked{fill:#b0865a}.pl-nft-done{fill:#5b7a5e}.pl-st-blocked .pl-nbg{stroke-dasharray:5 3}.pl-st-blocked{opacity:.82}.pl-st-ready .pl-nbg{stroke:#8fb394;stroke-width:1.8}' +
+      '.pl-toolbar{height:auto!important;min-height:42px;flex-wrap:wrap;row-gap:6px}@media (max-width:760px){.pl-root{flex-direction:column!important;height:auto!important}.pl-sb{width:100%!important;min-width:0!important;max-height:44vh;border-right:none!important;border-bottom:1px solid #d5cec0}.pl-cv{min-height:70vh;flex:none!important}.pl-svg{min-height:62vh}.pl-tabs{flex-wrap:wrap}}.pl-sep{display:inline-block;width:1px;height:20px;background:#d5cec0;margin:0 6px;vertical-align:middle}.pl-tb2{display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap}' +
+      '.pl-sck{border:1.5px solid #b5aca0;background:#fff;border-radius:50%;width:18px;height:18px;padding:0;cursor:pointer;font-size:11px;line-height:15px;color:#fff;margin-right:6px;vertical-align:middle;flex:0 0 auto}.pl-sck.on{background:#5b7a5e;border-color:#5b7a5e}' +
+      '.pl-detail{margin-top:6px;padding:7px 8px;background:#faf8f4;border:1px solid #e5dfd4;border-radius:5px;font-size:11.5px;line-height:1.5;color:#4a4139}.pl-detail b{color:#8a7f72;font-weight:600;font-size:10.5px;text-transform:uppercase;letter-spacing:.05em;display:block;margin-top:5px}.pl-detail a{color:#3d6b4f;cursor:pointer;text-decoration:underline}' +
+      '.pl-lk{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:2px 0}.pl-lk .x{color:#c0392b;cursor:pointer;margin-left:auto}.pl-dbtns{display:flex;gap:5px;flex-wrap:wrap;margin-top:7px}' +
+      '#pl-imp{position:fixed;inset:0;background:rgba(40,36,30,.45);z-index:9000;display:flex;align-items:center;justify-content:center;padding:14px}#pl-imp .box{background:#fffdf9;border-radius:10px;width:min(980px,100%);max-height:92vh;overflow:auto;padding:16px 18px;box-shadow:0 12px 40px rgba(0,0,0,.35);font-size:13px;color:#4a4139}' +
+      '#pl-imp h3{margin:0 0 4px;font-size:16px}#pl-imp .st{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;font-weight:700;margin:14px 0 5px}#pl-imp textarea{width:100%;box-sizing:border-box;border:1px solid #d5cec0;border-radius:6px;padding:8px;font:12px/1.45 var(--mono,monospace);background:#fff;color:#2c2a27}' +
+      '#pl-imp table{width:100%;border-collapse:collapse;font-size:12px}#pl-imp th{text-align:left;font-size:10.5px;text-transform:uppercase;letter-spacing:.05em;color:#8a7f72;padding:3px 6px;border-bottom:1px solid #e5dfd4}#pl-imp td{padding:4px 6px;border-bottom:1px solid #f0ebe3;vertical-align:top}#pl-imp select,#pl-imp input[type=text]{font:inherit;font-size:12px;padding:3px 5px;border:1px solid #d5cec0;border-radius:4px;background:#fff;max-width:200px}' +
+      '#pl-imp .warn{background:#fdf3e1;border:1px solid #ecc983;color:#7a5a1a;border-radius:6px;padding:6px 9px;font-size:12px;margin:4px 0}#pl-imp .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}@media (max-width:640px){#pl-imp .box{padding:12px}}';
+    document.head.appendChild(st);
+  })();
+
+  /* ---- the node ---- */
+  plNodeHtml = function (s) {
+    var sel = PL.selectedStep === s.id, csrc = PL.connectFrom === s.id, st = plState(s), done = st === 'done', links = PL.links[s.id] || [];
+    var cls = 'pl-node' + (sel ? ' pl-ns' : '') + (csrc ? ' pl-ncs' : '') + (done ? ' pl-ndone' : '') + (PL.connectMode ? ' pl-ncm' : '') + ' pl-st-' + st;
+    var pr = plProto(s.protocol_id), uses = plUses(s), lines = [];
+    if (pr) lines.push(['pl-nproto', '\u2B21 ' + trunc(pr.title, 25)]);
+    if (uses.length) lines.push(['pl-nuse', '\u25E6 ' + trunc(uses.join(' \u00B7 '), 27)]);
+    if (s.depends) lines.push(['pl-nin', '\u2190 ' + trunc(s.depends, 27)]);
+    if (s.output) lines.push(['pl-nout', '\u2192 ' + trunc(s.output, 27)]);
+    if (!lines.length && s.notes) lines.push(['pl-nnotes', trunc(s.notes, 28)]);
+    var waiting = plUp(s).filter(function (u) { return !isDone(u); }).length;
+    var foot = done ? (links.length ? '\u26D3 ' + plNice(links[0].run_date) + (links[0].mode === 'auto' ? ' (auto)' : '') : 'done') : (st === 'blocked' ? 'waiting on ' + waiting : (links.some(function (l) { return l.state === 'planned'; }) ? '\u25B6 run planned' : 'ready'));
+    var tip = [s.name, pr ? 'Protocol: ' + pr.title : '', (s.project ? 'Project: ' + s.project : ''), uses.length ? 'Uses: ' + uses.join(', ') : '', s.depends ? 'Needs: ' + s.depends : '', s.output ? 'Output: ' + s.output : '', s.notes || ''].filter(Boolean).join('\n');
+    var h = '<g class="' + cls + '" data-sid="' + s.id + '" transform="translate(' + s.pos_x + ',' + s.pos_y + ')"><title>' + esc(tip) + '</title>';
+    h += '<rect class="pl-nbg" width="' + NW + '" height="' + NH + '" rx="8"/>';
+    h += '<g class="pl-chk" data-chk="' + s.id + '" transform="translate(9,8)"><circle class="pl-chkc" cx="9" cy="9" r="9"/>' + (done ? '<path class="pl-chkm" d="M4.6 9.4 L8 12.8 L13.6 5.6"/>' : '') + '</g>';
+    h += '<text class="pl-nlbl" x="34" y="23">' + esc(trunc(s.name, 17)) + '</text>';
+    lines.slice(0, 4).forEach(function (l, i) { h += '<text class="' + l[0] + '" x="12" y="' + (46 + i * 15) + '">' + esc(l[1]) + '</text>'; });
+    h += '<text class="pl-nft pl-nft-' + st + '" x="12" y="' + (NH - 9) + '">' + esc(foot) + '</text>';
+    if (PL.connectMode && !PL.connectFrom) h += '<circle class="pl-hdl" cx="' + NW + '" cy="' + (NH / 2) + '" r="6" data-sid="' + s.id + '"/>';
+    return h + '</g>';
+  };
+
+  /* ---- ticking off ---- */
+  window.plToggleDone = async function (id) {
+    var s = plStep(id); if (!s) return; var want = !isDone(s);
+    try { var r = await api('POST', PLA + PL.current.pipeline.id + '/steps/' + id + '/done', { done: want }); var i = PL.current.steps.findIndex(function (x) { return x.id === id; }); if (i >= 0) PL.current.steps[i] = Object.assign({}, PL.current.steps[i], r); }
+    catch (e) { toast('Could not update: ' + (e.message || e), true); return; }
+    plDraw();
+  };
+
+  /* ---- layout: Fit to page (snake), Make linear, Undo, zoom ---- */
+  function plOrder() {                                              // the stages in the order they depend on each other (ties: left to right, then top to bottom)
+    var ss = PL.current.steps.slice(), indeg = {}, out = {};
+    ss.forEach(function (s) { indeg[s.id] = 0; out[s.id] = []; });
+    PL.current.edges.forEach(function (e) { if (indeg[e.to_step] !== undefined && out[e.from_step]) { indeg[e.to_step]++; out[e.from_step].push(e.to_step); } });
+    var cmp = function (a, b) { return (a.pos_x - b.pos_x) || (a.pos_y - b.pos_y) || (a.id - b.id); }, ready = ss.filter(function (s) { return indeg[s.id] === 0; }).sort(cmp), res = [], seen = {};
+    while (ready.length) { var s = ready.shift(); if (seen[s.id]) continue; seen[s.id] = 1; res.push(s); out[s.id].forEach(function (t) { if (--indeg[t] === 0) { ready.push(plStep(t)); } }); ready.sort(cmp); }
+    ss.filter(function (s) { return !seen[s.id]; }).sort(cmp).forEach(function (s) { res.push(s); });          // a loop in the connections: the rest keep their order
+    return res;
+  }
+  function plSnapshot() { return { zoom: PL.zoom, pan: { x: PL.pan.x, y: PL.pan.y }, pos: PL.current.steps.map(function (s) { return { id: s.id, x: s.pos_x, y: s.pos_y }; }) }; }
+  function plCommit(pos, label) {
+    PL.undo = PL.undo || null; PL.undoNext = plSnapshot();
+    pos.forEach(function (p) { var s = plStep(p.id); if (s) { s.pos_x = Math.round(p.x); s.pos_y = Math.round(p.y); } });
+    PL.undo = PL.undoNext; PL.undoNext = null;
+    api('POST', PLA + PL.current.pipeline.id + '/positions', { positions: PL.current.steps.map(function (s) { return { id: s.id, x: s.pos_x, y: s.pos_y }; }) }).catch(function () { toast('The layout could not be saved', true); });
+    plDraw(); if (label) toast(label);
+  }
+  function plBox() { var svg = document.getElementById('pl-svg'); return { W: (svg && svg.clientWidth) || 900, H: (svg && svg.clientHeight) || 600 }; }
+  window.plFit = function () {
+    if (!PL.current || !PL.current.steps.length) return; var ord = plOrder(), n = ord.length, b = plBox(), gx = 36, gy = 40, m = 24, z = 1, cols = 1, rows = n;
+    for (z = 1; z >= 0.3; z = Math.round((z - 0.05) * 100) / 100) {
+      cols = Math.max(1, Math.floor((b.W / z - 2 * m + gx) / (NW + gx))); rows = Math.ceil(n / cols);
+      if (rows * (NH + gy) - gy + 2 * m <= b.H / z) break;
+    }
+    var snap = plSnapshot(), pos = ord.map(function (s, i) { var r = Math.floor(i / cols), c = i % cols; return { id: s.id, x: m + (r % 2 ? cols - 1 - c : c) * (NW + gx), y: m + r * (NH + gy) }; });
+    var usedW = Math.min(cols, n) * (NW + gx) - gx + 2 * m;
+    plCommit(pos); PL.undo = snap; PL.zoom = z; PL.pan = { x: Math.max(0, (b.W - usedW * z) / 2), y: 4 }; plDraw(); toast('Fitted to the page: ' + n + ' stages in ' + rows + ' row' + (rows === 1 ? '' : 's') + ' (zoom ' + Math.round(z * 100) + '%)');
+  };
+  window.plLinear = function () {
+    if (!PL.current || !PL.current.steps.length) return; var ord = plOrder(), n = ord.length, b = plBox(), gap = 76, m = 24, total = n * (NW + gap) - gap + 2 * m, z = Math.max(0.6, Math.min(1, b.W / total));            // never so small that the text is unreadable: a long line is panned along
+    var snap = plSnapshot(), pos = ord.map(function (s, i) { return { id: s.id, x: m + i * (NW + gap), y: m }; });
+    plCommit(pos); PL.undo = snap; PL.zoom = Math.round(z * 100) / 100; PL.pan = { x: 0, y: Math.max(8, (b.H - (NH + 2 * m) * PL.zoom) / 2) }; plDraw(); toast('Spread out in one line' + (z < 1 ? ' (zoom ' + Math.round(z * 100) + '%)' : '') + '. They can still be moved.');
+  };
+  window.plUndoLayout = function () {
+    var u = PL.undo; if (!u || !PL.current) { toast('Nothing to undo'); return; }
+    u.pos.forEach(function (p) { var s = plStep(p.id); if (s) { s.pos_x = p.x; s.pos_y = p.y; } }); PL.zoom = u.zoom; PL.pan = u.pan; PL.undo = null;
+    api('POST', PLA + PL.current.pipeline.id + '/positions', { positions: PL.current.steps.map(function (s) { return { id: s.id, x: s.pos_x, y: s.pos_y }; }) }).catch(function () {}); plDraw(); toast('Layout undone');
+  };
+  window.plZoomBy = function (f, ev) {
+    var z0 = PL.zoom || 1, z1 = Math.max(0.25, Math.min(2.5, Math.round(z0 * f * 100) / 100)); if (z1 === z0) return; var svg = document.getElementById('pl-svg'), r = svg ? svg.getBoundingClientRect() : { left: 0, top: 0, width: 600, height: 400 };
+    var cx = ev && ev.clientX != null ? ev.clientX - r.left : r.width / 2, cy = ev && ev.clientY != null ? ev.clientY - r.top : r.height / 2;
+    PL.pan.x = cx - (cx - PL.pan.x) * (z1 / z0); PL.pan.y = cy - (cy - PL.pan.y) * (z1 / z0); PL.zoom = z1; plApplyT(); var lab = document.getElementById('pl-zlab'); if (lab) lab.textContent = Math.round(z1 * 100) + '%';
+  };
+  window.plZoomReset = function () { PL.zoom = 1; PL.pan = { x: 40, y: 40 }; plDraw(); };
+
+  /* ---- the toolbar, the zoom, the tick circle and the wheel ---- */
+  var oCanvas = plCanvas;
+  plCanvas = function () {
+    var h = oCanvas.apply(this, arguments); if (!PL.current) return h;
+    h = h.replace(/(<g id="pl-world" transform="translate\([^)]*\))/, '$1 scale(' + (PL.zoom || 1) + ')');
+    var bar = '<span class="pl-sep"></span><span class="pl-tb2"><button class="pl-btn" onclick="plFit()" title="Lay the stages out as a snake in order, and zoom so they all fit on this page">\u229E Fit to page</button>' +
+      '<button class="pl-btn" onclick="plLinear()" title="Spread the stages out in one line (they can still be moved)">\u2501 Make linear</button><button class="pl-btn" onclick="plUndoLayout()" title="Go back to where they were"' + (PL.undo ? '' : ' disabled') + '>\u21B6 Undo layout</button>' +
+      '<button class="pl-btn" onclick="plZoomBy(1/1.2)" title="Zoom out">\u2212</button><span id="pl-zlab" style="font-size:.7rem;color:#8a7f72;min-width:34px;text-align:center">' + Math.round((PL.zoom || 1) * 100) + '%</span><button class="pl-btn" onclick="plZoomBy(1.2)" title="Zoom in">+</button><button class="pl-btn" onclick="plZoomReset()" title="100 %">1:1</button>' +
+      '<span class="pl-sep"></span><button class="pl-btn" onclick="plImportOpen()" title="Paste a pipeline written by Claude">\u2728 Import from Claude</button></span>';
+    return h.replace('</div><svg class="pl-svg" id="pl-svg">', bar + '</div><svg class="pl-svg" id="pl-svg">');
+  };
+  var oRedr = plRedrGraph; plRedrGraph = function () { oRedr.apply(this, arguments); plApplyT(); };
+  var oBind = plBind;
+  plBind = function () {
+    oBind.apply(this, arguments); var svg = document.getElementById('pl-svg'); if (!svg) return;
+    svg.addEventListener('mousemove', function () { if (PL.panning) plApplyT(); });                                           // the page's own pan handler knows nothing of the zoom
+    svg.addEventListener('mousedown', function (e) { if (e.target.closest && e.target.closest('.pl-chk')) { e.stopImmediatePropagation(); e.preventDefault(); } }, true);
+    svg.addEventListener('click', function (e) { var c = e.target.closest && e.target.closest('.pl-chk'); if (c) { e.stopImmediatePropagation(); e.preventDefault(); window.plToggleDone(parseInt(c.getAttribute('data-chk'), 10)); } }, true);
+    svg.addEventListener('wheel', function (e) { if (!(e.ctrlKey || e.metaKey)) return; e.preventDefault(); window.plZoomBy(e.deltaY < 0 ? 1.1 : 1 / 1.1, e); }, { passive: false });
+  };
+
+  /* ---- loading the links with a pipeline ---- */
+  async function plLoadLinks() {
+    PL.links = {}; if (!PL.current) return;
+    try { var r = await api('GET', '/api/pipeline-links?pipeline_id=' + PL.current.pipeline.id); (r.links || []).forEach(function (l) { (PL.links[l.step_id] = PL.links[l.step_id] || []).push(l); }); } catch (e) { /* the pipeline works without them */ }
+  }
+  var oOpen = plOpen;
+  plOpen = async function () { var r = await oOpen.apply(this, arguments); await plLoadLinks(); plDraw(); return r; };
+
+  /* ---- the step form ---- */
+  plStepForm = function () {
+    var f = PL.editForm, isNew = PL.editing === 'new', inp = 'class="pl-inp"';
+    var h = '<div class="pl-sform"><div class="pl-ftitle">' + (isNew ? 'New Step' : 'Edit Step') + '</div>';
+    h += '<input id="pl-sn" ' + inp + ' placeholder="Step name" value="' + esc(f.name) + '">';
+    h += '<select id="pl-sp" class="pl-inp pl-sel"><option value="">No protocol linked</option>' + PL.protocols.map(function (p) { return '<option value="' + p.id + '"' + (String(f.protocol_id) === String(p.id) ? ' selected' : '') + '>' + esc(p.title) + '</option>'; }).join('') + '</select>';
+    h += '<input id="pl-spj" ' + inp + ' list="global-projects" placeholder="Project (blank = this pipeline\u2019s name)" value="' + esc(f.project || '') + '" title="A protocol run in this project can be matched to this step">';
+    h += '<input id="pl-suse" ' + inp + ' placeholder="DNA it uses, e.g. ER1, MR84, MR85" value="' + esc(f.uses || '') + '" title="A run is matched to this step when it used all of these (84 matches MR84)">';
+    h += '<button type="button" class="pl-btn pl-btn-sm" style="margin-top:4px" onclick="plPickUses()" title="Choose from your DNA lists">Choose from your DNA lists\u2026</button>';
+    h += '<input id="pl-sin" ' + inp + ' placeholder="Needs (what must be ready)" value="' + esc(f.depends || '') + '">';
+    h += '<input id="pl-sout" ' + inp + ' placeholder="Output (what it makes)" value="' + esc(f.output || '') + '">';
+    h += '<textarea id="pl-sno" class="pl-inp pl-ta" placeholder="Notes (optional)">' + esc(f.notes) + '</textarea>';
+    return h + '<div class="pl-row-btns"><button class="pl-btn pl-btn-p" onclick="plSaveStep()">Save</button><button class="pl-btn" onclick="plCancelEdit()">Cancel</button></div></div>';
+  };
+  function plFormOf(s) { return { name: s.name, notes: s.notes, protocol_id: s.protocol_id || '', project: s.project || '', uses: plUses(s).join(', '), depends: s.depends || '', output: s.output || '' }; }
+  plAddStep = function () { PL.editing = 'new'; PL.editForm = { name: '', notes: '', protocol_id: '', project: '', uses: '', depends: '', output: '' }; plDraw(); setTimeout(function () { var e = document.getElementById('pl-sn'); if (e) e.focus(); }, 0); };
+  plEditStep = function (id) { var s = plStep(id); if (!s) return; PL.editing = id; PL.editForm = plFormOf(s); plDraw(); setTimeout(function () { var e = document.getElementById('pl-sn'); if (e) e.focus(); }, 0); };
+  plSaveStep = async function () {
+    var g = function (id) { var e = document.getElementById(id); return e ? e.value : ''; }, n = g('pl-sn').trim(), pv = g('pl-sp'), protoId = pv ? parseInt(pv, 10) : null;
+    if (!n) { toast('Name required', true); return; }
+    var pid = PL.current.pipeline.id, f = { output: g('pl-sout').trim(), depends: g('pl-sin').trim(), project: g('pl-spj').trim(), dna: g('pl-suse').trim() }, s;
+    try {
+      if (PL.editing === 'new') { var pos = autoPos(); s = await api('POST', PLA + pid + '/steps', { name: n, notes: g('pl-sno').trim(), protocol_id: protoId, pos_x: pos.x, pos_y: pos.y }); }
+      else { var ex = plStep(PL.editing); s = await api('PUT', PLA + pid + '/steps/' + PL.editing, { name: n, notes: g('pl-sno').trim(), protocol_id: protoId, pos_x: ex.pos_x, pos_y: ex.pos_y }); }
+      s = await api('PATCH', PLA + pid + '/steps/' + s.id + '/fields', f);
+    } catch (e) { toast('Save failed: ' + (e.message || e), true); return; }
+    var i = PL.current.steps.findIndex(function (x) { return x.id === s.id; }); if (i >= 0) PL.current.steps[i] = s; else PL.current.steps.push(s);
+    var wasNew = PL.editing === 'new'; PL.editing = null; if (wasNew) PL.selectedStep = s.id; toast(wasNew ? 'Step added' : 'Step updated'); plDraw();
+  };
+
+  /* ---- the side list: a tick box, the fields, and, for the chosen stage, its Workflow links ---- */
+  function plRunsOf(s) { return PL.links[s.id] || []; }
+  function plDetail(s) {
+    var up = plUp(s), links = plRunsOf(s), pr = plProto(s.protocol_id), h = '<div class="pl-detail" onclick="event.stopPropagation()">';
+    h += '<b>Project</b>' + esc(s.project || PL.current.pipeline.name) + (s.project ? '' : ' <span style="color:#a39a8c">(the pipeline\u2019s name)</span>');
+    if (plUses(s).length) h += '<b>Uses</b>' + esc(plUses(s).join(', '));
+    if (s.depends) h += '<b>Needs</b>' + esc(s.depends);
+    if (up.length) h += '<b>After</b>' + up.map(function (u) { return (isDone(u) ? '\u2713 ' : '\u25CB ') + esc(u.name); }).join('<br>');
+    if (s.output) h += '<b>Output</b>' + esc(s.output);
+    var pls = PL.plans[s.id]; if (pls === undefined) { PL.plans[s.id] = null; api('GET', '/api/day-plan/by-step?step_id=' + s.id).then(function (r) { PL.plans[s.id] = r.items || []; plDraw(); }, function () { PL.plans[s.id] = []; }); }
+    if (pls && pls.length) h += '<b>Planned</b>' + pls.map(function (x) { return '\uD83D\uDCC5 ' + esc(plNice(x.plan_date)); }).join(' \u00B7 ');
+    h += '<b>Workflow</b>';
+    if (!links.length) h += '<span style="color:#a39a8c">No run linked yet.' + (s.protocol_id ? '' : ' Link a protocol to this step so runs can be matched to it.') + '</span>';
+    links.forEach(function (l) {
+      h += '<div class="pl-lk"><span>\u26D3 ' + esc(plNice(l.run_date)) + '</span><span style="color:#8a7f72">' + (l.state === 'planned' ? 'run planned' : (l.mode === 'auto' ? 'matched automatically' : 'linked by hand')) + '</span>' +
+        (l.run_date ? '<a onclick="plOpenWorkflowDay(\'' + esc(l.run_date) + '\')">Open in Workflow</a>' : '') + '<span class="x" title="Remove this link' + (l.state === 'done' ? ' and reopen the step' : '') + '" onclick="plUnlink(' + l.id + ')">\u2715</span></div>';
+    });
+    h += '<div class="pl-dbtns">' + (s.protocol_id && !isDone(s) ? '<button class="pl-btn pl-btn-sm" onclick="plRunStep(' + s.id + ')" title="Start this protocol as a run in ' + esc(s.project || PL.current.pipeline.name) + (plUses(s).length ? ' (use ' + esc(plUses(s).join(', ')) + ')' : '') + '">\u25B6 Run this</button>' : '') +
+      (s.protocol_id ? '<button class="pl-btn pl-btn-sm" onclick="plLinkRunOpen(' + s.id + ')">\u26D3 Link a run\u2026</button>' : '') + (s.protocol_id && !isDone(s) ? '<button class="pl-btn pl-btn-sm" onclick="plPlanDay(' + s.id + ')" title="Put this stage in the plan for a day: it appears in Workflow that day with a Run button">\uD83D\uDCC5 Plan for a day\u2026</button>' : '') + '</div>';
+    return h + '</div>';
+  }
+  plSbPipeline = function () {
+    var c = PL.current, done = c.steps.filter(isDone).length, total = c.steps.length, h = '<div class="pl-sb"><div class="pl-sb-head"><button class="pl-btn pl-btn-back" onclick="plClose()">\u2190 Back</button>';
+    if (total) h += '<span style="font-size:.68rem;color:#8a7f72">' + done + '/' + total + ' done</span>';
+    h += '</div><div class="pl-ptitle-wrap"><div contenteditable="true" id="pl-ptitle" class="pl-ptitle" onblur="plSaveTitle(this)">' + esc(c.pipeline.name) + '</div>';
+    if (c.pipeline.description) h += '<div class="pl-pdescr">' + esc(c.pipeline.description) + '</div>';
+    h += '</div><div class="pl-step-lh"><span class="pl-sec">Steps</span><button class="pl-btn pl-btn-sm" onclick="plAddStep()">+ Add</button></div>';
+    if (PL.editing !== null) h += plStepForm();
+    h += '<div class="pl-step-scroll">';
+    if (!c.steps.length) h += '<div class="pl-empty-sm">No steps yet. Add one, or use \u2728 Import from Claude.</div>';
+    else plOrder().forEach(function (s) {
+      var sel = PL.selectedStep === s.id, d = isDone(s), pr = plProto(s.protocol_id), st = plState(s);
+      h += '<div class="pl-scrd' + (sel ? ' pl-scrd-sel' : '') + (d ? ' pl-scrd-done' : '') + '" onclick="plSelStep(' + s.id + ')">';
+      h += '<div class="pl-sname"><button class="pl-sck' + (d ? ' on' : '') + '" title="' + (d ? 'Done: click to reopen' : 'Tick it off') + '" onclick="event.stopPropagation();plToggleDone(' + s.id + ')">' + (d ? '\u2713' : '') + '</button>' + esc(s.name) + '</div>';
+      if (pr) h += '<div class="pl-sproto">\u2B21 ' + esc(pr.title) + '</div>';
+      if (!d) h += '<div style="font-size:.66rem;color:' + (st === 'ready' ? '#3d6b4f' : '#b0865a') + '">' + (st === 'ready' ? 'ready' : 'waiting on ' + plUp(s).filter(function (u) { return !isDone(u); }).length) + '</div>';
+      if (s.notes && !sel) h += '<div class="pl-snotes">' + esc(s.notes) + '</div>';
+      h += '<div class="pl-sbtns"><button class="pl-ibtn" onclick="event.stopPropagation();plEditStep(' + s.id + ')" title="Edit">\u270E</button><button class="pl-ibtn pl-ibtn-d" onclick="event.stopPropagation();plDelStep(' + s.id + ')" title="Delete">\u2715</button></div>';
+      if (sel) { h += plDetail(s); if (s.notes) h += '<div class="pl-snotes" style="margin-top:4px">' + esc(s.notes) + '</div>'; h += '<div class="pl-step-refs" id="pl-refs-' + s.id + '" onclick="event.stopPropagation()"></div>'; }
+      h += '</div>';
+    });
+    return h + '</div><div class="pl-sb-foot"><button class="pl-btn pl-btn-sync" onclick="plSyncReminders()">\u21BB Push to Reminders</button><button class="pl-btn pl-btn-del" onclick="plDelPipeline()">Delete Pipeline</button></div></div>';
+  };
+
+  /* ---- Workflow: open a day, plan a run, link a run, unlink ---- */
+  window.plOpenWorkflowDay = function (iso) { try { _workflowDate = iso; } catch (e) { /* the page opens on today */ } setView('workflow'); };
+  window.plUnlink = async function (id) {
+    var l = null; Object.keys(PL.links).forEach(function (k) { PL.links[k].forEach(function (x) { if (x.id === id) l = x; }); });
+    if (!confirm(l && l.state === 'done' ? 'Remove this link and reopen the step?' : 'Remove this link?')) return;
+    try { await api('DELETE', '/api/pipeline-links/' + id + '?reopen=1'); } catch (e) { toast('Could not remove it', true); return; }
+    var open = PL.current.pipeline.id; var r = await api('GET', PLA + open); PL.current.steps = r.steps; PL.current.edges = r.edges; await plLoadLinks(); plDraw();
+  };
+  window.plRunStep = async function (sid) {
+    var s = plStep(sid); if (!s || !s.protocol_id) { toast('Link a protocol to this step first', true); return; }
+    var all = (typeof S !== 'undefined' && S.protocols && S.protocols.length) ? S.protocols : ((await api('GET', '/api/protocols')).protocols || []), p = all.find(function (x) { return x.id === s.protocol_id; });
+    if (!p || typeof spLaunchRunDirect !== 'function') { toast('That protocol could not be started from here', true); return; }
+    var project = s.project || PL.current.pipeline.name, uses = plUses(s);
+    spLaunchRunDirect(p, project, '');
+    if (window._spPrefillUses && uses && uses.length) window._spPrefillUses(uses).then(function (n) { if (n) toast('Filled ' + n + ' DNA field' + (n === 1 ? '' : 's') + ' from the stage'); }, function () { /* the run is open anyway */ });
+    var rs = (typeof _scratchProtoRun !== 'undefined') ? _scratchProtoRun : null;
+    if (rs && rs.runId) { try { await api('POST', '/api/pipeline-links/link', { step_id: sid, run_key: 'run_' + rs.runId, state: 'planned', mode: 'manual', protocol_id: p.id, protocol_title: p.title, project: project, uses: uses }); } catch (e) { /* the run still starts */ } }
+    toast('Run started for \u201C' + s.name + '\u201D in ' + project + (uses.length ? '. Use: ' + uses.join(', ') : '') + '. It ticks this step off when you save it.');
+    setView('scratch');
+  };
+  window.plLinkRunOpen = async function (sid) {
+    var s = plStep(sid); if (!s || !s.protocol_id) return; var runs = [], act = [];
+    try { runs = (await api('GET', '/api/pipeline-links/recent-runs?protocol_id=' + s.protocol_id + '&days=120')).runs || []; } catch (e) { /* none */ }
+    try { act = ((await api('GET', '/api/active-runs')).runs || []).filter(function (r) { return r.protocol_id === s.protocol_id; }); } catch (e) { /* none */ }
+    var ov = document.createElement('div'); ov.id = 'pl-imp'; ov.onclick = function (e) { if (e.target === ov) ov.remove(); };
+    var h = '<div class="box" style="max-width:560px"><h3>Link a run to \u201C' + esc(s.name) + '\u201D</h3><div style="color:#8a7f72;font-size:12px">Pick the run that did this step. It ticks the step off.</div>';
+    h += '<div class="st">Running now</div>' + (act.length ? act.map(function (r) { return '<div class="row"><span>' + esc((JSON.parse(r.protocol_json || '{}').title) || 'run') + ' \u00B7 ' + esc(r.group_name || '') + ' \u00B7 started ' + esc((r.started_at || '').slice(0, 10)) + '</span><button class="pl-btn pl-btn-sm" onclick="plLinkRun(' + sid + ',\'run_' + esc(r.run_id) + '\',\'planned\',\'\')">Link (ticks it when the run is saved)</button></div>'; }).join('') : '<div style="color:#a39a8c">None.</div>');
+    h += '<div class="st">Saved runs (last 120 days)</div>' + (runs.length ? runs.map(function (r) { return '<div class="row"><span>' + esc(plNice(r.date)) + ' \u00B7 ' + esc(r.title || 'protocol') + (r.group_name ? ' \u00B7 ' + esc(r.group_name) : '') + '</span><button class="pl-btn pl-btn-sm" onclick="plLinkRun(' + sid + ',\'pr_' + r.id + '\',\'done\',\'' + esc(r.date) + '\')">Link and tick off</button></div>'; }).join('') : '<div style="color:#a39a8c">No saved runs of this protocol.</div>');
+    ov.innerHTML = h + '<div class="row" style="justify-content:flex-end;margin-top:12px"><button class="pl-btn" onclick="document.getElementById(\'pl-imp\').remove()">Close</button></div></div>'; document.body.appendChild(ov);
+  };
+  window.plLinkRun = async function (sid, key, state, d) {
+    var s = plStep(sid); try { await api('POST', '/api/pipeline-links/link', { step_id: sid, run_key: key, state: state, mode: 'manual', protocol_id: s.protocol_id, project: s.project || PL.current.pipeline.name, uses: plUses(s), run_date: d || '' }); } catch (e) { toast('Could not link it: ' + (e.message || e), true); return; }
+    var o = document.getElementById('pl-imp'); if (o) o.remove(); var r = await api('GET', PLA + PL.current.pipeline.id); PL.current.steps = r.steps; await plLoadLinks(); plDraw(); toast(state === 'done' ? 'Linked, and the step is ticked off' : 'Linked: the step is ticked off when that run is saved');
+  };
+  window.plOpenStep = function (pid, sid) {                                                      // from the link in a Workflow run block
+    setView('pipeline'); var tries = 0;
+    (function go() { if (!_plEl || !document.getElementById('pl-svg') && PL.pipelines.length === 0 && ++tries < 30) { setTimeout(go, 150); return; } plOpen(pid).then(function () { PL.selectedStep = sid; plDraw(); }); })();
+  };
+
+  window.plPickUses = function () { if (window._dnaPickInto) window._dnaPickInto(document.getElementById('pl-suse'), { title: 'DNA this stage uses' }); };
+  /* ---- plan a stage for a day (it becomes a Run button in Workflow that day) ---- */
+  PL.plans = {};
+  window.plPlanDay = function (sid) {
+    var s = plStep(sid); if (!s || !s.protocol_id) return; var pr = plProto(s.protocol_id), t = new Date(); t.setDate(t.getDate() + 1); var tomorrow = t.toISOString().slice(0, 10), ov = document.createElement('div'); ov.id = 'pl-imp'; ov.onclick = function (e) { if (e.target === ov) ov.remove(); };
+    ov.innerHTML = '<div class="box" style="max-width:430px"><h3>Plan \u201C' + esc(s.name) + '\u201D for a day</h3><div style="color:#8a7f72;font-size:12px">On that day it appears in Workflow with a \u25B6 Run button (' + esc(pr ? pr.title : 'protocol') + ' in ' + esc(s.project || PL.current.pipeline.name) + (plUses(s).length ? ', using ' + esc(plUses(s).join(', ')) : '') + '). Saving the run ticks this stage off.</div><div class="st">Day</div><input type="date" id="pl-plan-d" value="' + tomorrow + '" min="' + todayLocal() + '" style="padding:6px 8px;border:1px solid #d5cec0;border-radius:5px;font:inherit"><div class="row" style="justify-content:flex-end;margin-top:14px"><button class="pl-btn" onclick="document.getElementById(\'pl-imp\').remove()">Cancel</button><button class="pl-btn pl-btn-p" onclick="plPlanDaySave(' + sid + ')">Add to the plan</button></div></div>'; document.body.appendChild(ov);
+  };
+  window.plPlanDaySave = async function (sid) {
+    var s = plStep(sid), d = (document.getElementById('pl-plan-d') || {}).value; if (!s || !d) return;
+    try { var r = await api('POST', '/api/day-plan/protocol', { plan_date: d, protocol_id: s.protocol_id, project: s.project || PL.current.pipeline.name, uses: plUses(s), pipeline_step_id: sid }); var o = document.getElementById('pl-imp'); if (o) o.remove(); delete PL.plans[sid]; toast('Planned for ' + plNice(r.plan_date) + ': it will be in Workflow that day with a Run button'); plDraw(); }
+    catch (e) { toast('Could not plan it: ' + (e.message || e), true); }
+  };
+
+  /* ---- Import from Claude ---- */
+  window.plImportOpen = async function () {
+    var ov = document.getElementById('pl-imp'); if (ov) ov.remove(); PL.imp = { tpl: '', text: '', parsed: null, target: PL.current ? 'this' : 'new', name: '' };
+    try { PL.imp.tpl = (await api('GET', '/api/pipeline-tools/claude-template' + (PL.current ? '?pipeline_id=' + PL.current.pipeline.id : ''))).template; } catch (e) { toast('Could not load the template', true); return; }
+    plImpDraw(true);
+  };
+  window.plImpClose = function () { var o = document.getElementById('pl-imp'); if (o) o.remove(); PL.imp = null; };
+  function plImpFull() { var d = (document.getElementById('pl-imp-desc') || {}).value || ''; return PL.imp.tpl.replace('<describe what you want to do here>', d.trim() || '<describe what you want to do here>'); }
+  window.plImpRefresh = function () { var a = document.getElementById('pl-imp-tpl'); if (a && PL.imp) a.value = plImpFull(); };           // the template you can see is the one that gets copied
+  window.plImpCopy = function () {
+    var t = plImpFull(), done = function () { toast('Template copied: paste it into a Claude chat'); };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(done, function () { var a = document.getElementById('pl-imp-tpl'); if (a) { a.value = t; a.select(); } toast('Select the text and copy it', true); });
+    else { var a = document.getElementById('pl-imp-tpl'); if (a) { a.value = t; a.select(); document.execCommand('copy'); done(); } }
+  };
+  window.plImpParse = async function () {
+    var txt = (document.getElementById('pl-imp-paste') || {}).value || ''; PL.imp.text = txt; if (!txt.trim()) { toast('Paste Claude\u2019s reply first', true); return; }
+    try { PL.imp.parsed = await api('POST', '/api/pipeline-tools/parse-text', { text: txt }); } catch (e) { toast('Could not read it: ' + (e.message || e), true); return; }
+    PL.imp.name = PL.imp.name || PL.imp.parsed.name || ''; plImpDraw(false);
+  };
+  window.plImpProto = function (i, v) { PL.imp.parsed.steps[i].protocol_id = v ? parseInt(v, 10) : null; };
+  window.plImpTarget = function (t) { PL.imp.target = t; };
+  window.plImpName = function (v) { PL.imp.name = v; };
+  window.plImpGo = async function () {
+    var p = PL.imp && PL.imp.parsed; if (!p || !p.steps.length) return; var body = { steps: p.steps.map(function (s) { return { name: s.name, protocol_id: s.protocol_id, project: s.project, uses: s.uses, depends: s.depends, output: s.output, notes: s.notes }; }), edges: p.edges, columns: 4 };
+    if (PL.imp.target === 'this' && PL.current) body.pipeline_id = PL.current.pipeline.id; else { body.name = (PL.imp.name || '').trim() || 'Imported pipeline'; body.description = p.goal || ''; }
+    var r; try { r = await api('POST', '/api/pipeline-tools/import', body); } catch (e) { toast('Import failed: ' + (e.message || e), true); return; }
+    var n = p.steps.length; plImpClose(); PL.pipelines = (await api('GET', '/api/pipelines')).items || PL.pipelines; await plOpen(r.pipeline_id); toast(n + ' stage' + (n === 1 ? '' : 's') + ' added. Use Fit to page to tidy them.');
+  };
+  function plImpDraw(first) {
+    var im = PL.imp; if (!im) return; var o = document.getElementById('pl-imp'), keepDesc = (document.getElementById('pl-imp-desc') || {}).value || '', keepPaste = (document.getElementById('pl-imp-paste') || {}).value || im.text || '';
+    if (!o) { o = document.createElement('div'); o.id = 'pl-imp'; o.onclick = function (e) { if (e.target === o) plImpClose(); }; document.body.appendChild(o); }
+    var h = '<div class="box"><div style="display:flex;justify-content:space-between;align-items:baseline"><h3>\u2728 Import a pipeline from Claude</h3><button class="pl-btn" onclick="plImpClose()">Close</button></div>';
+    h += '<div style="color:#8a7f72;font-size:12px">Describe the experiment to Claude with the template below, paste the reply here, check the preview, and import. The template contains your own protocol names so the steps can be matched to them.</div>';
+    h += '<div class="st">1 \u00B7 Copy the template into a Claude chat</div><textarea id="pl-imp-desc" rows="2" oninput="plImpRefresh()" placeholder="Describe the experiment in a sentence or two (optional: you can also write it in the chat)">' + esc(keepDesc) + '</textarea>';
+    h += '<div class="row"><button class="pl-btn pl-btn-p" onclick="plImpCopy()">Copy template</button><details><summary style="cursor:pointer;color:#8a7f72;font-size:12px">Show the template</summary><textarea id="pl-imp-tpl" rows="12" readonly>' + esc(plImpFull()) + '</textarea></details></div>';
+    h += '<div class="st">2 \u00B7 Paste Claude\u2019s reply</div><textarea id="pl-imp-paste" rows="8" placeholder="PIPELINE: ...&#10;STEP 1: ...">' + esc(keepPaste) + '</textarea><div class="row"><button class="pl-btn pl-btn-p" onclick="plImpParse()">Read it</button><span style="font-size:12px;color:#8a7f72">JSON (the Plan converter\u2019s too) and markdown bullets are accepted as well.</span></div>';
+    var p = im.parsed;
+    if (p) {
+      h += '<div class="st">3 \u00B7 Check the preview</div>';
+      (p.warnings || []).forEach(function (w) { h += '<div class="warn">\u26A0 ' + esc(w) + '</div>'; });
+      if (p.steps.length) {
+        h += '<div style="overflow-x:auto"><table><thead><tr><th>#</th><th>Step</th><th>Protocol</th><th>Uses</th><th>Needs</th><th>Output</th><th>After</th></tr></thead><tbody>';
+        p.steps.forEach(function (s, i) {
+          var after = p.edges.filter(function (e) { return e.to === i; }).map(function (e) { return p.steps[e.from].n; }).join(', ');
+          h += '<tr><td>' + esc(s.n) + '</td><td><b>' + esc(s.name) + '</b>' + (s.project ? '<div style="color:#8a7f72;font-size:11px">' + esc(s.project) + '</div>' : '') + '</td><td><select onchange="plImpProto(' + i + ',this.value)"><option value="">(none)</option>' + PL.protocols.map(function (q) { return '<option value="' + q.id + '"' + (q.id === s.protocol_id ? ' selected' : '') + '>' + esc(q.title) + '</option>'; }).join('') + '</select>' + (s.protocol_match === 'fuzzy' ? '<div style="color:#b0865a;font-size:11px">closest match to \u201C' + esc(s.protocol) + '\u201D</div>' : '') + '</td><td>' + esc((s.uses || []).join(', ')) + '</td><td>' + esc(s.depends || '') + '</td><td>' + esc(s.output || '') + '</td><td>' + esc(after || '\u2014') + '</td></tr>';
+        });
+        h += '</tbody></table></div><div class="row" style="margin-top:10px">';
+        if (PL.current) h += '<label><input type="radio" name="pl-imp-t" ' + (im.target === 'this' ? 'checked' : '') + ' onchange="plImpTarget(\'this\')"> add to \u201C' + esc(PL.current.pipeline.name) + '\u201D</label>';
+        h += '<label><input type="radio" name="pl-imp-t" ' + (im.target === 'new' ? 'checked' : '') + ' onchange="plImpTarget(\'new\')"> a new pipeline called</label><input type="text" value="' + esc(im.name) + '" oninput="plImpName(this.value)" style="width:220px"><button class="pl-btn pl-btn-p" onclick="plImpGo()">Import ' + p.steps.length + ' step' + (p.steps.length === 1 ? '' : 's') + '</button></div>';
+      }
+    }
+    o.innerHTML = h + '</div>';
+  }
+
+/* END (pipeline-plus) */
 window.plShowNew    = plShowNew;
 window.plHideNew    = plHideNew;
 window.plCreate     = plCreate;

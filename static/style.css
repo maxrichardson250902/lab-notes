@@ -446,3 +446,16 @@ body.auto-hide-sidebar .sidebar-peek-zone { position:fixed; top:0; left:0; width
   .dna-add-row { flex-wrap:wrap }
   .dna-add-row .dna-input { flex:1 1 100% !important; min-width:0 }
 }
+
+/* BEGIN (phone-autohide-nav) */
+/* Sidebar auto-hide on a phone. In auto-hide mode the sidebar is a 6 px strip whose contents are hidden unless it has the `peek` class, and `peek` is only added by a MOUSE hover on the strip
+   (core.js), which a touch screen does not do; the hamburger button toggles different classes (collapsed / sb-open-mobile), which the auto-hide rules above override. So nothing could open the menu.
+   On a phone the normal slide-in menu already behaves like auto-hide (closed until the hamburger, closes when you pick a page or tap outside), so there the auto-hide rules step aside. */
+@media (max-width: 640px) {
+  body.auto-hide-sidebar .sidebar { position:fixed; left:0; top:49px; bottom:0; height:calc(100vh - 49px); height:calc(100dvh - 49px); width:min(260px,84vw); min-width:0; z-index:400; background:var(--surface,#faf8f4); border-right:1px solid var(--border); box-shadow:4px 0 24px rgba(0,0,0,.25); overflow:hidden; }
+  body.auto-hide-sidebar .sidebar.collapsed { width:0; min-width:0; border-right:none; box-shadow:none; }
+  body.auto-hide-sidebar .sidebar:not(.peek) .sidebar-logo { display:block; }
+  body.auto-hide-sidebar .sidebar:not(.peek) .sidebar-scroll { display:block; }
+  body.auto-hide-sidebar .sidebar-peek-zone { display:none; }
+}
+/* END (phone-autohide-nav) */

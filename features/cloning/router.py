@@ -1633,6 +1633,27 @@ def _build_product(mode, template_seq, annotations, template_name="template",
     }
 
 
+def _locus(name):
+    """A GenBank LOCUS name: no spaces (the GenBank writer refuses them, so every save of a name with a space, such as the default “New Circuit”, failed with a server error) and at most 16 characters. The name shown in the app is not changed."""
+    import re as _re
+    s = _re.sub(r"\s+", "_", str(name or "").strip()) or "unnamed"
+    return s[:16]
+
+
+def _db_name_if_sanitised(parsed, seq_type, seq_id):
+    """The name in the file is the underscore form of what the person typed (see _locus): show what they typed."""
+    try:
+        tbl = {"plasmid": "plasmids", "gblock": "gblocks", "part": "parts", "kitpart": "kit_parts", "kit_part": "kit_parts", "primer": "primers"}.get(seq_type)
+        if tbl and parsed and parsed.get("name"):
+            with get_db() as conn:
+                row = conn.execute("SELECT name FROM %s WHERE id=?" % tbl, (seq_id,)).fetchone()
+            if row and row["name"] and row["name"] != parsed["name"] and _locus(row["name"]) == parsed["name"]:
+                parsed["name"] = row["name"]
+    except Exception:
+        pass
+    return parsed
+
+
 def _write_genbank(product_data: dict) -> str:
     """Write a product dict to GenBank-format string using BioPython."""
     from Bio.Seq import Seq
@@ -1642,8 +1663,8 @@ def _write_genbank(product_data: dict) -> str:
 
     record = SeqRecord(
         Seq(product_data["seq"]),
-        id=product_data["name"][:16],  # GenBank ID max 16 chars
-        name=product_data["name"][:16],
+        id=_locus(product_data["name"]),  # GenBank ID: no spaces, 16 characters at most
+        name=_locus(product_data["name"]),
         description=product_data.get("description", ""),
     )
     record.annotations["molecule_type"] = "DNA"
@@ -4008,7 +4029,7 @@ def parse_sequence(seq_type: str, seq_id: int):
         raise HTTPException(400, "seq_type must be 'primer', 'plasmid', 'kitpart', 'gblock', or 'part'")
     fpath = os.path.join(GB_DIR, f"{seq_type}_{seq_id}.gb")
     if os.path.isfile(fpath):
-        return parse_genbank(fpath)
+        return _db_name_if_sanitised(parse_genbank(fpath), seq_type, seq_id)
     # Fallback for gblocks (and others) without .gb — read sequence from DB
     if seq_type == "primer":
         with get_db() as conn:
@@ -4126,7 +4147,7 @@ def update_features(seq_type: str, seq_id: int, body: UpdateFeaturesRequest):
         if not seq_str:
             raise HTTPException(404, f"No sequence available to create .gb for {seq_type}_{seq_id}. Try reloading the sequence.")
 
-        rec = SeqRecord(Seq(seq_str), id=rec_name[:16], name=rec_name[:16], description="")
+        rec = SeqRecord(Seq(seq_str), id=_locus(rec_name), name=_locus(rec_name), description="")
         rec.annotations["molecule_type"] = "DNA"
         rec.annotations["topology"] = rec_topo
 

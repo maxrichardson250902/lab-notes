@@ -237,7 +237,7 @@ def sync_reminders(pid: int):
             conn.execute(
                 "INSERT INTO reminders (text,due_date,done,source,group_name,pipeline_step_id,created) "
                 "VALUES (?,NULL,?,?,?,?,?)",
-                (s["name"], 1 if (s.get("status") or "pending") == "done" else 0,
+                (s["name"], 1 if (s["status"] or "pending") == "done" else 0,
                  "pipeline", p["name"], s["id"], now))
             created += 1
         conn.commit()

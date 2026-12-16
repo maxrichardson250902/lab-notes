@@ -333,3 +333,28 @@ function _tmStyles() {
 
 // Register with core
 registerView('tm_calc', renderTmCalc);
+
+/* BEGIN (tm-dna-pick) */
+(function () {
+  if (typeof _tmPrimerSelected !== 'function') { if (window.console) console.warn('tm-dna-pick: not installed'); return; }
+  /* Tm Calculator: the forward and reverse primers are chosen with the shared DNA picker (window._dlPick) instead of a long drop-down. The drop-down stays in the page, hidden, so the rest of the calculator is unchanged;
+     choosing fills the sequence box as before (and locks it), and "clear" gives the box back for typing or pasting. */
+  function aug() {
+    if (typeof S === 'undefined' || S.view !== 'tm_calc') return;
+    ['fwd', 'rev'].forEach(function (d) {
+      var sel = document.getElementById('tm-' + d + '-sel'); if (!sel || sel.getAttribute('data-dl')) return; sel.setAttribute('data-dl', '1'); sel.style.display = 'none';
+      var row = document.createElement('div'); row.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap'; row.innerHTML = '<button type="button" class="dna-btn" style="padding:.35rem .7rem;border:1px solid #5b7a5e;border-radius:6px;background:#fff;color:#3d6b4f;cursor:pointer;font-size:.82rem">Choose from your DNA lists\u2026</button><span style="font-size:.85rem;color:#4a4139"></span><a href="#" style="font-size:.78rem;color:#8a7f72;display:none">clear</a>';
+      sel.parentNode.insertBefore(row, sel); var lab = row.children[1], clr = row.children[2];
+      row.children[0].onclick = function () {
+        if (typeof window._dlPick !== 'function') { toast('The DNA list is not available here', true); return; }
+        window._dlPick({ title: 'Choose the ' + (d === 'fwd' ? 'forward' : 'reverse') + ' primer', types: ['primer'], multi: false, okLabel: 'Use', onPick: function (items) {
+          var p = items[0]; if (!p) return; var v = String(p.id); if (!Array.prototype.some.call(sel.options, function (x) { return x.value === v; })) sel.add(new Option(p.name, v));
+          sel.value = v; lab.textContent = p.name; clr.style.display = ''; _tmPrimerSelected(d);
+        } });
+      };
+      clr.onclick = function (e) { e.preventDefault(); sel.value = ''; lab.textContent = ''; clr.style.display = 'none'; _tmPrimerSelected(d); };
+    });
+  }
+  var T = null; new MutationObserver(function () { clearTimeout(T); T = setTimeout(function () { try { aug(); } catch (e) { /* the drop-down shows */ } }, 40); }).observe(document.getElementById('content') || document.body, { childList: true, subtree: true });
+})();
+/* END (tm-dna-pick) */

@@ -1319,7 +1319,7 @@ function gelDrawOnCtx(ctx, w, h, opts) {
       // back to the old left-flush position if the pad is missing.
       ctx.font = smallFont + 'px "SF Mono", Monaco, Consolas, monospace';
       ctx.fillStyle = isSelected ? '#5b7a5e' : '#e8a735';
-      if (cr.left > 8) {
+      if (typeof gelOwnSizeLabels === 'function' && gelOwnSizeLabels()) { /* the size labels are laid out together after this (gel-sizes block), so close ones cannot overlap */ } else if (cr.left > 8) {
         ctx.textAlign = 'right';
         ctx.fillText(gelSizeLabel(String(m.size), unit), cr.left - 4, y - 3);
       } else {
@@ -1369,7 +1369,7 @@ function gelDrawOnCtx(ctx, w, h, opts) {
       }
       ctx.font = smallFont + 'px "SF Mono", Monaco, Consolas, monospace';
       ctx.fillStyle = isSelected ? '#5b7a5e' : '#4891a8';
-      if (padRightPx > 8) {
+      if (typeof gelOwnSizeLabels === 'function' && gelOwnSizeLabels()) { /* drawn by the gel-sizes block */ } else if (padRightPx > 8) {
         ctx.textAlign = 'left';
         ctx.fillText(String(m.size), cr.left + cr.w + 4, y - 3);
       } else {
@@ -3108,3 +3108,290 @@ function gelFitLayout() {
   gelSetLabelOrientation = function () { var r = o.apply(this, arguments); if (gelTextScale() > 1) gelFitLayout(); return r; };
 })();
 /* END (gel-text-size) */
+
+/* BEGIN (gel-sizes) */
+(function () {
+  if (typeof gelDrawOnCtx !== 'function' || typeof gelPadFor !== 'function' || typeof gelRenderLadderPanel !== 'function' || typeof gelInitCanvas !== 'function' || typeof gelContent !== 'function' || typeof gelTextScale !== 'function') { if (window.console) console.warn('gel-sizes: not installed, a gel annotation function is missing'); return; }
+  /* Gel Annotation: observed sizes, size labels that cannot overlap, and a picture that keeps its size as the text grows (gel-sizes).
+     1. OBSERVED SIZES. Each lane already had an "Observed size" box that nothing ever drew. The right-hand size marks can now come from it, as well as or instead of the Expected ones:
+        a "Right-hand sizes" switch (Expected / Observed / Both, saved with the gel in annotations.rightSizes; Expected = how every gel looked before), observed marks
+        (annotations.observedMarks, same shape as expectedMarks, purple) placed from the lanes' observed sizes by the ladder interpolation, or by clicking the gel (mode "Observed sizes").
+     2. NO OVERLAP. The ladder labels (left) and the expected / observed labels (right) used to be drawn at their own mark's height, so close bands overlapped as soon as the text got bigger.
+        They are now laid out together per column: each label keeps its order and moves the least that leaves a full line between neighbours, with a thin leader back to its tick when it has
+        moved. The side margins are widened if a label would not fit. (gelDrawOnCtx's own size-label drawing is switched off by gelOwnSizeLabels: two exact-text hooks in the original.)
+     3. THE PICTURE GROWS WITH THE TEXT. The canvas used to be capped to the screen width and 50 % of its height, so extra margin for bigger text shrank the picture. Now the canvas is sized so the
+        picture stays exactly as big as it is at 100 % text and the margins grow around it (the area scrolls if the whole is bigger than the screen). "Grow image" in the toolbar turns this off
+        (back to fit-to-screen). Nothing changes at 100 % text unless a label would otherwise be cut off. */
+  var FONT = '"SF Mono", Monaco, Consolas, monospace';
+  var C_LADDER = '#e8a735', C_EXP = '#4891a8', C_OBS = '#8e44ad', C_SEL = '#5b7a5e', GROW_KEY = 'lab_gel_grow';
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function say(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  function growOn() { try { return localStorage.getItem(GROW_KEY) !== '0'; } catch (e) { return true; } }
+  function ann() { if (!G.annotations) G.annotations = { ladderMarks: [] }; return G.annotations; }
+  function rightMode() { var m = G.annotations && G.annotations.rightSizes; return (m === 'observed' || m === 'both') ? m : 'expected'; }
+  function showExp() { return rightMode() !== 'observed'; }
+  function showObs() { return rightMode() !== 'expected'; }
+  var _scratch = null;
+  function scratch() { if (!_scratch) _scratch = document.createElement('canvas').getContext('2d'); return _scratch; }
+  window.gelOwnSizeLabels = function () { return true; };      // read by the two hooks in gelDrawOnCtx: the size labels are drawn by drawSizeLabels below
+
+  /* ---- label layout: keep the order, move each label as little as possible, leave a full line between neighbours ---- */
+  function spread(ys, gap, lo, hi) {
+    var n = ys.length; if (!n) return [];
+    var p = ys.map(function (y, k) { return y - k * gap; }), blocks = [];
+    for (var k = 0; k < n; k++) {                                    // pool adjacent violators: the least-squares way of making the sequence non-decreasing
+      blocks.push({ sum: p[k], cnt: 1, start: k });
+      while (blocks.length > 1) {
+        var b = blocks[blocks.length - 1], a = blocks[blocks.length - 2];
+        if (a.sum / a.cnt <= b.sum / b.cnt) break;
+        blocks.pop(); blocks.pop(); blocks.push({ sum: a.sum + b.sum, cnt: a.cnt + b.cnt, start: a.start });
+      }
+    }
+    var out = new Array(n);
+    blocks.forEach(function (b) { var m = b.sum / b.cnt; for (var i = b.start; i < b.start + b.cnt; i++) out[i] = m + i * gap; });
+    var over = out[n - 1] - hi; if (over > 0) out = out.map(function (v) { return v - over; });
+    var under = lo - out[0]; if (under > 0) out = out.map(function (v) { return v + under; });
+    if (out[n - 1] > hi + 0.5 && n > 1) { var g2 = Math.max(0, (hi - lo) / (n - 1)); out = ys.map(function (v, k) { return lo + k * g2; }); }      // cannot fit with full gaps even after moving: share the room (they touch, but stay on the canvas)
+    return out;
+  }
+  function columns(ctx, w, h) {
+    var cr = gelContent(w, h), ts = gelTextScale(), sf = Math.max(10, Math.min(14, cr.w / 50)) * ts;      // the same font the lane / size labels have always had
+    ctx.font = sf + 'px ' + FONT;
+    var A = G.annotations || {}, unit = gelSizeUnit(gelActiveLadder());
+    var gap = sf * 1.2 + 1, off = 3 + sf * 0.35, lo = cr.top + sf * 0.6 + 2, hi = h - sf * 0.6 - 2, L = [], R = [];      // the columns start at the top of the picture: above it are the lane labels
+    (A.ladderMarks || []).forEach(function (m, i) { var dn = gelViewNYtoDispN(m.y); if (dn === null) return; L.push({ y: cr.top + dn * cr.h, text: gelSizeLabel(String(m.size), unit), color: G.markReplaceIdx === i ? C_SEL : C_LADDER }); });
+    if (showExp()) (A.expectedMarks || []).forEach(function (m, i) { var dn = gelViewNYtoDispN(m.y); if (dn === null) return; R.push({ y: cr.top + dn * cr.h, text: String(m.size), color: G.expectedReplaceIdx === i ? C_SEL : C_EXP }); });
+    if (showObs()) (A.observedMarks || []).forEach(function (m, i) { var dn = gelViewNYtoDispN(m.y); if (dn === null) return; R.push({ y: cr.top + dn * cr.h, text: String(m.size), color: G.observedReplaceIdx === i ? C_SEL : C_OBS }); });
+    [L, R].forEach(function (col) {
+      col.sort(function (a, b) { return a.y - b.y; });
+      var want = col.map(function (it) { return it.y - off; }), out = spread(want, gap, lo, hi);
+      col.forEach(function (it, k) { it.want = want[k]; it.ly = out[k]; it.w = ctx.measureText(it.text).width; });
+    });
+    return { cr: cr, sf: sf, L: L, R: R, gap: gap, off: off };
+  }
+  function leader(ctx, x0, y0, x1, y1, color) { ctx.save(); ctx.globalAlpha = 0.7; ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.setLineDash([]); ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke(); ctx.restore(); }
+  function drawSizeLabels(ctx, w, h) {
+    var c = columns(ctx, w, h), cr = c.cr, padL = cr.left > 8, padR = (w - (cr.left + cr.w)) > 8, right = cr.left + cr.w;
+    ctx.save(); ctx.font = c.sf + 'px ' + FONT; ctx.textBaseline = 'middle';
+    c.L.forEach(function (it) {
+      ctx.fillStyle = it.color; ctx.textAlign = padL ? 'right' : 'left';
+      if (padL && Math.abs(it.ly - it.want) > 1.5) leader(ctx, cr.left, it.y, cr.left - 6, it.ly, it.color);
+      ctx.fillText(it.text, padL ? cr.left - 8 : 4, it.ly);
+    });
+    c.R.forEach(function (it) {
+      ctx.fillStyle = it.color; ctx.textAlign = padR ? 'left' : 'right';
+      if (padR && Math.abs(it.ly - it.want) > 1.5) leader(ctx, right, it.y, right + 6, it.ly, it.color);
+      ctx.fillText(it.text, padR ? right + 8 : right - 4, it.ly);
+    });
+    ctx.restore();
+  }
+  function drawObservedTicks(ctx, w, h) {                       // the expected marks' own ticks are drawn by gelDrawOnCtx; these are the observed ones
+    if (!showObs()) return; var cr = gelContent(w, h);
+    ((G.annotations && G.annotations.observedMarks) || []).forEach(function (m, i) {
+      var dn = gelViewNYtoDispN(m.y); if (dn === null) return; var y = cr.top + dn * cr.h, sel = G.observedReplaceIdx === i;
+      if (!(G.showGuides !== false || sel)) return;
+      ctx.save(); ctx.strokeStyle = sel ? C_SEL : 'rgba(142,68,173,0.75)'; ctx.lineWidth = sel ? 2 : 1; ctx.beginPath();
+      if (G.showGuides === false) { ctx.setLineDash([]); ctx.moveTo(cr.left + cr.w, y); ctx.lineTo(cr.left + cr.w - Math.min(24, cr.w * 0.05), y); }
+      else { ctx.setLineDash(sel ? [] : [2, 4]); ctx.moveTo(cr.left, y); ctx.lineTo(cr.left + cr.w, y); }
+      ctx.stroke(); ctx.restore();
+    });
+  }
+  var oDraw = gelDrawOnCtx;
+  gelDrawOnCtx = function (ctx, w, h, opts) {
+    var A = G.annotations, saved = null, r;
+    if (A && !showExp()) { saved = A.expectedMarks; A.expectedMarks = []; }          // Observed only: the expected ticks stay hidden too
+    try { r = oDraw.apply(this, arguments); } finally { if (saved !== null) A.expectedMarks = saved; }
+    try { drawObservedTicks(ctx, w, h); drawSizeLabels(ctx, w, h); } catch (e) { if (window.console) console.warn('gel-sizes:', e && e.message ? e.message : e); }
+    return r;
+  };
+  window.gelSizeLayoutDebug = function () {                       // what the layout did on the real overlay canvas (used by the tests)
+    var c = document.getElementById('gelCanvas'); if (!c) return null; var r = columns(c.getContext('2d'), c.width, c.height);
+    var pick = function (it) { return { text: it.text, y: it.y, ly: it.ly, want: it.want, w: it.w }; };
+    return { sf: r.sf, gap: r.gap, h: c.height, w: c.width, left: r.cr.left, contentW: r.cr.w, L: r.L.map(pick), R: r.R.map(pick) };
+  };
+
+  /* ---- the margins: wide enough for the labels, and the picture keeps its size as they grow ---- */
+  var oTS = gelTextScale;
+  gelTextScale = function () { return G._forceTs1 ? 1 : oTS.apply(this, arguments); };
+  var oPadFor = gelPadFor;
+  function baseline(viewW, viewH) {                                // the layout the app had at 100 % text: what the picture's size is measured against
+    var ts = G._forceTs1, bt = G._boostTop; G._forceTs1 = true; G._boostTop = 0;
+    try { return oPadFor(viewW, viewH); } finally { G._forceTs1 = ts; G._boostTop = bt; }
+  }
+  function k0For(viewW, viewH) {                                   // display pixels per image pixel at 100 % text (what the CSS caps gave: the screen width, half the screen height, never above 1)
+    var bg = document.getElementById('gelBgCanvas'); if (!bg) return null;
+    var sc = bg.closest('.gel-canvas-scroll') || bg.parentElement, availW = sc ? sc.clientWidth - 32 : 0; if (!(availW > 50)) return null;
+    var b = baseline(viewW, viewH), k = Math.min(1, availW / b.canvasW, (window.innerHeight * 0.5) / b.canvasH);
+    return k > 0 ? k : null;
+  }
+  function currentKd(viewW, viewH) {
+    var k0 = growOn() ? k0For(viewW, viewH) : null; if (k0) return k0;
+    var bg = document.getElementById('gelBgCanvas'); return (bg && bg.width && bg.clientWidth) ? bg.clientWidth / bg.width : 1;
+  }
+  function needs(pad, kd) {                                        // the room the size labels need, in image pixels: width on each side, and below the picture for a tall column
+    var viewW = pad.viewW, ts = gelTextScale(), sf = Math.max(10, Math.min(14, viewW * kd / 50)) * ts, c = scratch(); c.font = sf + 'px ' + FONT;
+    var A = G.annotations || {}, unit = gelSizeUnit(gelActiveLadder()), L = 0, R = 0, below = 0, gap = sf * 1.2 + 1, off = 3 + sf * 0.35, hDisp = (pad.viewH + pad.padT + pad.padB) * kd;
+    var cols = [[], []];
+    (A.ladderMarks || []).forEach(function (m) { L = Math.max(L, c.measureText(gelSizeLabel(String(m.size), unit)).width); var dn = gelViewNYtoDispN(m.y); if (dn !== null) cols[0].push((pad.padT + dn * pad.viewH) * kd - off); });
+    if (showExp()) (A.expectedMarks || []).forEach(function (m) { R = Math.max(R, c.measureText(String(m.size)).width); var dn = gelViewNYtoDispN(m.y); if (dn !== null) cols[1].push((pad.padT + dn * pad.viewH) * kd - off); });
+    if (showObs()) (A.observedMarks || []).forEach(function (m) { R = Math.max(R, c.measureText(String(m.size)).width); var dn = gelViewNYtoDispN(m.y); if (dn !== null) cols[1].push((pad.padT + dn * pad.viewH) * kd - off); });
+    cols.forEach(function (ys) {
+      if (ys.length < 2) return; ys.sort(function (a, b) { return a - b; });
+      var out = spread(ys, gap, -1e9, 1e9), m = sf * 0.6 + 2;                                    // where the labels would end up if nothing stopped them
+      var shift = Math.max(0, pad.padT * kd + m - out[0]), req = out[out.length - 1] + shift + m;   // a cluster spreads both ways: what would run above the picture pushes the whole column down
+      if (req > hDisp) below = Math.max(below, req - hDisp);
+    });
+    return { L: L ? (L + 14) / kd : 0, R: R ? (R + 14) / kd : 0, B: below / kd };
+  }
+  function rebuild(pad, padL, padR, padB, padT) {
+    if (padT === undefined) padT = pad.padT;
+    var totalW = pad.viewW + padL + padR, totalH = pad.viewH + padT + padB;
+    return { padL: padL, padR: padR, padT: padT, padB: padB, viewW: pad.viewW, viewH: pad.viewH, canvasW: totalW, canvasH: totalH, fLeft: padL / totalW, fRight: padR / totalW, fTop: padT / totalH, fBottom: padB / totalH };
+  }
+  var MAXDIM = 10000;                                              // a canvas this big is already unusual; browsers refuse far less than 32767 (Firefox: "Canvas is already in error state")
+  function clampPad(pad) {
+    if (pad.canvasW <= MAXDIM && pad.canvasH <= MAXDIM) return pad;
+    var padL = pad.padL, padR = pad.padR, padT = pad.padT, padB = pad.padB, xw = padL + padR, aw = Math.max(0, MAXDIM - pad.viewW), xh = padT + padB, ah = Math.max(0, MAXDIM - pad.viewH), f;
+    if (xw > aw) { f = xw ? aw / xw : 0; padL = Math.floor(padL * f); padR = Math.floor(padR * f); }
+    if (xh > ah) { f = xh ? ah / xh : 0; padT = Math.floor(padT * f); padB = Math.floor(padB * f); }
+    return rebuild(pad, padL, padR, padB, padT);
+  }
+  function applyGrow(pad, viewW, viewH) {
+    var bg = document.getElementById('gelBgCanvas'); if (!bg) return;
+    var k0 = growOn() ? k0For(viewW, viewH) : null, b = k0 ? baseline(viewW, viewH) : null;
+    if (k0 && (pad.canvasW > b.canvasW + 0.5 || pad.canvasH > b.canvasH + 0.5)) {
+      bg.style.maxWidth = 'none'; bg.style.maxHeight = 'none'; bg.style.width = Math.round(pad.canvasW * k0) + 'px'; bg.style.height = Math.round(pad.canvasH * k0) + 'px'; G._grown = true;
+    } else if (G._grown || bg.style.width) { bg.style.maxWidth = ''; bg.style.maxHeight = ''; bg.style.width = ''; bg.style.height = ''; G._grown = false; }
+  }
+  gelPadFor = function (viewW, viewH) {
+    var pad = oPadFor.apply(this, arguments);
+    if (G._forceTs1) return pad;
+    var sc0 = document.querySelector('.gel-canvas-scroll');
+    if (sc0 && sc0.clientWidth - 32 < 160) return clampPad(baseline(viewW, viewH));       // the page gave the canvas almost no room (a very narrow screen): no text-size margins there. They are worked out from the DISPLAYED size, so they would feed on themselves until the canvas exceeded what the browser allows
+    try {
+      var kd = currentKd(viewW, viewH), nd = needs(pad, kd), padL = pad.padL, padR = pad.padR, padB = pad.padB;
+      if (padL > 0 && nd.L > padL) padL = Math.ceil(nd.L);                // only where there is a margin at all (the Layout panel can set it to 0)
+      if (padR > 0 && nd.R > padR) padR = Math.ceil(nd.R);
+      if (growOn() && k0For(viewW, viewH) && nd.B > 0) padB = pad.padB + Math.ceil(nd.B);      // a tall column of labels: the canvas gets taller (only when it may grow: otherwise they share the room)
+      if (padL !== pad.padL || padR !== pad.padR || padB !== pad.padB) pad = rebuild(pad, padL, padR, padB);
+      pad = clampPad(pad);
+      applyGrow(pad, viewW, viewH);
+    } catch (e) { if (window.console) console.warn('gel-sizes:', e && e.message ? e.message : e); }
+    return pad;
+  };
+  var oFit = (typeof gelFitLayout === 'function') ? gelFitLayout : null;
+  function relayout() { try { if (oFit) gelFitLayout(); else gelReflowCanvases(); } catch (e) { try { gelReflowCanvases(); } catch (x) { /* drawn at the next paint */ } } }
+
+  /* ---- toolbar: Grow image ---- */
+  if (typeof gelTextSizeHtml === 'function') {
+    var oTSH = gelTextSizeHtml;
+    gelTextSizeHtml = function () {
+      return oTSH.apply(this, arguments) + '<label class="gel-btn-sm" style="display:flex;align-items:center;gap:4px;cursor:pointer;user-select:none" title="When the text is bigger the margins grow around the picture, which keeps its size (scroll if it is bigger than the screen). Untick to shrink the whole thing to fit the screen instead."><input type="checkbox" id="gel-grow-cb" ' + (growOn() ? 'checked' : '') + ' onchange="gelSetGrow(this.checked)"> Grow image</label>';
+    };
+  }
+  window.gelSetGrow = function (on) { try { localStorage.setItem(GROW_KEY, on ? '1' : '0'); } catch (e) { /* this visit only */ } relayout(); };
+
+  /* ---- observed marks ---- */
+  function parseSize(text) {
+    var m = /(\d+(?:\.\d+)?)\s*(kbp|kb|kda|kd|bp|da)?/i.exec(String(text || '')); if (!m) return null;
+    var n = parseFloat(m[1]), u = (m[2] || '').toLowerCase();
+    if ((u === 'kb' || u === 'kbp') && gelSizeUnit(gelActiveLadder()) === 'bp') n *= 1000;      // "5.2 kb" is 5200 bp (the ladder's sizes are in bp)
+    return n > 0 ? n : null;
+  }
+  window.gelUniqueObservedSizes = function () {
+    var seen = {}, out = [];
+    (G.lanes || []).forEach(function (l) { if (l.is_ladder) return; var s = String(l.observed_size || '').trim(); if (s && !seen[s]) { seen[s] = true; out.push(s); } });
+    return out;
+  };
+  function afterChange() {
+    var A = ann();
+    if (rightMode() === 'expected') { A.rightSizes = (A.expectedMarks && A.expectedMarks.length) ? 'both' : 'observed'; say('Observed sizes are now shown on the right (Right-hand sizes: ' + (A.rightSizes === 'both' ? 'Both' : 'Observed') + ')'); }
+    G.dirty = true; relayout(); gelRenderLadderPanel(); gelDrawOverlay();
+  }
+  function addObs(text, quiet) {
+    var A = ann(); if (!A.observedMarks) A.observedMarks = [];
+    if (A.observedMarks.some(function (m) { return m.size === text; })) { if (!quiet) say('"' + text + '" is already placed'); return 0; }
+    var n = parseSize(text), y = n === null ? null : gelInterpolateY(String(n));
+    if (y === null) return -1;
+    A.observedMarks.push({ y: y, size: text }); A.observedMarks.sort(function (a, b) { return a.y - b.y; }); return 1;
+  }
+  window.gelAddObservedFromLaneIdx = function (i) {
+    var s = window.gelUniqueObservedSizes()[i]; if (s === undefined) return;
+    var r = addObs(s, false);
+    if (r === -1) { G.mode = 'observed'; G._pendingObservedSize = s; say('Place at least 2 ladder marks first (and use a size like 5200 bp), or click the gel to drop "' + s + '"'); gelRenderLadderPanel(); return; }
+    if (r === 1) afterChange();
+  };
+  window.gelAutoAddAllObserved = function () {
+    var sizes = window.gelUniqueObservedSizes(); if (!sizes.length) { say('No observed sizes on any lane yet'); return; }
+    var added = 0, failed = 0; sizes.forEach(function (s) { var r = addObs(s, true); if (r === 1) added++; else if (r === -1) failed++; });
+    if (added) { afterChange(); say('Added ' + added + ' observed mark' + (added === 1 ? '' : 's') + (failed ? ' (' + failed + ' skipped: need 2+ ladder marks and a size like 5200 bp)' : '')); }
+    else say(failed ? 'Need at least 2 placed ladder marks (and sizes like 5200 bp or 5.2 kb) to place the marks' : 'All lane sizes already placed', !!failed);
+  };
+  window.gelRemoveObservedMark = function (i) { var A = ann(); if (!A.observedMarks) return; A.observedMarks.splice(i, 1); G.observedReplaceIdx = null; G.dirty = true; relayout(); gelRenderLadderPanel(); gelDrawOverlay(); };
+  window.gelClearObservedMarks = function () { if (!confirm('Clear all observed-size marks?')) return; ann().observedMarks = []; G.observedReplaceIdx = null; G.dirty = true; relayout(); gelRenderLadderPanel(); gelDrawOverlay(); };
+  window.gelSelectObservedForReplace = function (i) { G.observedReplaceIdx = (G.observedReplaceIdx === i) ? null : i; if (G.observedReplaceIdx !== null) G.mode = 'observed'; gelRenderLadderPanel(); gelDrawOverlay(); };
+  window.gelCancelObservedReplace = function () { G.observedReplaceIdx = null; gelRenderLadderPanel(); gelDrawOverlay(); };
+  window.gelSetRightSizes = function (v) { ann().rightSizes = (v === 'observed' || v === 'both') ? v : 'expected'; G.dirty = true; relayout(); gelRenderLadderPanel(); gelDrawOverlay(); };
+  function observedClick(e, canvas) {
+    var pt = gelClientToNorm(e.clientX, e.clientY, canvas); if (pt.nx < 0 || pt.nx > 1 || pt.ny < 0 || pt.ny > 1) return;
+    var A = ann(); if (!A.observedMarks) A.observedMarks = [];
+    var y = gelDispNtoViewNY(gelClamp(pt.ny, 0, 1));
+    if (G.observedReplaceIdx !== null && G.observedReplaceIdx !== undefined && A.observedMarks[G.observedReplaceIdx]) { A.observedMarks[G.observedReplaceIdx].y = y; G.observedReplaceIdx = null; }
+    else if (G._pendingObservedSize) { A.observedMarks.push({ y: y, size: G._pendingObservedSize }); G._pendingObservedSize = null; }
+    else { var s = prompt('Observed size at this position (e.g. "~5200 bp" or "70 kDa"):'); if (s === null) return; s = String(s).trim(); if (!s) return; A.observedMarks.push({ y: y, size: s }); }
+    A.observedMarks.sort(function (a, b) { return a.y - b.y; }); afterChange();
+  }
+  var oInit = gelInitCanvas;
+  gelInitCanvas = function () {
+    var r = oInit.apply(this, arguments);
+    try {
+      var c = document.getElementById('gelCanvas'), img = document.getElementById('gelImg');
+      if (c) { var prev = c.onmousedown; c.onmousedown = function (e) { if (G.mode === 'observed' && e.button === 0 && !G.straightenMode && !G.cropMode) { observedClick(e, c); return; } return prev ? prev.call(this, e) : undefined; }; }
+      var later = function () { setTimeout(relayout, 30); };            // the first paint happens before the canvas has a size: lay out again once it has
+      if (img) { if (img.complete && img.naturalWidth) later(); else img.addEventListener('load', later, { once: true }); }
+    } catch (e) { if (window.console) console.warn('gel-sizes:', e && e.message ? e.message : e); }
+    return r;
+  };
+
+  /* ---- the panel: Right-hand sizes + Observed sizes ---- */
+  function panelHtml() {
+    var A = G.annotations || {}, marks = A.observedMarks || [], sizes = window.gelUniqueObservedSizes(), mode = rightMode(), canInterp = (A.ladderMarks || []).length >= 2;
+    var btn = function (v, label) { var on = mode === v; return '<button class="gel-btn-sm" onclick="gelSetRightSizes(\'' + v + '\')" style="' + (on ? 'background:#5b7a5e;color:#fff' : '') + '">' + label + '</button>'; };
+    var h = '<div id="gel-obs-panel" style="margin-top:10px;padding-top:8px;border-top:1px solid #ece7dd">';
+    h += '<div class="gel-sc" style="margin-bottom:6px">Right-hand sizes</div>';
+    h += '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px"><span style="font-size:.74rem;color:#8a7f72">Show</span>' + btn('expected', 'Expected') + btn('observed', 'Observed') + btn('both', 'Both') + '</div>';
+    h += '<div style="font-size:.7rem;color:#a89e91;margin-bottom:8px">Expected = the teal marks above; Observed = the purple marks below, from each lane\u2019s Observed size box (or placed by hand). Labels are kept apart automatically.</div>';
+    h += '<div class="gel-sc" style="margin-bottom:6px;color:#8e44ad">Observed sizes</div>';
+    if (marks.length) {
+      h += '<div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:4px;align-items:center">';
+      marks.forEach(function (m, i) { var re = G.observedReplaceIdx === i; h += '<span class="gel-tag" style="background:' + (re ? '#5b7a5e' : '#efe4f5') + ';color:' + (re ? '#fff' : '#5e2d79') + ';cursor:pointer" onclick="gelSelectObservedForReplace(' + i + ')" title="Click then click on the gel to re-place">' + E(m.size) + ' <span onclick="event.stopPropagation();gelRemoveObservedMark(' + i + ')" style="cursor:pointer;margin-left:2px" title="Remove">&times;</span></span>'; });
+      h += '</div><div style="font-size:.7rem;color:#a89e91;margin-bottom:6px">Click a mark to re-place \u00b7 \u00d7 to remove</div>';
+      if (G.observedReplaceIdx !== null && G.observedReplaceIdx !== undefined) h += '<div style="font-size:.75rem;color:#5b7a5e;margin-bottom:6px">Click on the gel to re-place the selected mark. <a onclick="gelCancelObservedReplace()" style="cursor:pointer;text-decoration:underline">Cancel</a></div>';
+      h += '<button class="gel-btn-sm gel-btn-danger" onclick="gelClearObservedMarks()" style="font-size:.75rem;margin-bottom:8px">Clear all</button>';
+    }
+    if (sizes.length) {
+      var placed = {}; marks.forEach(function (m) { placed[m.size] = true; });
+      h += '<div style="font-size:.72rem;color:#8a7f72;margin:6px 0 4px 0">From lanes (Observed size box):</div><div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px;align-items:center">';
+      sizes.forEach(function (s, i) { h += placed[s] ? '<span class="gel-tag" style="background:#eee6d8;color:#a89e91;cursor:default" title="Already placed">\u2713 ' + E(s) + '</span>' : '<span class="gel-tag" style="background:#f6f0f9;color:#8e44ad;cursor:pointer;border:1px dashed #cfb3de" onclick="gelAddObservedFromLaneIdx(' + i + ')" title="Click to place using the ladder">' + E(s) + '</span>'; });
+      h += '</div><div style="display:flex;gap:6px;align-items:center;margin-bottom:8px"><button class="gel-btn-sm" onclick="gelAutoAddAllObserved()" ' + (canInterp ? '' : 'disabled style="opacity:0.5;cursor:not-allowed" ') + 'title="' + (canInterp ? 'Place every observed size using the ladder' : 'Need at least 2 ladder marks placed') + '">\u21b3 Auto-add all from lanes</button>' + (canInterp ? '' : '<span style="font-size:.7rem;color:#c25a4a">(need \u2265 2 ladder marks)</span>') + '</div>';
+    } else if (!marks.length) {
+      h += '<div style="font-size:.75rem;color:#8a7f72;margin-bottom:6px">Type a size in a lane\u2019s <b>Observed size</b> box (e.g. 5200 bp or 5.2 kb) and it appears here to place.</div>';
+    }
+    h += '<button class="gel-btn-sm" onclick="gelSetMode(\'observed\')" style="' + (G.mode === 'observed' ? 'background:#8e44ad;color:#fff' : '') + '" title="Click in the gel to add an observed-size marker on the right">Observed sizes: click the gel</button>';
+    if (G.mode === 'observed' && !G._pendingObservedSize) h += '<div style="color:#8a7f72;font-size:.75rem;margin-top:6px">Click on the gel to add an observed mark; you\u2019ll be asked for its size.</div>';
+    if (G._pendingObservedSize) h += '<div style="color:#8e44ad;font-size:.75rem;margin-top:6px">Click on the gel to place <b>' + E(G._pendingObservedSize) + '</b>.</div>';
+    return h + '</div>';
+  }
+  var oPanel = gelRenderLadderPanel;
+  gelRenderLadderPanel = function () {
+    var r = oPanel.apply(this, arguments), el = document.getElementById('gelLadderPanel');
+    try { if (el && el.firstChild) el.insertAdjacentHTML('beforeend', panelHtml()); } catch (e) { if (window.console) console.warn('gel-sizes:', e && e.message ? e.message : e); }
+    return r;
+  };
+  (function css() {
+    if (document.getElementById('gel-sizes-css')) return; var st = document.createElement('style'); st.id = 'gel-sizes-css';
+    st.textContent = 'div.gel-canvas-area{justify-content:center;justify-content:safe center;align-items:center;align-items:safe center}div.gel-canvas-area>div.gel-canvas-scroll{justify-content:center;justify-content:safe center;align-items:center;align-items:safe center}@media (max-width:640px){#gel-grow-cb{min-width:20px;min-height:20px}}';
+    document.head.appendChild(st);
+  })();
+})();
+/* END (gel-sizes) */

@@ -2897,6 +2897,7 @@ function _dnaLinkifyElement(el) {
       var pt = p.tagName.toLowerCase();
       if (pt === 'script' || pt === 'style' || pt === 'textarea' || pt === 'input' || pt === 'code') return NodeFilter.FILTER_REJECT;
       if (p.classList && p.classList.contains('dna-link')) return NodeFilter.FILTER_REJECT;
+      if (p.closest && p.closest('svg')) return NodeFilter.FILTER_REJECT;     /* an HTML link inside SVG text is not drawn: it made map labels (SeqViz) that match a DNA name disappear */
       return NodeFilter.FILTER_ACCEPT;
     }
   }, false);
@@ -3038,6 +3039,7 @@ function _dnaShowPopover(linkEl) {
       var cloningType = type === 'kit_part' ? 'kitpart' : type;
       html += '<a href="#" onclick="_dnaGoCloning(\x27' + cloningType + '\x27,' + item.id + ');_dnaClosePopover();return false;">View in Cloning \u2192</a>';
     }
+    if (type !== 'primer' && (item.gb_file || ((type === 'gblock' || type === 'part') && item.sequence))) html += '<a href="#" onclick="_dnaGoSanger(\x27' + (type === 'kit_part' ? 'kitpart' : type) + '\x27,' + item.id + ');return false;">Sanger \u2192</a>';
     html += '</div>';
   }
 
@@ -4076,7 +4078,7 @@ registerView('import_data', renderDnaManager, {wide:true});
     listEl.addEventListener('click', onListClick);
     help.addEventListener('mousedown', function (e) { if (e.target === help) closeHelp(); });
     dragSetup(); paintTab();
-    if (typeof ResizeObserver === 'function') { var t; new ResizeObserver(function () { if (!ST.open || narrow()) return; clearTimeout(t); t = setTimeout(function () { var r = panel.getBoundingClientRect(); cfg.w = Math.round(r.width); cfg.h = Math.round(r.height); save(); }, 300); }).observe(panel); }
+    if (typeof ResizeObserver === 'function') { var t; new ResizeObserver(function () { if (!ST.open || narrow() || window.__pfDocked) return; clearTimeout(t); t = setTimeout(function () { var r = panel.getBoundingClientRect(); cfg.w = Math.round(r.width); cfg.h = Math.round(r.height); save(); }, 300); }).observe(panel); }
   }
   function narrow() { return window.matchMedia && window.matchMedia('(max-width:640px)').matches; }
   function paintTab() { if (tab) { tab.style.display = cfg.tabHidden ? 'none' : ''; tab.classList.toggle('on', ST.open); tab.title = 'Primer list (' + scLabel('primers', 'Alt + P') + ')'; } }
@@ -4134,7 +4136,7 @@ registerView('import_data', renderDnaManager, {wide:true});
     listEl.innerHTML = items.map(function (p, i) {
       var seq = clean(p.sequence), meta = [seq ? seq.length + ' nt' : 'no sequence'];
       if (p.project) meta.push(E(p.project)); if (p.box_number && p.box_number !== 'None') meta.push('box ' + E(p.box_number)); if (p.use && p.use !== 'None') meta.push(E(p.use));
-      return '<div class="pf-row' + (i === ST.sel ? ' sel' : '') + '" role="option" data-i="' + i + '"><div class="pf-r1"><span class="pf-name">' + E(p.name) + '</span><span class="pf-meta">' + meta.join(' \u00B7 ') + '</span></div>' +
+      return '<div class="pf-row' + (i === ST.sel ? ' sel' : '') + '" role="option" data-i="' + i + '" data-id="' + (p.id == null ? '' : p.id) + '"><div class="pf-r1"><span class="pf-name">' + E(p.name) + '</span><span class="pf-meta">' + meta.join(' \u00B7 ') + '</span></div>' +
         (seq ? '<div class="pf-seq">' + E(seq) + '</div>' : '') +
         '<div class="pf-btns"><button type="button" class="pf-b" data-act="seq"' + (seq ? '' : ' disabled') + '>Copy sequence</button><button type="button" class="pf-b" data-act="both"' + (seq ? '' : ' disabled') + '>Copy name + sequence</button><button type="button" class="pf-b" data-act="open">\u2197 DNA manager</button></div></div>';
     }).join('');
@@ -4955,3 +4957,730 @@ registerView('import_data', renderDnaManager, {wide:true});
   };
 })();
 /* END (dna-tm) */
+
+/* BEGIN (dna-pairs) */
+(function () {
+  if (typeof _dna === 'undefined' || typeof api !== 'function' || typeof _dnaBulkBar !== 'function' || typeof _dnaSelCount !== 'function' || typeof _dnaRefresh !== 'function' || typeof _dnaSetTab !== 'function') { if (window.console) console.warn('dna-pairs: not installed, a DNA manager function is missing'); return; }
+  /* DNA manager: primer PAIRS and TEST COMPLEXITY (dna-pairs).
+     PAIRS: a Pairs tab (added to the tab bar by watching the page, like Pending) lists pairs of primers that amplify a region of ONE plasmid: region size, product size
+     (with tails), each primer's Tm on the polymerase you choose, the Tm difference and the annealing temperature. "Make pair" appears in the options bar on the Primers tab
+     when exactly two primers are ticked; it lists the plasmids both primers bind (forward / reverse is worked out from where they bind). A primer can be in several pairs.
+     "Load into Cloning" opens the plasmid with both primers in the iPCR panel, as a piece in Gibson Simulate, and on the map (the pairs-cloning block in cloning.js).
+     TEST COMPLEXITY: in the options bar of Primers, gBlocks and Parts (and on each pair): hairpin / self-dimer / forward x reverse dimer for primers, a synthesis screen
+     (GC, runs, repeats, hairpins) for gBlocks and parts. Read-only. Pair edits go to the DNA edit log and can be undone from the floating Undo. */
+  var KEY = 'lab_tm_poly';
+  var P = { items: null, loading: false, q: '', plasmid: '', poly: 'q5', polys: [{ id: 'q5', name: 'Q5 High-Fidelity' }], editing: null, msg: '' };
+  try { P.poly = localStorage.getItem(KEY) || 'q5'; } catch (e) { /* q5 */ }
+  var LV = { ok: ['#5b7a5e', 'ok'], info: ['#8a7f72', 'note'], watch: ['#b9770e', 'watch'], problem: ['#c0392b', 'problem'] };
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function N(n) { return n == null ? '' : Number(n).toLocaleString(); }
+  function errText(e) { var m = (e && e.message) ? e.message : String(e); try { var j = JSON.parse(m); if (j && j.detail) return typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch (x) { /* plain text */ } return m; }
+  function say(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  function polyName() { var p = P.polys.filter(function (x) { return x.id === P.poly; })[0]; return p ? p.name : P.poly; }
+  function stamp() { var d = new Date(), z = function (n) { return String(n).padStart(2, '0'); }; return { date: d.getFullYear() + '-' + z(d.getMonth() + 1) + '-' + z(d.getDate()), time: z(d.getHours()) + ':' + z(d.getMinutes()) }; }
+  function logLines(lines) { var t = stamp(); api('POST', '/api/dna-log/edit', { date: t.date, time: t.time, lines: lines }).catch(function () { /* the log is optional */ }); }
+  function undo(label, fn) { if (window._dnaUndo) window._dnaUndo.push(label, async function () { await fn(); logLines(['Undone: ' + label]); }); }
+  api('GET', '/api/tm/polymerases').then(function (r) { if (r && r.items && r.items.length) { P.polys = r.items.map(function (p) { return { id: p.id, name: p.name }; }); } }, function () { /* the Q5 default */ });
+
+  function styles() {
+    if (document.getElementById('dpr-styles')) return;
+    var st = document.createElement('style'); st.id = 'dpr-styles';
+    st.textContent = '.dpr-card{border:1px solid #e5dfd4;border-radius:6px;background:#fff;padding:.55rem .7rem;margin-bottom:.45rem}.dpr-card.dpr-bad{border-color:#e8b4b0;background:#fdf7f6}' +
+      '.dpr-head{display:flex;align-items:baseline;gap:.5rem;flex-wrap:wrap}.dpr-name{font-weight:600;color:#3d352c;overflow-wrap:anywhere}.dpr-dim{font-size:.74rem;color:#8a7f72}' +
+      '.dpr-prim{font-size:.76rem;color:#4a4139;margin:.3rem 0;line-height:1.55;overflow-wrap:anywhere}.dpr-chips{display:flex;flex-wrap:wrap;gap:.35rem;margin:.3rem 0}' +
+      '.dpr-chip{border:1px solid #e5dfd4;border-radius:5px;padding:.2rem .5rem;background:#faf8f4;font-size:.74rem;color:#4a4139;line-height:1.35}.dpr-chip b{font-size:.86rem;color:#2f2a24}.dpr-chip small{display:block;font-size:.64rem;letter-spacing:.06em;text-transform:uppercase;color:#8a7f72;font-weight:600}' +
+      '.dpr-chip.dpr-amber{border-color:#e8c27a;background:#fdf5e6}.dpr-warn{font-size:.74rem;color:#8a6d3b;margin:.15rem 0}.dpr-err{font-size:.76rem;color:#a52a1f;margin:.2rem 0}' +
+      '.dpr-btn{padding:.25rem .6rem;font-size:.72rem;border-radius:4px;cursor:pointer;background:#fff;font-family:inherit;border:1px solid #d5cec0;color:#4a4139}.dpr-btn:disabled{opacity:.45;cursor:default}.dpr-row{display:flex;gap:.35rem;flex-wrap:wrap;align-items:center;margin-top:.35rem}' +
+      '.dpr-in{padding:.28rem .4rem;border:1px solid #d5cec0;border-radius:3px;font-size:.78rem;box-sizing:border-box;min-width:0;font-family:inherit;background:#fff}.dpr-lab{font-size:.64rem;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;font-weight:600;margin:.4rem 0 .15rem}' +
+      '.dpr-edit{margin-top:.4rem;padding:.55rem .65rem;background:#faf8f4;border:1px solid #e5dfd4;border-radius:5px}.dpr-edit .dpr-in{width:100%}' +
+      '#dpr-modal{position:fixed;inset:0;z-index:7200;background:rgba(40,34,26,.45);display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:4vh .6rem}' +
+      '#dpr-box{background:#fffdf9;border:1px solid #d5cec0;border-radius:8px;max-width:780px;width:100%;padding:.9rem 1rem;box-shadow:0 8px 30px rgba(0,0,0,.25);box-sizing:border-box}' +
+      '.dpr-badge{display:inline-block;border-radius:10px;padding:.02rem .5rem;font-size:.68rem;font-weight:700;color:#fff;letter-spacing:.03em}.dpr-pre{margin:.2rem 0;padding:.4rem .5rem;background:#faf8f4;border:1px solid #e8e2d8;border-radius:4px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.7rem;line-height:1.3;overflow-x:auto;white-space:pre}' +
+      '.dpr-find{font-size:.76rem;color:#4a4139;line-height:1.5;padding:.15rem 0;border-top:1px solid #f0ebe3}@media (max-width:640px){.dpr-btn{min-height:36px}.dpr-in{min-height:36px;font-size:16px}#dpr-box{padding:.7rem}}';
+    document.head.appendChild(st);
+  }
+
+  /* ---- data ---- */
+  async function load() {
+    P.loading = true;
+    try { var r = await api('GET', '/api/dna/pairs?polymerase=' + encodeURIComponent(P.poly)); P.items = r.items || []; P.msg = ''; }
+    catch (e) { if (!P.items) P.items = []; P.msg = 'Could not load the pairs: ' + errText(e); }
+    P.loading = false;
+    if (typeof window._pairCacheClear === 'function') window._pairCacheClear();
+  }
+  function item(id) { return (P.items || []).filter(function (x) { return x.id === id; })[0]; }
+  function plasmidList() { return (_dna.plasmids || []).slice(); }
+  function primerOf(id) { return (_dna.primers || []).filter(function (p) { return p.id === id; })[0]; }
+
+  /* ---- the Pairs tab ---- */
+  function chips(a) {
+    if (!a || !a.ok) return '';
+    var h = '<div class="dpr-chips">';
+    h += '<div class="dpr-chip"><small>Region</small><b>' + N(a.region_bp) + ' bp</b> <span class="dpr-dim">bases ' + N(a.region.start) + '\u2013' + N(a.region.end) + (a.region.wraps ? ' (across the origin)' : '') + '</span></div>';
+    if (a.product_bp !== a.region_bp) h += '<div class="dpr-chip"><small>Product with tails</small><b>' + N(a.product_bp) + ' bp</b></div>';
+    if (a.tm_fwd != null && a.tm_rev != null) {
+      h += '<div class="dpr-chip"><small>Tm ' + E(polyName()) + '</small><b>' + a.tm_fwd + ' / ' + a.tm_rev + ' \u00B0C</b></div>';
+      h += '<div class="dpr-chip' + (a.tm_diff > 3 ? ' dpr-amber' : '') + '"><small>Tm difference</small><b>' + a.tm_diff + ' \u00B0C</b></div>';
+      h += '<div class="dpr-chip"><small>Annealing temp</small><b>' + a.ta + ' \u00B0C</b></div>';
+    } else h += '<div class="dpr-chip dpr-amber"><small>Tm</small>not worked out (ambiguity codes or a binding part under 8 nt)</div>';
+    return h + '</div>';
+  }
+  function primerLine(w, name, info, seqLen, swapped) {
+    if (!info || info.anneal_len == null) return '<b>' + w + '</b> ' + E(name || '(deleted primer)');
+    var asFwd = (w === 'F') !== !!swapped, arrow = asFwd ? '\u2192' : '\u2190';
+    return '<b>' + w + '</b> ' + E(name) + ' ' + arrow + ' <span class="dpr-dim">' + info.anneal_len + ' nt anneal' + (info.tail_len ? ' + ' + info.tail_len + ' nt tail' : '') + (info.mismatches ? ', ' + info.mismatches + ' mismatch' + (info.mismatches > 1 ? 'es' : '') : '') + ', Tm ' + (info.tm == null ? '?' : info.tm + ' \u00B0C') + '</span>';
+  }
+  function cardHtml(it) {
+    var a = it.analysis || {}, bad = !a.ok, pl = it.plasmid_name;
+    var h = '<div class="dpr-card' + (bad ? ' dpr-bad' : '') + '" data-pid="' + it.id + '"><div class="dpr-head"><span class="dpr-name">' + E(it.name) + '</span>';
+    h += '<span class="dpr-dim">on ' + (pl ? '<a href="#" onclick="_dprOpenPlasmid(' + it.plasmid_id + ');return false;" style="color:#4682B4">' + E(pl) + '</a>' : '<i>(deleted plasmid)</i>') + (a.plasmid_bp ? ' \u00B7 ' + N(a.plasmid_bp) + ' bp ' + (a.circular ? 'circular' : 'linear') : '') + '</span>';
+    if (it.project) h += '<span class="dpr-dim">\u00B7 ' + E(it.project) + '</span>';
+    if (it.use) h += '<span class="dpr-dim">\u00B7 ' + E(it.use) + '</span>';
+    h += '</div><div class="dpr-prim">' + primerLine('F', it.fwd_name, a.fwd, null, a.swapped) + '<br>' + primerLine('R', it.rev_name, a.rev, null, a.swapped) + '</div>';
+    h += chips(a);
+    if (bad) h += '<div class="dpr-err">Not checked: ' + E(a.error || 'unknown problem') + '</div>';
+    if (a.ok && a.swapped) h += '<div class="dpr-warn">\u21C5 The primer saved as forward primes the other strand of this plasmid. <a href="#" onclick="_dprSwap(' + it.id + ');return false;" style="color:#8a6d3b">Swap them</a></div>';
+    (a.warnings || []).forEach(function (w) { h += '<div class="dpr-warn">\u26A0\uFE0F ' + E(w) + '</div>'; });
+    if (it.notes) h += '<div class="dpr-dim" style="margin:.2rem 0;white-space:pre-wrap">' + E(it.notes) + '</div>';
+    var canLoad = a.ok || (a.error && a.error.indexOf('deleted') < 0 && it.plasmid_name);
+    h += '<div class="dpr-row"><button type="button" class="dpr-btn" style="color:#fff;background:#5b7a5e;border-color:#5b7a5e;font-weight:600" ' + (canLoad ? '' : 'disabled ') + 'onclick="_dprLoad(' + it.id + ')" title="Open the plasmid with both primers in iPCR, Gibson Simulate and on the map">Load into Cloning</button>' +
+      '<button type="button" class="dpr-btn" onclick="_dprTestPair(' + it.id + ')" style="color:#8E44AD;border-color:#8E44AD">Test complexity</button>' +
+      '<button type="button" class="dpr-btn" onclick="_dprSwap(' + it.id + ')" title="Swap forward and reverse">\u21C5 Swap</button>' +
+      '<button type="button" class="dpr-btn" onclick="_dprEdit(' + it.id + ')">Edit</button>' +
+      '<button type="button" class="dpr-btn" onclick="_dprDelete(' + it.id + ')" style="color:#c0392b;border-color:#e8b4b0">Delete</button></div>';
+    if (P.editing === it.id) h += editHtml(it);
+    return h + '</div>';
+  }
+  function editHtml(it) {
+    var o = '<option value="">\u2014</option>' + plasmidList().map(function (p) { return '<option value="' + p.id + '"' + (p.id === it.plasmid_id ? ' selected' : '') + '>' + E(p.name) + '</option>'; }).join('');
+    return '<div class="dpr-edit"><div class="dpr-lab" style="margin-top:0">Name</div><input class="dpr-in" id="dpr-e-name" value="' + E(it.name) + '">' +
+      '<div class="dpr-lab">Plasmid</div><div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><button type="button" class="dpr-btn" onclick="_dprPickPlasmid()">Choose from your DNA lists\u2026</button><span id="dpr-e-pln" class="dpr-dim">' + E((plasmidList().filter(function (p) { return p.id === it.plasmid_id; })[0] || {}).name || 'none') + '</span></div><select class="dpr-in" id="dpr-e-pl" style="display:none">' + o + '</select>' +
+      '<div class="dpr-lab">Use</div><input class="dpr-in" id="dpr-e-use" value="' + E(it.use) + '">' +
+      '<div class="dpr-lab">Project</div><input class="dpr-in" id="dpr-e-proj" list="global-projects" value="' + E(it.project) + '">' +
+      '<div class="dpr-lab">Notes</div><textarea class="dpr-in" id="dpr-e-notes" rows="2">' + E(it.notes) + '</textarea>' +
+      '<div class="dpr-row"><button type="button" class="dpr-btn" style="color:#fff;background:#5b7a5e;border-color:#5b7a5e" onclick="_dprSaveEdit(' + it.id + ')">Save</button><button type="button" class="dpr-btn" onclick="_dprEdit(null)">Cancel</button></div></div>';
+  }
+  function visible() {
+    var q = (P.q || '').toLowerCase();
+    return (P.items || []).filter(function (it) {
+      if (P.plasmid && String(it.plasmid_id) !== String(P.plasmid)) return false;
+      if (!q) return true;
+      return [it.name, it.fwd_name, it.rev_name, it.plasmid_name, it.use, it.project, it.notes].join(' ').toLowerCase().indexOf(q) >= 0;
+    });
+  }
+  function listHtml() {
+    if (P.items === null) return '<div class="dpr-dim" style="padding:.6rem">Loading\u2026</div>';
+    var v = visible();
+    if (!v.length) return '<div class="dpr-dim" style="padding:.8rem">' + (P.items.length ? 'No pair matches.' : 'No pairs yet. On the Primers tab tick two primers, then use <b>Make pair</b> in the options bar (Alt+P shows it).') + '</div>';
+    return v.map(cardHtml).join('');
+  }
+  function rootHtml() {
+    var seen = {}, opts = '<option value="">all plasmids</option>';
+    (P.items || []).forEach(function (it) { if (!seen[it.plasmid_id]) { seen[it.plasmid_id] = 1; opts += '<option value="' + it.plasmid_id + '"' + (String(P.plasmid) === String(it.plasmid_id) ? ' selected' : '') + '>' + E(it.plasmid_name || '(deleted plasmid)') + '</option>'; } });
+    var po = P.polys.map(function (p) { return '<option value="' + E(p.id) + '"' + (p.id === P.poly ? ' selected' : '') + '>' + E(p.name) + '</option>'; }).join('');
+    return '<div id="dpr-root"><div class="dpr-row" style="margin:.2rem 0 .5rem"><input class="dpr-in" id="dpr-q" value="' + E(P.q) + '" placeholder="search name, primer, plasmid, use\u2026" oninput="_dprSearch(this.value)" style="flex:1 1 180px">' +
+      '<select class="dpr-in" onchange="_dprPlasmid(this.value)" title="Show the pairs of one plasmid">' + opts + '</select>' +
+      '<select class="dpr-in" onchange="_dprPoly(this.value)" title="Polymerase the Tm and annealing temperature are worked out for">' + po + '</select>' +
+      '<button type="button" class="dpr-btn" onclick="_dprReload()">Reload</button></div>' +
+      '<div class="dpr-dim" style="margin-bottom:.4rem">A pair belongs to one plasmid. Region = the plasmid bases between the two annealed 5\u2032 ends; product adds any tails. Tm is the Tm Calculator\u2019s engine on the part of each primer that anneals to that plasmid.</div>' +
+      '<div id="dpr-msg" class="dpr-err">' + E(P.msg) + '</div><div id="dpr-list">' + listHtml() + '</div></div>';
+  }
+  function paint() { var l = document.getElementById('dpr-list'); if (l) l.innerHTML = listHtml(); var m = document.getElementById('dpr-msg'); if (m) m.textContent = P.msg; tabLabel(); }
+  function tabLabel() { var t = document.getElementById('dpr-tab'); if (!t) return; var c = P.items ? P.items.length : '\u2026', cls = 'dna-tab' + (_dna.tab === 'pairs' ? ' active' : ''), html = '\uD83D\uDD17 Pairs <small class="muted">(' + c + ')</small>'; if (t.className !== cls) t.className = cls; if (t.innerHTML !== html) t.innerHTML = html; }
+  function decorate() {
+    var bar = document.querySelector('.dna-tabs'); if (!bar) return; styles();
+    var tab = document.getElementById('dpr-tab');
+    if (!tab) { tab = document.createElement('span'); tab.id = 'dpr-tab'; tab.onclick = function () { _dnaSetTab('pairs'); }; bar.appendChild(tab); }
+    tabLabel();
+    if (P.items === null && !P.loading) load().then(function () { paint(); var r = document.getElementById('dpr-root'); if (!r && _dna.tab === 'pairs') decorate(); });
+    if (_dna.tab === 'pairs') {
+      var area = document.getElementById('dna-table-area'); if (!area) return;
+      if (!document.getElementById('dpr-root')) area.innerHTML = rootHtml();
+    }
+  }
+  window._dprSearch = function (v) { P.q = v; paint(); };
+  window._dprPlasmid = function (v) { P.plasmid = v; paint(); };
+  window._dprPoly = async function (v) { P.poly = v; try { localStorage.setItem(KEY, v); } catch (e) { /* this visit only */ } await load(); var a = document.getElementById('dna-table-area'); if (a && _dna.tab === 'pairs') a.innerHTML = rootHtml(); tabLabel(); };
+  window._dprReload = async function () { await load(); var a = document.getElementById('dna-table-area'); if (a && _dna.tab === 'pairs') a.innerHTML = rootHtml(); tabLabel(); };
+  window._dprOpenPlasmid = function (id) { var p = plasmidList().filter(function (x) { return x.id === id; })[0]; if (typeof navigateWith === 'function') navigateWith('import_data', { dnaTable: 'plasmids', dnaId: id, dnaName: p ? p.name : '' }); };
+  window._dprEdit = function (id) { P.editing = id; paint(); };
+
+  /* ---- edit / swap / delete (each can be undone, each is written to the DNA edit log) ---- */
+  function body(it) { return { name: it.name, fwd_id: it.fwd_id, rev_id: it.rev_id, plasmid_id: it.plasmid_id, use: it.use, project: it.project, notes: it.notes }; }
+  async function put(id, changes, label, logText) {
+    var it = item(id), before = it ? body(it) : null;
+    try { await api('PUT', '/api/dna/pairs/' + id + '?polymerase=' + encodeURIComponent(P.poly), changes); } catch (e) { say(errText(e), true); return false; }
+    await load(); paint(); logLines([logText]);
+    undo(label, async function () { try { await api('PUT', '/api/dna/pairs/' + id + '?polymerase=' + encodeURIComponent(P.poly), before); say('Put back.'); } catch (e) { say('Could not undo: ' + errText(e), true); } await load(); paint(); });
+    return true;
+  }
+  window._dprSaveEdit = async function (id) {
+    var it = item(id); if (!it) return;
+    var ch = { name: document.getElementById('dpr-e-name').value, plasmid_id: parseInt(document.getElementById('dpr-e-pl').value, 10) || it.plasmid_id, use: document.getElementById('dpr-e-use').value, project: document.getElementById('dpr-e-proj').value, notes: document.getElementById('dpr-e-notes').value };
+    var diff = []; ['name', 'use', 'project', 'notes'].forEach(function (k) { if ((it[k] || '') !== (ch[k] || '').trim()) diff.push(k); }); if (ch.plasmid_id !== it.plasmid_id) diff.push('plasmid');
+    if (!diff.length) { P.editing = null; paint(); return; }
+    P.editing = null;
+    if (await put(id, ch, 'Edited pair ' + it.name, 'Pair ' + it.name + ': changed ' + diff.join(', '))) say('Pair saved.');
+  };
+  window._dprSwap = async function (id) { var it = item(id); if (!it) return; if (await put(id, { fwd_id: it.rev_id, rev_id: it.fwd_id }, 'Swapped pair ' + it.name, 'Pair ' + it.name + ': forward and reverse swapped')) say('Forward and reverse swapped.'); };
+  window._dprDelete = async function (id) {
+    var it = item(id); if (!it) return; if (!confirm('Delete the pair "' + it.name + '"? The primers and the plasmid are not touched.')) return;
+    var res; try { res = await api('DELETE', '/api/dna/pairs/' + id); } catch (e) { say(errText(e), true); return; }
+    await load(); paint(); logLines(['Deleted pair ' + it.name]); say('Pair deleted.');
+    undo('Deleted pair ' + it.name, async function () { try { await api('POST', '/api/dna/pairs/restore', { rows: [res.row] }); say('Put back: pair ' + it.name + '.'); } catch (e) { say('Could not undo: ' + errText(e), true); } await load(); paint(); });
+  };
+  window._dprLoad = function (id) {
+    var it = item(id); if (!it) return;
+    window._pairPending = { id: it.id, name: it.name, plasmid_id: it.plasmid_id, fwd: { id: it.fwd_id, name: it.fwd_name, sequence: it.fwd_sequence }, rev: { id: it.rev_id, name: it.rev_name, sequence: it.rev_sequence }, at: Date.now() };
+    if (typeof navigateWith === 'function') navigateWith('cloning', { type: 'plasmid', id: it.plasmid_id });
+  };
+
+  /* ---- generic pop-up ---- */
+  function modal(html) {
+    closeModal(); styles();
+    var m = document.createElement('div'); m.id = 'dpr-modal'; m.innerHTML = '<div id="dpr-box">' + html + '</div>';
+    m.addEventListener('mousedown', function (ev) { if (ev.target === m) closeModal(); });
+    document.body.appendChild(m);
+    return m;
+  }
+  function closeModal() { var m = document.getElementById('dpr-modal'); if (m) m.remove(); }
+  window._dprClose = closeModal;
+  document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape' && document.getElementById('dpr-modal')) { ev.stopPropagation(); closeModal(); } }, true);
+
+  /* ---- Make pair ---- */
+  var D = null;
+  window._dnaMakePair = async function () {
+    var ids = Object.keys(_dna.selected.primers || {}).map(Number);
+    if (ids.length !== 2) { say(ids.length < 2 ? 'Tick two primers first (you ticked ' + ids.length + ').' : 'A pair is exactly two primers: you ticked ' + ids.length + '.', true); return; }
+    var a = primerOf(ids[0]), b = primerOf(ids[1]); if (!a || !b) { say('Could not find the ticked primers.', true); return; }
+    D = { a: a, b: b, fwd: a.id, rev: b.id, cands: [], pid: null, filter: '', preview: null, err: '', name: '', use: '', project: '', notes: '', busy: true, unchecked: false, nameTouched: false };
+    paintMake();
+    try { var c = await api('POST', '/api/dna/pairs/candidates', { primer_ids: [a.id, b.id], polymerase: P.poly }); D.cands = c.items || []; D.scanned = c.scanned; D.nofile = c.without_sequence; }
+    catch (e) { D.err = errText(e); }
+    D.busy = false;
+    if (D.cands.length === 1) { D.pid = D.cands[0].plasmid_id; D.fwd = D.cands[0].swapped ? b.id : a.id; D.rev = D.cands[0].swapped ? a.id : b.id; }   // with several matches you choose: guessing would tie the pair to the wrong plasmid
+    defaults(); paintMake(); if (D.pid) runPreview();
+  };
+  function defaults() {
+    var f = primerOf(D.fwd), r = primerOf(D.rev), pl = plasmidList().filter(function (p) { return p.id === D.pid; })[0];
+    if (!D.nameTouched) D.name = (f ? f.name : '') + ' / ' + (r ? r.name : '');
+    if (!D.project) D.project = (pl && pl.project) || (f && f.project) || '';
+  }
+  async function runPreview() {
+    if (!D || !D.pid) return; var tok = D.tok = (D.tok || 0) + 1; D.preview = null; D.err = ''; paintMake();
+    try {
+      var r = await api('POST', '/api/dna/pairs/preview', { fwd_id: D.fwd, rev_id: D.rev, plasmid_id: D.pid, polymerase: P.poly });
+      if (!D || tok !== D.tok) return;
+      if (r.analysis.ok && r.analysis.swapped) { var t = D.fwd; D.fwd = D.rev; D.rev = t; D.preview = null; defaults(); return runPreview(); }   // orientation follows the plasmid
+      D.preview = r.analysis;
+    } catch (e) { if (!D || tok !== D.tok) return; D.err = errText(e); }
+    paintMake();
+  }
+  function paintMake() {
+    if (!D) return;
+    var f = primerOf(D.fwd), r = primerOf(D.rev), isC = {}; D.cands.forEach(function (c) { isC[c.plasmid_id] = c; });
+    var q = (D.filter || '').toLowerCase();
+    var og1 = D.cands.map(function (c) { return '<option value="' + c.plasmid_id + '"' + (c.plasmid_id === D.pid ? ' selected' : '') + '>' + E(c.name) + ' \u2014 ' + N(c.region_bp) + ' bp region</option>'; }).join('');
+    var og2 = plasmidList().filter(function (p) { return !isC[p.id] && (!q || p.name.toLowerCase().indexOf(q) >= 0); }).slice(0, 400).map(function (p) { return '<option value="' + p.id + '"' + (p.id === D.pid ? ' selected' : '') + '>' + E(p.name) + '</option>'; }).join('');
+    var h = '<div style="display:flex;justify-content:space-between;align-items:baseline"><b style="font-size:1rem">Make a primer pair</b><button type="button" class="dpr-btn" onclick="_dprClose()">\u2715</button></div>';
+    h += '<div class="dpr-prim" style="margin-top:.4rem"><b>Forward</b> ' + E(f && f.name) + ' <span class="dpr-dim">' + (f && f.sequence ? E(String(f.sequence).slice(0, 48)) + (f.sequence.length > 48 ? '\u2026' : '') : '') + '</span><br><b>Reverse</b> ' + E(r && r.name) + ' <span class="dpr-dim">' + (r && r.sequence ? E(String(r.sequence).slice(0, 48)) + (r.sequence.length > 48 ? '\u2026' : '') : '') + '</span> <button type="button" class="dpr-btn" onclick="_dprMkSwap()">\u21C5 Swap</button></div>';
+    h += '<div class="dpr-lab">Plasmid this pair amplifies from</div>';
+    if (D.busy) h += '<div class="dpr-dim">Looking for the plasmids both primers bind\u2026</div>';
+    else {
+      h += D.cands.length ? '<div class="dpr-dim" style="margin-bottom:.2rem">' + D.cands.length + ' plasmid' + (D.cands.length === 1 ? '' : 's') + ' of ' + N(D.scanned) + ' with a sequence ' + (D.cands.length === 1 ? 'is' : 'are') + ' bound by both primers (listed first).' + (D.cands.length > 1 && !D.pid ? ' <b>Choose the one this pair is for.</b>' : '') + '</div>' : '<div class="dpr-warn">No plasmid with a sequence is bound by both primers' + (D.err ? ' (' + E(D.err) + ')' : '') + '. You can still tie the pair to a plasmid below; the numbers then cannot be checked.</div>';
+      h += '<input class="dpr-in" placeholder="filter the other plasmids\u2026" value="' + E(D.filter) + '" oninput="_dprMkFilter(this.value)" style="margin-bottom:.25rem"><select class="dpr-in" id="dpr-mk-pl" onchange="_dprMkPlasmid(this.value)"><option value="">\u2014 choose a plasmid \u2014</option>' + (og1 ? '<optgroup label="Both primers bind">' + og1 + '</optgroup>' : '') + '<optgroup label="Other plasmids (not checked)">' + og2 + '</optgroup></select>';
+    }
+    if (D.pid) {
+      var a = D.preview;
+      if (a && a.ok) h += '<div style="margin-top:.4rem">' + chips(a) + (a.warnings || []).map(function (w) { return '<div class="dpr-warn">\u26A0\uFE0F ' + E(w) + '</div>'; }).join('') + '</div>';
+      else if (D.err) h += '<div class="dpr-err">Not checked: ' + E(D.err) + '</div>';
+      else if (a && !a.ok) h += '<div class="dpr-err">Not checked: ' + E(a.error) + '</div>';
+      else h += '<div class="dpr-dim" style="margin-top:.3rem">Working out the region\u2026</div>';
+    }
+    h += '<div class="dpr-lab">Name</div><input class="dpr-in" value="' + E(D.name) + '" oninput="_dprMkSet(\'name\',this.value)">';
+    h += '<div class="dpr-lab">Use</div><input class="dpr-in" value="' + E(D.use) + '" oninput="_dprMkSet(\'use\',this.value)" placeholder="e.g. clone the insert, colony PCR">';
+    h += '<div class="dpr-lab">Project</div><input class="dpr-in" list="global-projects" value="' + E(D.project) + '" oninput="_dprMkSet(\'project\',this.value)">';
+    h += '<div class="dpr-lab">Notes</div><textarea class="dpr-in" rows="2" oninput="_dprMkSet(\'notes\',this.value)">' + E(D.notes) + '</textarea>';
+    var unchecked = D.pid && !(D.preview && D.preview.ok);
+    h += '<div class="dpr-row" style="margin-top:.6rem"><button type="button" class="dpr-btn" style="color:#fff;background:' + (unchecked ? '#b9770e' : '#5b7a5e') + ';border-color:' + (unchecked ? '#b9770e' : '#5b7a5e') + ';font-weight:600" ' + (D.pid && !D.busy ? '' : 'disabled ') + 'onclick="_dprMkSave()">' + (unchecked && D.unchecked ? 'Save anyway' : 'Save pair') + '</button><button type="button" class="dpr-btn" onclick="_dprClose()">Cancel</button></div>';
+    if (unchecked && D.unchecked) h += '<div class="dpr-warn">The numbers could not be checked for this plasmid. Press again to save the pair as it is.</div>';
+    var keep = document.activeElement, id = keep && keep.getAttribute && keep.getAttribute('oninput'), pos = keep && keep.selectionStart;
+    var m = document.getElementById('dpr-box'); if (m) m.innerHTML = h; else modal(h);
+    if (id) { var again = [].filter.call(document.querySelectorAll('#dpr-box [oninput]'), function (x) { return x.getAttribute('oninput') === id; })[0]; if (again) { again.focus(); try { again.setSelectionRange(pos, pos); } catch (e) { /* not a text box */ } } }
+  }
+  window._dprMkSet = function (k, v) { if (!D) return; D[k] = v; if (k === 'name') D.nameTouched = true; D.unchecked = false; };
+  window._dprMkFilter = function (v) { if (D) { D.filter = v; paintMake(); } };
+  window._dprMkPlasmid = function (v) { if (!D) return; D.pid = parseInt(v, 10) || null; var c = D.cands.filter(function (x) { return x.plasmid_id === D.pid; })[0]; if (c) { D.fwd = c.swapped ? D.b.id : D.a.id; D.rev = c.swapped ? D.a.id : D.b.id; } D.project = ''; D.unchecked = false; defaults(); if (D.pid) runPreview(); else paintMake(); };
+  window._dprMkSwap = function () { if (!D) return; var t = D.fwd; D.fwd = D.rev; D.rev = t; D.unchecked = false; defaults(); if (D.pid) runPreview(); else paintMake(); };
+  window._dprMkSave = async function () {
+    if (!D || !D.pid) return;
+    var unchecked = !(D.preview && D.preview.ok); if (unchecked && !D.unchecked) { D.unchecked = true; paintMake(); return; }
+    var res; try { res = await api('POST', '/api/dna/pairs', { name: D.name, fwd_id: D.fwd, rev_id: D.rev, plasmid_id: D.pid, use: D.use, project: D.project, notes: D.notes, polymerase: P.poly }); } catch (e) { say(errText(e), true); return; }
+    closeModal(); D = null; _dna.selected.primers = {}; await load(); try { await _dnaRefresh(); } catch (e) { /* the tab counts catch up */ }
+    say('Pair "' + res.name + '" made. It is in the Pairs tab.'); logLines(['Made pair ' + res.name + ' on ' + (res.plasmid_name || 'plasmid ' + res.plasmid_id)]);
+    undo('Made pair ' + res.name, async function () { try { await api('DELETE', '/api/dna/pairs/' + res.id); say('Pair ' + res.name + ' removed.'); } catch (e) { say('Could not undo: ' + errText(e), true); } await load(); paint(); });
+  };
+
+  /* ---- Test complexity ---- */
+  function badge(lv) { var c = LV[lv] || LV.ok; return '<span class="dpr-badge" style="background:' + c[0] + '">' + c[1] + '</span>'; }
+  function foldHtml(label, r) {
+    if (!r) return '';
+    if (r.error) return '<div class="dpr-find"><b>' + label + '</b> <span class="dpr-dim">' + E(r.error) + '</span></div>';
+    if (!r.found) return '<div class="dpr-find"><b>' + label + '</b> <span class="dpr-dim">no structure found</span></div>';
+    return '<div class="dpr-find">' + badge(r.level || 'ok') + ' <b>' + label + '</b> <span class="dpr-dim">melts at ' + r.tm + ' \u00B0C, \u0394G ' + r.dg + ' kcal/mol at 25 \u00B0C' + (r.three_prime ? ', 3\u2032 end pairs over ' + r.three_prime + ' bases' : '') + '</span>' + ((r.lines || []).length ? '<details><summary class="dpr-dim" style="cursor:pointer">structure</summary><div class="dpr-pre">' + E(r.lines.join('\n')) + '</div></details>' : '') + '</div>';
+  }
+  function spark(it) {
+    if (!it.profile || !it.profile.length || !it.length) return '';
+    var W = 300, H = 46, pts = it.profile.map(function (v, i) { return (i / Math.max(1, it.profile.length - 1) * W).toFixed(1) + ',' + (H - 12 - v / 100 * (H - 16)).toFixed(1); }).join(' ');
+    var s = '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H + '" preserveAspectRatio="none" style="display:block;margin:.3rem 0"><rect x="0" y="' + (H - 12 - 0.75 * (H - 16)) + '" width="' + W + '" height="' + (0.5 * (H - 16)) + '" fill="#eef4ee"/><polyline fill="none" stroke="#4682B4" stroke-width="1.2" points="' + pts + '"/>';
+    (it.findings || []).forEach(function (f) { if (f.start && f.end && (f.level === 'watch' || f.level === 'problem')) { var x1 = (f.start - 1) / it.length * W, w = Math.max(2, (f.end - f.start + 1) / it.length * W); s += '<rect x="' + x1.toFixed(1) + '" y="' + (H - 8) + '" width="' + w.toFixed(1) + '" height="6" fill="' + LV[f.level][0] + '"/>'; } });
+    return s + '</svg><div class="dpr-dim" style="margin-top:-.2rem">GC in 50 bp windows (green band 25\u201375 %); marks below the line are the findings</div>';
+  }
+  function itemHtml(it) {
+    var h = '<div class="dpr-card"><div class="dpr-head">' + badge(it.level) + ' <span class="dpr-name">' + E(it.name) + '</span><span class="dpr-dim">' + N(it.length) + (it.type === 'primer' ? ' nt' : ' bp') + (it.gc != null ? ' \u00B7 GC ' + it.gc + ' %' : '') + '</span></div>';
+    if (it.type === 'primer') {
+      h += '<div class="dpr-dim">Judged against ' + (it.ref_tm != null ? it.ref_tm + ' \u00B0C' : '?') + ' (' + E(it.ref_note || '') + '): a structure that melts more than 10 \u00B0C below that cannot compete.</div>';
+      h += foldHtml('Hairpin', it.hairpin) + foldHtml('Self-dimer', it.self_dimer);
+    }
+    (it.findings || []).forEach(function (f) { if (it.type !== 'primer' || !(it.hairpin || it.self_dimer)) h += '<div class="dpr-find">' + badge(f.level) + ' ' + E(f.text) + '</div>'; });
+    if (it.type !== 'primer' && !(it.findings || []).length) h += '<div class="dpr-find dpr-dim">Nothing found by these checks.</div>';
+    if (it.type !== 'primer') h += spark(it);
+    return h + '</div>';
+  }
+  function pairResultHtml(r) {
+    var h = '<div class="dpr-card"><div class="dpr-head">' + badge(r.level) + ' <span class="dpr-name">' + E(r.name) + '</span><span class="dpr-dim">annealing temperature ' + r.ta + ' \u00B0C (' + E(r.ta_note) + ')</span></div>';
+    var x = r.cross; if (x) h += foldHtml('Forward x reverse dimer', x);
+    [['Forward', r.fwd], ['Reverse', r.rev]].forEach(function (p) { h += foldHtml(p[0] + ' hairpin', p[1].hairpin) + foldHtml(p[0] + ' self-dimer', p[1].self_dimer); });
+    if (x && (x.three_prime_fwd >= 3 || x.three_prime_rev >= 3)) h += '<div class="dpr-find dpr-dim">3\u2032 ends: forward pairs with the reverse primer over ' + x.three_prime_fwd + ' bases, reverse with the forward over ' + x.three_prime_rev + '.</div>';
+    if (!(r.findings || []).length) h += '<div class="dpr-find dpr-dim">Nothing here can compete at this annealing temperature.</div>';
+    return h + '</div>';
+  }
+  var TABLE = { primers: 'primers', gblocks: 'gblocks', parts: 'parts' };
+  window._dnaTestComplexity = async function (tab) {
+    var ids = Object.keys(_dna.selected[tab] || {}).map(Number);
+    if (!ids.length) { say('Tick some rows first (or use Select all shown).', true); return; }
+    if (ids.length > 300) { say('Tick 300 or fewer at a time.', true); return; }
+    modal('<div class="dpr-dim">Testing ' + ids.length + ' entr' + (ids.length === 1 ? 'y' : 'ies') + '\u2026</div>');
+    var r, pair = null;
+    try { r = await api('POST', '/api/dna/complexity', { table: TABLE[tab], ids: ids, polymerase: P.poly }); } catch (e) { modal('<div class="dpr-err">' + E(errText(e)) + '</div><div class="dpr-row"><button class="dpr-btn" onclick="_dprClose()">Close</button></div>'); return; }
+    if (tab === 'primers' && ids.length === 2) { try { pair = await api('POST', '/api/dna/complexity/pair', { fwd_id: ids[0], rev_id: ids[1], polymerase: P.poly }); } catch (e) { /* the single checks still show */ } }
+    var c = r.counts || {}, h = '<div style="display:flex;justify-content:space-between;align-items:baseline"><b style="font-size:1rem">Test complexity</b><button type="button" class="dpr-btn" onclick="_dprClose()">\u2715</button></div>';
+    h += '<div class="dpr-dim" style="margin:.2rem 0 .5rem">' + (c.problem || 0) + ' problem, ' + (c.watch || 0) + ' watch, ' + ((c.ok || 0) + (c.info || 0)) + ' ok or note. ' + (tab === 'primers' ? 'Energies and melting temperatures: primer3, 50 mM monovalent, 1.5 mM Mg, 25 \u00B0C.' : 'An approximation: "problem" is only used for limits IDT publishes for gBlocks (125\u20133000 bp, GC 25\u201375 %, runs of 10+ A / T or 8+ G / C); "watch" is worth fixing (GC above 65 %, a 52-point GC swing, repeats of 20 bp+, hairpins, short tandem repeats). IDT\u2019s own screener is the final word.') + '</div>';
+    if (pair) h += '<div class="dpr-lab" style="margin-top:0">These two together</div>' + pairResultHtml(pair);
+    r.items.sort(function (a, b) { return ({ problem: 0, watch: 1, info: 2, ok: 3 }[a.level]) - ({ problem: 0, watch: 1, info: 2, ok: 3 }[b.level]); });
+    h += r.items.map(itemHtml).join('');
+    modal(h);
+  };
+  window._dprTestPair = async function (id) {
+    modal('<div class="dpr-dim">Testing\u2026</div>'); var r;
+    try { r = await api('POST', '/api/dna/complexity/pair', { pair_id: id, polymerase: P.poly }); } catch (e) { modal('<div class="dpr-err">' + E(errText(e)) + '</div><div class="dpr-row"><button class="dpr-btn" onclick="_dprClose()">Close</button></div>'); return; }
+    modal('<div style="display:flex;justify-content:space-between;align-items:baseline"><b style="font-size:1rem">Test complexity: pair</b><button type="button" class="dpr-btn" onclick="_dprClose()">\u2715</button></div>' + pairResultHtml(r));
+  };
+
+  /* ---- options bar: Make pair (primers, exactly two) and Test complexity (primers, gBlocks, parts) ---- */
+  var oBar = _dnaBulkBar;
+  _dnaBulkBar = function (tab, endpoint) {
+    var h = oBar.apply(this, arguments); if (!h || !TABLE[tab]) return h;
+    try {
+      var g = '<div class="dna-bulk-group">';
+      if (tab === 'primers') g += '<button type="button" class="btn btn-sm dna-bulk-apply" title="Tick exactly two primers: a pair that amplifies a region of one plasmid" onclick="_dnaMakePair()">Make pair</button>';
+      g += '<button type="button" class="btn btn-sm dna-bulk-apply" title="' + (tab === 'primers' ? 'Hairpin, self-dimer and (for two primers) forward x reverse dimer' : 'Synthesis screen: GC, runs, repeats, hairpins') + '" onclick="_dnaTestComplexity(\'' + tab + '\')">Test complexity</button></div>';
+      var marker = '<button class="btn btn-sm" style="background:#c0392b', i = h.indexOf(marker);
+      if (i >= 0) h = h.slice(0, i) + g + h.slice(i);
+    } catch (e) { /* the bar without these buttons */ }
+    return h;
+  };
+
+  var pending = false;
+  function schedule() { if (pending) return; pending = true; requestAnimationFrame(function () { pending = false; try { decorate(); } catch (e) { if (window.console) console.warn('dna-pairs:', e && e.message ? e.message : e); } }); }
+  function start() { var c = document.getElementById('content'); if (!c || !window.MutationObserver) return; new MutationObserver(schedule).observe(c, { childList: true, subtree: true }); schedule(); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();
+/* END (dna-pairs) */
+
+/* BEGIN (float-lists) */
+(function () {
+  /* Tabs for every DNA list in the Alt+P panel (float-lists). The panel (the primer-float block above) is left exactly as it was: its own code still runs the Primers tab.
+     This block adds a tab strip to the panel's DOM (Primers, Plasmids, gBlocks, Kit parts, Parts, Pairs); on any tab but Primers it hides the primer list and shows its own,
+     taking over the search box, Up / Down / Enter / Shift+Enter / Alt+Enter and the reload button while that tab is showing. The last tab used is remembered (lab_pf_tab).
+     Plasmids and kit parts keep their sequence in a file, so Copy sequence fetches it first. "Open in Cloning" opens any of them there; a pair loads into Cloning the same way
+     the DNA manager's Load into Cloning does (iPCR, Gibson Simulate, map). */
+  var LS = 'lab_pf_tab', TTL = 30000;
+  var TABS = [
+    { key: 'primers', label: 'Primers' },
+    { key: 'plasmids', label: 'Plasmids', url: '/api/plasmids', type: 'plasmid', table: 'plasmids', noun: 'plasmid' },
+    { key: 'gblocks', label: 'gBlocks', url: '/api/gblocks', type: 'gblock', table: 'gblocks', noun: 'gBlock' },
+    { key: 'kitparts', label: 'Kit parts', url: '/api/kit-parts', type: 'kitpart', table: 'kit_parts', noun: 'kit part' },
+    { key: 'parts', label: 'Parts', url: '/api/parts', type: 'part', table: 'parts', noun: 'part' },
+    { key: 'pairs', label: 'Pairs', url: '/api/dna/pairs', type: 'pair', noun: 'pair' }
+  ];
+  var S2 = { tab: 'primers', data: {}, stamp: {}, busy: {}, failed: {}, q: '', sel: 0, shown: [] };
+  try { var t0 = localStorage.getItem(LS); if (t0 && TABS.some(function (t) { return t.key === t0; })) S2.tab = t0; } catch (e) { /* primers */ }
+  var panel, qEl, listEl, tabsEl, countEl, built = false;
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function nat(a, b) { return typeof _dnaNaturalCmp === 'function' ? _dnaNaturalCmp(String(a), String(b)) : String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' }); }
+  function clean(s) { return String(s || '').replace(/\s+/g, ''); }
+  function say(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  function tabOf(k) { return TABS.filter(function (t) { return t.key === k; })[0]; }
+  function other() { return S2.tab !== 'primers'; }
+
+  (function css() {
+    if (document.getElementById('pf2-css')) return; var st = document.createElement('style'); st.id = 'pf2-css';
+    st.textContent = '#pf2-tabs{display:flex;gap:.2rem;padding:.35rem .5rem 0;overflow-x:auto;white-space:nowrap;border-bottom:1px solid var(--border,#e2ddd6);flex:0 0 auto}' +
+      '.pf2-t{flex:0 0 auto;padding:.28rem .6rem;font:inherit;font-size:.72rem;font-weight:600;border:1px solid transparent;border-bottom:none;border-radius:5px 5px 0 0;background:none;color:var(--muted,#7a7368);cursor:pointer}' +
+      '.pf2-t:hover{background:var(--surface2,#f0ede8)}.pf2-t.on{background:#fff;color:var(--accent,#3d6b4f);border-color:var(--border,#e2ddd6);margin-bottom:-1px;padding-bottom:calc(.28rem + 1px)}' +
+      '#pf2-list{display:none}#pf-panel.pf2-other #pf-list{display:none}#pf-panel.pf2-other #pf2-list{display:block}#pf-panel.pf2-other #pf-count{display:none}' +
+      '.pf2-count{font-weight:400;color:var(--muted,#7a7368);font-size:.74rem}#pf-panel:not(.pf2-other) .pf2-count{display:none}' +
+      '@media (max-width:640px){.pf2-t{min-height:34px}}';
+    document.head.appendChild(st);
+  })();
+
+  function build() {
+    if (built) return true; panel = document.getElementById('pf-panel'); if (!panel) return false;
+    var q = panel.querySelector('#pf-q'), pl = panel.querySelector('#pf-list'), title = panel.querySelector('.pf-title'); if (!q || !pl) return false;
+    qEl = q; built = true;
+    tabsEl = document.createElement('div'); tabsEl.id = 'pf2-tabs'; tabsEl.setAttribute('role', 'tablist');
+    tabsEl.innerHTML = TABS.map(function (t) { return '<button type="button" class="pf2-t" role="tab" data-k="' + t.key + '">' + E(t.label) + '</button>'; }).join('');
+    q.parentNode.insertBefore(tabsEl, q);
+    listEl = document.createElement('div'); listEl.className = 'pf-list'; listEl.id = 'pf2-list'; listEl.setAttribute('role', 'listbox'); pl.parentNode.insertBefore(listEl, pl.nextSibling);
+    if (title) {
+      if (title.firstChild && title.firstChild.nodeType === 3) title.firstChild.nodeValue = 'DNA lists ';
+      countEl = document.createElement('span'); countEl.className = 'pf2-count'; countEl.id = 'pf2-count'; title.appendChild(countEl);
+    }
+    panel.setAttribute('aria-label', 'DNA lists');
+    var edge = document.getElementById('pf-tab'); if (edge) { edge.textContent = 'DNA'; edge.setAttribute('aria-label', 'DNA lists'); }
+    tabsEl.addEventListener('click', function (e) { var b = e.target.closest && e.target.closest('.pf2-t'); if (b) setTab(b.getAttribute('data-k'), true); });
+    listEl.addEventListener('click', onListClick);
+    /* while a list other than Primers is showing, these events are ours: the capture listener on the panel stops them before the primer code's own listeners see them */
+    panel.addEventListener('keydown', function (e) {
+      if (!other() || e.target !== qEl) return;
+      if (e.key === 'ArrowDown') { e.preventDefault(); e.stopPropagation(); setSel(S2.sel + 1); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); setSel(S2.sel - 1); }
+      else if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); act(S2.sel, e.altKey ? 'open' : (e.shiftKey ? 'both' : 'seq')); }
+    }, true);
+    panel.addEventListener('input', function (e) { if (!other() || e.target !== qEl) return; e.stopPropagation(); S2.q = qEl.value; S2.sel = 0; paint(); }, true);
+    panel.addEventListener('click', function (e) { if (!other()) return; if (e.target.closest && e.target.closest('#pf-refresh')) { e.stopPropagation(); load(S2.tab, true); } }, true);
+    if (window.MutationObserver) new MutationObserver(function () { if (panel.classList.contains('open') && other()) { load(S2.tab, false); } }).observe(panel, { attributes: true, attributeFilter: ['class'] });
+    setTab(S2.tab, false);
+    return true;
+  }
+
+  function setTab(k, userClick) {
+    S2.tab = k; try { localStorage.setItem(LS, k); } catch (e) { /* this visit only */ }
+    S2.sel = 0; S2.q = ''; if (qEl) { qEl.value = ''; if (k === 'primers') qEl.dispatchEvent(new Event('input', { bubbles: true })); }
+    panel.classList.toggle('pf2-other', other());
+    Array.prototype.forEach.call(tabsEl.querySelectorAll('.pf2-t'), function (b) { var on = b.getAttribute('data-k') === k; b.classList.toggle('on', on); b.setAttribute('aria-selected', on ? 'true' : 'false'); });
+    var t = tabOf(k); if (qEl) qEl.placeholder = k === 'primers' ? 'Search name, sequence, use, project\u2026' : 'Search ' + t.label.toLowerCase() + ' by name, use, project\u2026'; if (qEl) qEl.setAttribute('aria-label', 'Search ' + t.label);
+    if (other()) { load(k, false); if (userClick && qEl) qEl.focus(); } else if (countEl) countEl.textContent = '';
+  }
+
+  /* ---- data ---- */
+  function load(k, force) {
+    var t = tabOf(k); if (!t || !t.url) return;
+    if (S2.busy[k]) return;
+    if (!force && S2.data[k] && Date.now() - (S2.stamp[k] || 0) < TTL) { paint(); return; }
+    S2.busy[k] = true; S2.failed[k] = false; if (!S2.data[k]) paint();
+    api('GET', t.url).then(function (r) {
+      S2.data[k] = ((r && r.items) || []).slice().sort(function (a, b) { return nat(a.name || '', b.name || '') || ((a.id || 0) - (b.id || 0)); });
+      S2.stamp[k] = Date.now(); S2.busy[k] = false; paint();
+    }, function () { S2.busy[k] = false; S2.failed[k] = true; paint(); });
+  }
+  function hay(k, it) {
+    var f = [it.name, it.use, it.project, it.description, it.subcategory, it.kit_name, it.part_type, it.box_number, it.box_location, it.supplier, it.notes];
+    if (k === 'pairs') f = [it.name, it.fwd_name, it.rev_name, it.plasmid_name, it.use, it.project, it.notes];
+    return f.filter(function (v) { return v != null && v !== 'None'; }).join(' ').toLowerCase();
+  }
+  function filtered() {
+    var d = S2.data[S2.tab]; if (!d) return []; var q = S2.q.trim().toLowerCase(); if (!q) return d;
+    var qs = q.replace(/\s+/g, '');
+    return d.filter(function (it) { return hay(S2.tab, it).indexOf(q) >= 0 || (it.sequence && clean(it.sequence).toLowerCase().indexOf(qs) >= 0); });
+  }
+  function meta(k, it) {
+    var m = [];
+    if (k === 'pairs') { var a = it.analysis || {}; if (it.plasmid_name) m.push('on ' + E(it.plasmid_name)); if (a.ok) { m.push(Number(a.region_bp).toLocaleString() + ' bp region'); if (a.ta != null) m.push('anneal ' + a.ta + ' \u00B0C'); } else if (a.error) m.push('<span style="color:#c0392b">not checked</span>'); }
+    else {
+      var seq = clean(it.sequence), len = seq ? seq.length : it.length; if (len) m.push(Number(len).toLocaleString() + ' bp');
+      if (k === 'kitparts') { if (it.kit_name) m.push(E(it.kit_name)); if (it.part_type) m.push(E(it.part_type)); }
+      if (it.project) m.push(E(it.project)); var box = it.box_number || it.box_location; if (box && box !== 'None') m.push('box ' + E(box)); if (it.use && it.use !== 'None') m.push(E(it.use)); else if (it.description && k !== 'plasmids') m.push(E(String(it.description).slice(0, 60)));
+    }
+    return m.join(' \u00B7 ');
+  }
+  function paint() {
+    if (!listEl || !other()) return; var k = S2.tab, t = tabOf(k), d = S2.data[k], items = filtered(); S2.shown = items; if (S2.sel >= items.length) S2.sel = Math.max(0, items.length - 1);
+    if (countEl) countEl.textContent = d ? '(' + (S2.q.trim() ? items.length + ' of ' + d.length : d.length) + ')' : '';
+    if (!d) { listEl.innerHTML = '<div class="pf-empty">' + (S2.failed[k] ? 'Could not load the list. <a href="#" id="pf2-retry">Try again</a>' : 'Loading\u2026') + '</div>'; var r = listEl.querySelector('#pf2-retry'); if (r) r.addEventListener('click', function (e) { e.preventDefault(); load(k, true); }); return; }
+    if (!items.length) { listEl.innerHTML = '<div class="pf-empty">' + (S2.q.trim() ? 'No ' + t.noun + ' matches \u201C' + E(S2.q.trim()) + '\u201D.' : 'Nothing in this list yet.') + '</div>'; return; }
+    listEl.innerHTML = items.map(function (it, i) {
+      var seq = clean(it.sequence), h = '<div class="pf-row' + (i === S2.sel ? ' sel' : '') + '" role="option" data-i="' + i + '" data-id="' + (it.id == null ? '' : it.id) + '"><div class="pf-r1"><span class="pf-name">' + E(it.name) + '</span><span class="pf-meta">' + meta(k, it) + '</span></div>';
+      if (k === 'pairs') h += '<div class="pf-seq">F ' + E(it.fwd_name || '(deleted)') + ' \u00B7 R ' + E(it.rev_name || '(deleted)') + '</div>';
+      else if (seq) h += '<div class="pf-seq">' + E(seq.length > 160 ? seq.slice(0, 160) + '\u2026 (' + seq.length + ' bp)' : seq) + '</div>';
+      h += '<div class="pf-btns">';
+      if (k === 'pairs') h += '<button type="button" class="pf-b" data-act="seq" title="Copy both primers, name then sequence, one per line">Copy primers</button><button type="button" class="pf-b" data-act="cloning">Load into Cloning</button><button type="button" class="pf-b" data-act="open">Open in DNA manager</button>';
+      else h += '<button type="button" class="pf-b" data-act="seq">Copy sequence</button><button type="button" class="pf-b" data-act="both">Copy name + sequence</button><button type="button" class="pf-b" data-act="cloning">Open in Cloning</button><button type="button" class="pf-b" data-act="open">Open in DNA manager</button>';
+      return h + '</div></div>';
+    }).join('');
+    var cur = listEl.querySelector('.pf-row.sel'); if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: 'nearest' });
+  }
+  function setSel(i) {
+    if (!S2.shown.length) return; S2.sel = Math.max(0, Math.min(i, S2.shown.length - 1));
+    Array.prototype.forEach.call(listEl.querySelectorAll('.pf-row'), function (r) { r.classList.toggle('sel', +r.getAttribute('data-i') === S2.sel); });
+    var cur = listEl.querySelector('.pf-row.sel'); if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: 'nearest' });
+  }
+
+  /* ---- actions ---- */
+  function fallbackCopy(t) {
+    var ta = document.createElement('textarea'); ta.value = t; ta.setAttribute('readonly', ''); ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+    document.body.appendChild(ta); ta.select(); try { ta.setSelectionRange(0, t.length); } catch (e) { /* select() is enough */ }
+    var ok = false; try { ok = document.execCommand('copy'); } catch (e) { ok = false; } ta.remove(); return ok;
+  }
+  function copyText(t) {
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(t).then(function () { return true; }, function () { return fallbackCopy(t); });
+    return Promise.resolve(fallbackCopy(t));
+  }
+  async function sequenceOf(k, it) {
+    var s = clean(it.sequence); if (s) return s;
+    var t = tabOf(k); try { var d = await api('GET', '/api/cloning/sequences/' + t.type + '/' + it.id + '/parse'); return clean(d.seq || d.sequence); } catch (e) { return ''; }
+  }
+  function closePanel() { if (panel && panel.classList.contains('open') && typeof window._pfToggle === 'function') window._pfToggle(); }   // the original panel closes itself the same way before it navigates
+  function openManager(k, it) {
+    var t = tabOf(k); if (typeof navigateWith !== 'function') { say('Cannot open the DNA manager from here', true); return; }
+    closePanel();
+    if (k === 'pairs') { if (typeof _dna !== 'undefined') _dna.tab = 'pairs'; navigateWith('import_data', {}); return; }
+    navigateWith('import_data', { dnaTable: t.table, dnaId: it.id, dnaName: it.name });
+  }
+  async function act(i, how) {
+    var it = S2.shown[i], k = S2.tab; if (!it) return;
+    if (how === 'open') { openManager(k, it); return; }
+    if (how === 'cloning') {
+      if (typeof navigateWith !== 'function') return;
+      closePanel();
+      if (k === 'pairs') { window._pairPending = { id: it.id, name: it.name, plasmid_id: it.plasmid_id, fwd: { id: it.fwd_id, name: it.fwd_name, sequence: it.fwd_sequence }, rev: { id: it.rev_id, name: it.rev_name, sequence: it.rev_sequence }, at: Date.now() }; navigateWith('cloning', { type: 'plasmid', id: it.plasmid_id }); }
+      else navigateWith('cloning', { type: tabOf(k).type, id: it.id });
+      return;
+    }
+    var text, what;
+    if (k === 'pairs') {
+      if (!it.fwd_sequence || !it.rev_sequence) { say('A primer of this pair has been deleted', true); return; }
+      text = (it.fwd_name || 'forward') + '\t' + clean(it.fwd_sequence) + '\n' + (it.rev_name || 'reverse') + '\t' + clean(it.rev_sequence); what = 'both primers of ' + it.name;
+    } else {
+      var seq = await sequenceOf(k, it); if (!seq) { say(it.name + ' has no sequence to copy', true); return; }
+      text = how === 'both' ? it.name + '\t' + seq : seq; what = (how === 'both' ? 'name + sequence of ' : 'the sequence of ') + it.name + ' (' + seq.length + ' bp)';
+    }
+    copyText(text).then(function (ok) { say(ok ? 'Copied ' + what : 'Could not copy. Select the sequence and copy it by hand.', !ok); if (panel.classList.contains('open') && qEl && document.activeElement !== qEl && !window.matchMedia('(max-width:640px)').matches) qEl.focus(); });
+  }
+  function onListClick(e) {
+    var row = e.target.closest ? e.target.closest('.pf-row') : null; if (!row) return;
+    var i = +row.getAttribute('data-i'); setSel(i);
+    var b = e.target.closest ? e.target.closest('button[data-act]') : null; if (b) act(i, b.getAttribute('data-act'));
+  }
+
+  function boot() { if (!build()) { var n = 0, iv = setInterval(function () { if (build() || ++n > 40) clearInterval(iv); }, 250); } }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
+  window._pfLists = { tab: function (k) { if (build() && tabOf(k)) setTab(k, false); }, current: function () { return S2.tab; } };
+})();
+/* END (float-lists) */
+
+/* BEGIN (dna-dock) */
+(function () {
+  if (typeof api !== 'function' || typeof toast !== 'function') { if (window.console) console.warn('dna-dock: not installed, missing api/toast'); return; }
+  /* The DNA panel (Alt+P, the DNA tab on the right edge) as Cloning's sequence list, with a layout setting (dna-dock).
+     * Cloning's own "Sequences" list is retired: the \u00BB button at the top of the viewer opens this panel instead (cloning.js: _clToggleSidebar).
+     * LAYOUT (a button in the panel's title bar, and "DNA list" in Cloning's Layout menu; localStorage lab_pf_dock): free floating (as it always was) or DOCKED TO THE LEFT: stuck to the left of the page, from under the
+       header to the bottom, with the page making room for it (html.pf-dock-open pads #content; Cloning's tab bar and docked tool windows move over too). Drag its right edge for the width (lab_pf_dockw).
+       A phone always keeps the bottom sheet. While docked the panel's floating place and size (lab_primer_float) are left alone.
+     * ON CLONING, clicking a row (or Enter, or its "Open in Cloning" button) opens that entry in the viewer AND LEAVES THE PANEL OPEN, so the list works like the old sidebar; Shift+Enter copies name + sequence, Alt+Enter opens the
+       entry in the DNA manager. Primers open too. Elsewhere the panel works exactly as before (rows carry data-id for this). */
+  var LS = 'lab_pf_dock', LW = 'lab_pf_dockw', panel = null, W = 340, built = false;
+  function ls(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function put(k, v) { try { localStorage.setItem(k, String(v)); } catch (e) { /* this visit only */ } }
+  function clamp(n, a, b) { return Math.max(a, Math.min(b, n)); }
+  function narrow() { return !!(window.matchMedia && window.matchMedia('(max-width:640px)').matches); }
+  function mode() { return ls(LS) === 'left' ? 'left' : 'float'; }
+  var w0 = parseInt(ls(LW), 10); if (w0 >= 240) W = w0;
+  function maxW() { return Math.max(260, Math.min(640, Math.round(window.innerWidth * 0.6))); }
+  window._pfDockMode = mode;
+
+  (function css() {
+    if (document.getElementById('pfd-css')) return; var st = document.createElement('style'); st.id = 'pfd-css';
+    st.textContent = '#pf-panel.pf-docked{left:var(--pfd-l,0)!important;top:var(--pfd-t,60px)!important;right:auto!important;bottom:0!important;width:var(--pfd-w,340px)!important;height:auto!important;max-height:none!important;max-width:none!important;resize:none!important;border-radius:0 8px 0 0}' +
+      '#pf-panel.pf-docked .pf-head{cursor:default}.pf-dh{display:none}#pf-panel.pf-docked .pf-dh{display:block;position:absolute;top:0;bottom:0;right:0;width:9px;cursor:ew-resize;touch-action:none;z-index:6}#pf-panel.pf-docked .pf-dh::after{content:"";position:absolute;top:50%;right:2px;width:4px;height:60px;margin-top:-30px;border-radius:2px;background:#3d6b4f;opacity:.5}' +
+      'html.pf-dock-open body.cl-hdr-auto header{left:calc(var(--pfd-w,340px) + 14px)!important;width:auto!important;right:0!important}' +
+      'html.pf-dock-open #content{padding-left:calc(var(--pfd-w,340px) + 14px)}#pf-dock{font-size:.95rem}@media (max-width:640px){#pf-dock{display:none}}';
+    document.head.appendChild(st);
+  })();
+
+  var SIG = '', INAPPLY = false;
+  function apply() {
+    if (!panel || INAPPLY) return; INAPPLY = true; try { apply2(); } finally { INAPPLY = false; }
+  }
+  function apply2() {
+    var root = document.documentElement, dk = mode() === 'left' && !narrow(), open = panel.classList.contains('open'), was = !!window.__pfDocked;
+    window.__pfDocked = dk; if (panel.classList.contains('pf-docked') !== dk) panel.classList.toggle('pf-docked', dk);
+    var main = document.getElementById('main') || document.querySelector('.main'), hd = document.querySelector('header'), left = main ? Math.round(main.getBoundingClientRect().left) : 0, top = hd ? Math.round(hd.getBoundingClientRect().bottom) : 60;
+    W = clamp(W, 260, maxW()); root.style.setProperty('--pfd-l', left + 'px'); root.style.setProperty('--pfd-t', Math.max(0, top) + 'px'); root.style.setProperty('--pfd-w', W + 'px');
+    var want = dk && open; if (root.classList.contains('pf-dock-open') !== want) root.classList.toggle('pf-dock-open', want);
+    var b = document.getElementById('pf-dock'); if (b) { var g = dk ? '\u2922' : '\u21E4', t = dk ? 'Float this panel (move and resize it anywhere)' : 'Dock this panel to the left of the page'; if (b.textContent !== g) b.textContent = g; b.title = t; b.setAttribute('aria-label', t); }
+    var sg = [dk, open, left, top, W].join('|'); if (sg !== SIG) { SIG = sg; try { window.dispatchEvent(new Event('resize')); } catch (e) { /* next render */ } }          /* only when something moved: the resize listener below calls apply again */
+  }
+  window._pfSetDock = function (m) {
+    if (m !== 'left' && m !== 'float') return; put(LS, m); apply(); try { window.dispatchEvent(new Event('resize')); } catch (e) { /* next render */ }
+    var mm = document.getElementById('cldw-menu'); if (mm) mm.remove(); if (typeof toast === 'function') toast(m === 'left' ? 'The DNA list is docked to the left' : 'The DNA list floats again');
+  };
+
+  function build() {
+    if (built) return true; panel = document.getElementById('pf-panel'); if (!panel) return false; var head = panel.querySelector('.pf-head'); if (!head) return false; built = true;
+    var b = document.createElement('button'); b.type = 'button'; b.className = 'pf-ib'; b.id = 'pf-dock'; head.insertBefore(b, head.querySelector('#pf-refresh') || head.lastChild);
+    b.addEventListener('click', function () { window._pfSetDock(mode() === 'left' ? 'float' : 'left'); });
+    var dh = document.createElement('div'); dh.className = 'pf-dh'; dh.title = 'Drag to change the width'; panel.appendChild(dh);
+    dh.addEventListener('pointerdown', function (e) {
+      e.preventDefault(); var sx = e.clientX, w0 = W, done = false; try { dh.setPointerCapture(e.pointerId); } catch (x) { /* the move still works over the handle */ }
+      var mv = function (ev) { if (ev.pointerType === 'mouse' && ev.buttons === 0) { up(); return; } W = clamp(w0 + (ev.clientX - sx), 260, maxW()); document.documentElement.style.setProperty('--pfd-w', W + 'px'); };
+      var up = function () { if (done) return; done = true; ['pointermove', 'pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (n) { dh.removeEventListener(n, n === 'pointermove' ? mv : up); }); put(LW, W); try { window.dispatchEvent(new Event('resize')); } catch (x) { /* next render */ } };
+      dh.addEventListener('pointermove', mv); dh.addEventListener('pointerup', up); dh.addEventListener('pointercancel', up); dh.addEventListener('lostpointercapture', up);
+    });
+    dh.addEventListener('dblclick', function () { W = 340; put(LW, W); apply(); });
+    document.addEventListener('pointerdown', function (e) { if (window.__pfDocked && e.target.closest && e.target.closest('#pf-head') && !e.target.closest('button')) { e.stopImmediatePropagation(); } }, true);          // a docked panel is not dragged by its title bar
+    if (window.MutationObserver) new MutationObserver(function () { apply(); hint(); }).observe(panel, { attributes: true, attributeFilter: ['class'] });
+    window.addEventListener('resize', function () { apply(); }); apply(); return true;
+  }
+
+  /* ---- on Cloning: a row opens the entry in the viewer, and the panel stays ---- */
+  var TYPES = { primers: 'primer', plasmids: 'plasmid', gblocks: 'gblock', kitparts: 'kitpart', parts: 'part' };
+  function onCloning() { return typeof S !== 'undefined' && S.view === 'cloning' && typeof _clSelectSequence === 'function'; }
+  function pickMode() { return typeof S !== 'undefined' && S.view === 'sanger' && !!(window._pfPick && typeof window._pfPick.onPick === 'function'); }      // a page (Sanger) that wants the row you click: window._pfPick = {onPick(entry), isPicked(type, id), hint, button}
+  function pageMode() { return pickMode() || onCloning(); }
+  function tabKey() { return (window._pfLists && window._pfLists.current && window._pfLists.current()) || 'primers'; }
+  function openRow(row) {
+    if (!row || !pageMode()) return false; var k = tabKey(), type = TYPES[k], id = row.getAttribute('data-id'); if (!id) return false;
+    if (pickMode()) { var nm = (row.querySelector('.pf-name') || {}).textContent || ''; window._pfPick.onPick({ tab: k, type: type || '', id: parseInt(id, 10), name: nm.trim() }); return true; }
+    if (!type) return false; _clSelectSequence(type, parseInt(id, 10)); return true;
+  }
+  function hint() {
+    var f = panel && panel.querySelector('.pf-foot > span'); if (!f) return;
+    var mode = pickMode() ? 'pick' : (onCloning() ? 'cl' : ''), want = mode === 'pick' ? '\u2191\u2193 choose \u00B7 ' + (window._pfPick.hint || 'click or Enter uses it') + ' \u00B7 Shift+Enter copies name + sequence \u00B7 Alt+Enter opens it in the DNA manager \u00B7 Esc closes' : '\u2191\u2193 choose \u00B7 click or Enter opens it in Cloning \u00B7 Shift+Enter copies name + sequence \u00B7 Alt+Enter opens it in the DNA manager \u00B7 Esc closes';
+    if (mode) { if (f.getAttribute('data-c') !== mode + want) { if (!f.getAttribute('data-orig')) f.setAttribute('data-orig', f.textContent); f.setAttribute('data-c', mode + want); f.textContent = want; } }
+    else if (f.getAttribute('data-c')) { f.removeAttribute('data-c'); f.textContent = f.getAttribute('data-orig') || f.textContent; }
+  }
+  document.addEventListener('click', function (e) {
+    if (!panel || !e.target.closest || !e.target.closest('#pf-panel')) return; var row = e.target.closest('.pf-row'); if (!row || !pageMode()) return;
+    var btn = e.target.closest('button[data-act]'), a = btn && btn.getAttribute('data-act');
+    if (btn && a !== 'cloning') return;                                  // Copy / DNA manager keep doing what they say
+    if (tabKey() === 'pairs') return;                                    // a pair loads through the panel's own button
+    if (openRow(row)) { e.stopImmediatePropagation(); e.preventDefault(); Array.prototype.forEach.call(panel.querySelectorAll('.pf-row.sel'), function (r) { r.classList.remove('sel'); }); row.classList.add('sel'); }
+  }, true);
+  document.addEventListener('keydown', function (e) {
+    if (!panel || !pageMode() || e.key !== 'Enter' || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || e.target.id !== 'pf-q') return; if (tabKey() === 'pairs') return;
+    var row = panel.querySelector('.pf-row.sel'); if (openRow(row)) { e.preventDefault(); e.stopImmediatePropagation(); }
+  }, true);
+
+  /* ---- the » button's tooltip, and the entry that is open in Cloning marked in the list ---- */
+  function retitle() { Array.prototype.forEach.call(document.querySelectorAll('button[onclick*="_clToggleSidebar"]'), function (b) { var t = 'DNA lists (' + (window._sc && _sc.label ? _sc.label('primers') : 'Alt + P') + ')'; if (b.title !== t) b.title = t; }); }
+  function markCur() {
+    if (!panel) return; var cur = (typeof _cl !== 'undefined' && _cl && _cl.selected) ? _cl.selected : null, type = TYPES[tabKey()], pm = pickMode();
+    Array.prototype.forEach.call(panel.querySelectorAll('.pf-row'), function (r) {
+      var id = r.getAttribute('data-id'), on = pm ? !!(type && typeof window._pfPick.isPicked === 'function' && window._pfPick.isPicked(type, id)) : !!(cur && onCloning() && type && cur.type === type && String(cur.id) === id);
+      if (r.classList.contains('pf-cur') !== on) r.classList.toggle('pf-cur', on);
+      var b = r.querySelector('button[data-act="cloning"]'); if (b) { var want = pm ? (window._pfPick.button || 'Use') : (b.getAttribute('data-orig') || ''); if (pm && !b.getAttribute('data-orig')) b.setAttribute('data-orig', b.textContent); if (want && b.textContent !== want) b.textContent = want; }
+    });
+  }
+  (function () { var st = document.createElement('style'); st.textContent = '.pf-row.pf-cur{border-left:3px solid #5b7a5e;background:rgba(91,122,94,.1)}.pf-row.pf-cur .pf-name::after{content:" \u00B7 open";font-weight:400;font-size:.68rem;color:#5b7a5e}'; document.head.appendChild(st); })();
+  if (typeof _clSelectSequence === 'function') { var oSel = _clSelectSequence; window._clSelectSequence = _clSelectSequence = function () { var r = oSel.apply(this, arguments); setTimeout(markCur, 500); setTimeout(markCur, 1500); return r; }; }
+  var RT = null; new MutationObserver(function () { clearTimeout(RT); RT = setTimeout(function () { retitle(); markCur(); }, 60); }).observe(document.body, { childList: true, subtree: true });
+  /* one picker for choosing DNA everywhere: window._dlPick (the "Choose the vector" dialog of the Assembly designer). This adds the helper for fields that hold typed DNA NAMES (a comma list), and puts the dialog above the DNA panel. */
+  window._dnaPickInto = function (input, opts) {
+    opts = opts || {}; if (!input || typeof window._dlPick !== 'function') { toast('The DNA list is not available here', true); return; }
+    window._dlPick({ title: opts.title || 'Choose DNA from your lists', types: opts.types || ['plasmid', 'gblock', 'part', 'kitpart', 'primer'], multi: true, okLabel: 'Add', onPick: function (items) {
+      var cur = String(input.value || '').split(/[,;\n]+/).map(function (x) { return x.trim(); }).filter(Boolean), low = cur.map(function (x) { return x.toLowerCase(); });
+      items.forEach(function (it) { if (low.indexOf(String(it.name).toLowerCase()) < 0) cur.push(it.name); }); input.value = cur.join(', ');
+      input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new Event('change', { bubbles: true })); input.focus();
+    } });
+  };
+  (function () { var st = document.createElement('style'); st.textContent = '.dl-ov{z-index:9500!important}'; document.head.appendChild(st); })();
+  window._pfMark = function () { try { markCur(); hint(); } catch (e) { /* the list repaints on the next change */ } };
+  function boot() { if (!build()) { var n = 0, iv = setInterval(function () { if (build() || ++n > 40) clearInterval(iv); }, 250); } }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
+})();
+/* END (dna-dock) */
+
+/* BEGIN (pairs-dna-pick) */
+(function () {
+  /* The pair editor's Plasmid field: the shared DNA picker (window._dlPick). The drop-down stays in the editor, hidden (_dprSaveEdit reads it); choosing sets it and the name shown beside the button. */
+  window._dprPickPlasmid = function () {
+    var sel = document.getElementById('dpr-e-pl'), lab = document.getElementById('dpr-e-pln'); if (!sel) return;
+    if (typeof window._dlPick !== 'function') { toast('The DNA list is not available here', true); return; }
+    window._dlPick({ title: 'Choose the plasmid for this pair', types: ['plasmid'], multi: false, okLabel: 'Use', onPick: function (items) {
+      var p = items[0]; if (!p) return; var v = String(p.id); if (!Array.prototype.some.call(sel.options, function (o) { return o.value === v; })) sel.add(new Option(p.name, v)); sel.value = v; if (lab) lab.textContent = p.name;
+    } });
+  };
+})();
+/* END (pairs-dna-pick) */
+
+/* BEGIN (dna-hover) */
+(function () {
+  if (typeof _dna === 'undefined' || typeof navigateWith !== 'function') { if (window.console) console.warn('dna-hover: not installed, the DNA link engine was not found'); return; }
+  /* A floater for the blue-underlined DNA names (a.dna-link, made by the auto-linking engine above): hover a name and, after a moment, a card appears ABOVE it (below it when there is no room) with the entry's name, kind, USE, project and length, and three buttons:
+     DNA manager (opens that entry), Cloning (loads its sequence), Sanger (starts a new alignment with it as the reference). Cloning needs a sequence or file, Sanger a reference sequence (a plasmid or kit part with a .gb, or a gBlock / part with a sequence; never a primer),
+     so a button that cannot work is greyed. The card stays while the pointer is over the name or the card, goes when it leaves, on Escape, on scroll, or on a click. A click on the name still opens the detailed popover (which now also has Sanger). Not shown on a touch screen. */
+  /* Two things the click popover needed in any view (it only worked after the DNA manager page had been opened once): its container element, and its styles (they ship inside the DNA manager's own page and are gone when you leave it, so the names
+     also fell back to the browser's default link look). The popover's rules are loaded once into the page head (the green dashed link rule is NOT: the names are blue and underlined, set explicitly here). */
+  function ensureUi() {
+    if (!document.getElementById('dna-styles-global') && typeof _dnaStyles === 'function') {
+      var t = document.createElement('div'); t.innerHTML = _dnaStyles(); var st = t.querySelector('style');
+      if (st) { st.id = 'dna-styles-global'; st.textContent = st.textContent.replace(/a\.dna-link[^{]*\{[^}]*\}/g, ''); document.head.appendChild(st); }
+      var bl = document.createElement('style'); bl.id = 'dna-link-blue'; bl.textContent = 'a.dna-link{color:#1d5fae;text-decoration:underline;text-underline-offset:2px;cursor:pointer}a.dna-link:hover{color:#134a8c}'; document.head.appendChild(bl);
+    }
+    if (!document.getElementById('dna-popover')) { var pop = document.createElement('div'); pop.id = 'dna-popover'; pop.className = 'dna-popover'; pop.style.display = 'none'; document.body.appendChild(pop); }
+  }
+  if (typeof _dnaShowPopover === 'function') { var oShow = _dnaShowPopover; _dnaShowPopover = function () { ensureUi(); return oShow.apply(this, arguments); }; }
+  if (document.body) ensureUi(); else document.addEventListener('DOMContentLoaded', ensureUi);
+  var TYPE = { primer: 'Primer', plasmid: 'Plasmid', gblock: 'gBlock', kit_part: 'Kit part', part: 'Part' }, TABLE = { primer: 'primers', plasmid: 'plasmids', gblock: 'gblocks', kit_part: 'kit_parts', part: 'parts' };
+  var el = null, showT = null, hideT = null, cur = null, DELAY = 260, GRACE = 240;
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function CL(t) { return t === 'kit_part' ? 'kitpart' : t; }
+  function lookup(name) { var l = (_dna.nameLookup || {})[String(name || '').toLowerCase()]; return l ? { type: l.type, item: l.item } : null; }
+  function canClone(type, it) { return !!(it.gb_file || it.sequence); }
+  function canSanger(type, it) { return type !== 'primer' && !!(it.gb_file || ((type === 'gblock' || type === 'part') && it.sequence)); }
+  window._dnaGoSanger = function (type, id) { if (typeof _dnaClosePopover === 'function') _dnaClosePopover(); hide(); navigateWith('sanger', { type: type, id: id }); };
+  (function css() {
+    if (document.getElementById('dh-css')) return; var st = document.createElement('style'); st.id = 'dh-css';
+    st.textContent = '#dna-hover{position:fixed;z-index:9300;width:300px;max-width:calc(100vw - 16px);background:#fffdf9;border:1px solid #d5cec0;border-radius:10px;box-shadow:0 10px 30px rgba(60,52,42,.28);font-size:.84rem;color:#4a4139;padding:10px 12px;display:none}' +
+      '#dna-hover .dh-h{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}#dna-hover .dh-name{font-weight:700;font-size:.95rem;word-break:break-all}#dna-hover .dh-t{font-size:.64rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72}' +
+      '#dna-hover .dh-lab{font-size:.62rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;margin-top:7px}#dna-hover .dh-use{line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}#dna-hover .dh-use.none{color:#a39a8c;font-style:italic}#dna-hover .dh-m{font-size:.74rem;color:#8a7f72;margin-top:5px}' +
+      '#dna-hover .dh-b{display:flex;gap:6px;margin-top:10px}#dna-hover .dh-b button{flex:1;padding:5px 6px;border:1px solid #d5cec0;border-radius:6px;background:#faf8f4;color:#3d5a3f;cursor:pointer;font:inherit;font-size:.78rem;font-weight:600;white-space:nowrap}' +
+      '#dna-hover .dh-b button:hover:not(:disabled){background:#eef2ee;border-color:#5b7a5e}#dna-hover .dh-b button:disabled{opacity:.38;cursor:default}' +
+      '#dna-hover .dh-ar{position:absolute;width:12px;height:12px;background:#fffdf9;border:1px solid #d5cec0;transform:rotate(45deg)}#dna-hover.up .dh-ar{bottom:-7px;border-top:none;border-left:none}#dna-hover.down .dh-ar{top:-7px;border-bottom:none;border-right:none}';
+    document.head.appendChild(st);
+  })();
+  function hide() { clearTimeout(showT); clearTimeout(hideT); if (el) el.style.display = 'none'; cur = null; }
+  function show(link) {
+    var l = lookup(link.getAttribute('data-dna-name')); if (!l) return; var it = l.item, type = l.type;
+    if (!el) { el = document.createElement('div'); el.id = 'dna-hover'; el.setAttribute('role', 'tooltip'); document.body.appendChild(el); el.addEventListener('click', onBtn); }
+    var use = String(it.use || it.description || '').trim(), meta = [];
+    if (it.project) meta.push(E(it.project) + (it.subcategory ? ' \u203A ' + E(it.subcategory) : '')); var n = it.sequence ? String(it.sequence).length : it.length; if (n) meta.push(n + (type === 'primer' ? ' nt' : ' bp')); if (it.antibiotic_resistance || it.resistance) meta.push(E(it.antibiotic_resistance || it.resistance));
+    var cl = canClone(type, it), sg = canSanger(type, it);
+    el.innerHTML = '<div class="dh-h"><span class="dh-name">' + E(it.name) + '</span><span class="dh-t">' + (TYPE[type] || E(type)) + '</span></div><div class="dh-lab">Use</div><div class="dh-use' + (use ? '' : ' none') + '">' + (use ? E(use) : 'No use recorded') + '</div>' + (meta.length ? '<div class="dh-m">' + meta.join(' \u00B7 ') + '</div>' : '') +
+      '<div class="dh-b"><button type="button" data-a="dna" title="Open this entry in the DNA manager">DNA manager</button><button type="button" data-a="cloning"' + (cl ? '' : ' disabled') + ' title="' + (cl ? 'Open its sequence in Cloning' : 'It has no sequence or file to open') + '">Cloning</button><button type="button" data-a="sanger"' + (sg ? '' : ' disabled') + ' title="' + (sg ? 'Start a Sanger alignment against it' : (type === 'primer' ? 'A primer cannot be a Sanger reference' : 'It has no reference sequence (.gb) yet')) + '">Sanger</button></div><div class="dh-ar"></div>';
+    el.setAttribute('data-type', type); el.setAttribute('data-id', it.id); el.setAttribute('data-name', it.name); el.style.display = 'block'; cur = link;
+    var r = link.getBoundingClientRect(), w = el.offsetWidth, h = el.offsetHeight, up = r.top - h - 12 >= 8, top = up ? r.top - h - 12 : r.bottom + 12, left = Math.max(8, Math.min(r.left + r.width / 2 - w / 2, window.innerWidth - w - 8));
+    el.className = up ? 'up' : 'down'; el.style.top = top + 'px'; el.style.left = left + 'px'; el.querySelector('.dh-ar').style.left = Math.max(14, Math.min(r.left + r.width / 2 - left - 6, w - 26)) + 'px';
+  }
+  function onBtn(e) {
+    var b = e.target.closest && e.target.closest('button[data-a]'); if (!b || b.disabled) return; var a = b.getAttribute('data-a'), type = el.getAttribute('data-type'), id = parseInt(el.getAttribute('data-id'), 10), name = el.getAttribute('data-name'); hide();
+    if (a === 'dna') navigateWith('import_data', { dnaTable: TABLE[type], dnaId: id, dnaName: name });
+    else if (a === 'cloning') { if (typeof _dnaGoCloning === 'function') _dnaGoCloning(CL(type), id); else navigateWith('cloning', { type: CL(type), id: id }); }
+    else if (a === 'sanger') navigateWith('sanger', { type: CL(type), id: id });
+  }
+  var noHover = !!(window.matchMedia && window.matchMedia('(hover: none)').matches);
+  document.addEventListener('mouseover', function (e) {
+    if (noHover) return; var a = e.target.closest && e.target.closest('a.dna-link'), h = e.target.closest && e.target.closest('#dna-hover');
+    if (h) { clearTimeout(hideT); return; } if (!a) return; clearTimeout(hideT);
+    if (cur === a && el && el.style.display === 'block') return; clearTimeout(showT); showT = setTimeout(function () { if (a.isConnected) show(a); }, DELAY);
+  });
+  document.addEventListener('mouseout', function (e) {
+    var a = e.target.closest && e.target.closest('a.dna-link'), h = e.target.closest && e.target.closest('#dna-hover'); if (!a && !h) return; clearTimeout(showT); clearTimeout(hideT); hideT = setTimeout(hide, GRACE);
+  });
+  document.addEventListener('click', function (e) { if (e.target.closest && e.target.closest('#dna-hover')) return; hide(); }, true);
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') hide(); });
+  window.addEventListener('scroll', hide, true); window.addEventListener('resize', hide);
+})();
+/* END (dna-hover) */

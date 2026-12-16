@@ -1349,3 +1349,483 @@ registerView('circuits', function(container) {
     }, 0);
   }
 }, {wide: true});
+
+/* BEGIN (circuits-plus) */
+(function () {
+  var need = ['_cdRenderCanvas', '_cdAddPart', '_cdRenderInspector', '_cdRenderComposite', '_cdDrawSymbol', '_cdRenderSeqPanel', '_cdRenderSeqViz', '_cdAssignSeq', '_cdRender', '_cdDeletePart', '_cdSelectPart', '_cdOpenSeqPanel', '_cdGetSelSeq', '_cdSelLen'];
+  var missing = need.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length || typeof _cd === 'undefined' || typeof SBOL_PARTS === 'undefined') { if (window.console) console.warn('circuits-plus: not installed, missing ' + (missing.join(', ') || '_cd / SBOL_PARTS')); return; }
+  /* Circuit designer, stage 1 (circuits-plus).
+     DESIGNING: a Cassette menu (expression cassette, tagged protein, inducible, operon, ...) drops a whole set of parts in at once; new parts go in AFTER the selected part (a switch makes them go at the end, as they used to);
+       Duplicate (button or Ctrl+D); Undo / Redo (buttons, Ctrl+Z, Ctrl+Y); a canvas you can zoom (- / + / Fit) and scroll, at a size you can read.
+     DIAGRAM: labels are written in full (long ones wrap onto two lines), each transcription unit (a promoter through its terminator, or up to the next promoter) gets a bracket with a name you can change,
+       regulation arrows (a part activates or represses another: set in the inspector), PNG export beside SVG.
+     JOINED REGIONS: in "Assign Sequence" you can add several regions of the sequence you are browsing (the current selection, or any annotation of it) and use them as ONE part; the DNA between them is skipped.
+     Part fields added (saved with the design like the rest): regs [{to: part id, kind: 'activates' | 'represses'}], tu (a promoter's unit name), regions [{start, end, name}] (what a joined part was made from).
+     Wraps _cdRenderCanvas (replaced), _cdAddPart (replaced), _cdRenderInspector, _cdDeletePart, _cdSetDir, _cdToggleEnabled, _cdClearSeq, _cdAssignSeq, _cdRender, _cdRenderSeqPanel, _cdRenderSeqViz, _cdExportSVG. */
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function ls(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function put(k, v) { try { localStorage.setItem(k, String(v)); } catch (e) { /* this visit only */ } }
+  function clamp(n, a, b) { return Math.max(a, Math.min(b, n)); }
+  function say(m) { if (typeof toast === 'function') toast(m); }
+  _cd.zoom = parseFloat(ls('lab_cd_zoom')) > 0 ? parseFloat(ls('lab_cd_zoom')) : 1; _cd.zoomFit = ls('lab_cd_zfit') === '1'; _cd.addMode = ls('lab_cd_add') === 'end' ? 'end' : 'after'; _cd.regions = [];
+
+  /* ---- undo / redo ---- */
+  var HIST = { u: [], r: [] };
+  function snap() { return JSON.stringify({ parts: _cd.parts, name: _cd.name, sel: _cd.selectedIdx, nextId: _cd.nextId }); }
+  function pushUndo() { var s = snap(); if (HIST.u.length && HIST.u[HIST.u.length - 1] === s) return; HIST.u.push(s); if (HIST.u.length > 80) HIST.u.shift(); HIST.r.length = 0; }
+  function refreshAll() { _cdRenderCanvas(); _cdRenderInspector(); _cdRenderComposite(); var ni = document.getElementById('cd-name-input'); if (ni && ni.value !== _cd.name) ni.value = _cd.name; }
+  function restore(s) { var o = JSON.parse(s); _cd.parts = o.parts || []; _cd.name = o.name; _cd.nextId = o.nextId || 1; _cd.selectedIdx = (o.sel !== null && o.sel < _cd.parts.length) ? o.sel : null; _cd.dirty = true; refreshAll(); }
+  window.cdUndo = function () { if (!HIST.u.length) { say('Nothing to undo'); return; } HIST.r.push(snap()); restore(HIST.u.pop()); };
+  window.cdRedo = function () { if (!HIST.r.length) { say('Nothing to redo'); return; } HIST.u.push(snap()); restore(HIST.r.pop()); };
+  ['_cdDeletePart:cdDeletePart', '_cdSetDir:cdSetDir', '_cdToggleEnabled:cdToggleEnabled', '_cdClearSeq:cdClearSeq', '_cdAssignSeq:'].forEach(function (pair) {
+    var n = pair.split(':'), o = window[n[0]]; if (typeof o !== 'function') return;
+    var w = function () { pushUndo(); return o.apply(this, arguments); }; window[n[0]] = w; if (n[1]) window[n[1]] = w;
+  });
+  var oRender = _cdRender;
+  window._cdRender = _cdRender = function () { HIST.u.length = 0; HIST.r.length = 0; return oRender.apply(this, arguments); };       // a new, loaded or re-opened design starts with a clean history
+  document.addEventListener('keydown', function (e) {
+    if (!document.getElementById('circuits-view') || !(e.ctrlKey || e.metaKey)) return;
+    var t = e.target, tag = t && t.tagName; if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (t && t.isContentEditable)) return;
+    var panel = document.getElementById('cd-seq-panel'); if (panel && panel.style.display !== 'none' && panel.style.display !== '') return;
+    var k = String(e.key).toLowerCase();
+    if (k === 'z' && !e.shiftKey) { e.preventDefault(); cdUndo(); } else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); cdRedo(); } else if (k === 'd') { e.preventDefault(); cdDup(); }
+  });
+
+  /* ---- adding, inserting, duplicating ---- */
+  function mkPart(key) { var def = SBOL_PARTS.filter(function (p) { return p.key === key; })[0]; return def ? { id: _cd.nextId++, type: key, name: def.name, color: def.color, seq: '', seqSource: '', direction: 1, enabled: true } : null; }
+  function insertAt() { return (_cd.addMode === 'after' && _cd.selectedIdx !== null && _cd.selectedIdx >= 0 && _cd.selectedIdx < _cd.parts.length) ? _cd.selectedIdx + 1 : _cd.parts.length; }
+  function insertParts(keys, focusKey) {
+    var list = keys.map(mkPart).filter(Boolean); if (!list.length) return; pushUndo();
+    var at = insertAt(); Array.prototype.splice.apply(_cd.parts, [at, 0].concat(list));
+    var f = focusKey ? keys.indexOf(focusKey) : 0; _cd.selectedIdx = at + (f < 0 ? 0 : f); _cd.dirty = true; refreshAll();
+  }
+  window._cdAddPart = _cdAddPart = window.cdAddPart = function (key) { insertParts([key]); };
+  var CASSETTES = [
+    ['Expression cassette', ['promoter', 'rbs', 'cds', 'terminator']],
+    ['Tagged protein', ['promoter', 'rbs', 'cds', 'tag', 'terminator']],
+    ['Inducible (promoter + operator)', ['promoter', 'operator', 'rbs', 'cds', 'terminator']],
+    ['Two-gene operon', ['promoter', 'rbs', 'cds', 'rbs', 'cds', 'terminator']],
+    ['Cassette with insulators', ['insulator', 'promoter', 'rbs', 'cds', 'terminator', 'insulator']]
+  ];
+  window.cdCassette = function (i) { var c = CASSETTES[parseInt(i, 10)]; if (c) insertParts(c[1], 'cds'); };
+  window.cdAddMode = function (m) { _cd.addMode = m === 'end' ? 'end' : 'after'; put('lab_cd_add', _cd.addMode); _cdRenderCanvas(); };
+  window.cdDup = function () {
+    var i = _cd.selectedIdx; if (i === null || !_cd.parts[i]) { say('Select a part first'); return; } pushUndo();
+    var c = JSON.parse(JSON.stringify(_cd.parts[i])); c.id = _cd.nextId++; delete c.regs; _cd.parts.splice(i + 1, 0, c); _cd.selectedIdx = i + 1; _cd.dirty = true; refreshAll();
+  };
+
+  /* ---- zoom ---- */
+  window.cdZoom = function (d) { _cd.zoomFit = false; put('lab_cd_zfit', 0); _cd.zoom = clamp(Math.round((_cd.zoom + d * 0.15) * 100) / 100, 0.4, 2.5); put('lab_cd_zoom', _cd.zoom); _cdRenderCanvas(); };
+  window.cdZoomFit = function () { _cd.zoomFit = !_cd.zoomFit; put('lab_cd_zfit', _cd.zoomFit ? 1 : 0); _cdRenderCanvas(); };
+
+  /* ---- transcription units and regulation ---- */
+  function tus() {
+    var out = [], cur = null;
+    _cd.parts.forEach(function (p, i) {
+      if (p.type === 'promoter') { if (cur) { cur.end = i - 1; out.push(cur); } cur = { start: i, end: i, pi: i, name: p.tu || ('TU ' + (out.length + 1)) }; }
+      else if (cur) { cur.end = i; if (p.type === 'terminator') { out.push(cur); cur = null; } }
+    });
+    if (cur) out.push(cur); return out;
+  }
+  function cleanRegs() { var ids = {}; _cd.parts.forEach(function (p) { ids[p.id] = 1; }); _cd.parts.forEach(function (p) { if (Array.isArray(p.regs)) p.regs = p.regs.filter(function (r) { return ids[r.to] && r.to !== p.id; }); }); }
+  var FS = 10, CW = 6.3;
+  function lines(name) { var n = String(name == null ? '' : name); if (n.length <= 18) return [n]; var cut = n.lastIndexOf(' ', 18); if (cut < 6) cut = 18; return [n.slice(0, cut).trim(), n.slice(cut).trim()]; }
+
+  /* ---- the canvas ---- */
+  function bar(zShown) {
+    var b = 'padding:3px 9px;border:1px solid #d5cec0;border-radius:4px;background:#faf8f4;cursor:pointer;font:inherit;font-size:.78rem;color:#4a4139';
+    var on = 'padding:3px 9px;border:1px solid #5b7a5e;border-radius:4px;background:#5b7a5e;cursor:pointer;font:inherit;font-size:.78rem;color:#fff';
+    return '<div class="cdp-bar" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">' +
+      '<button type="button" onclick="cdUndo()" style="' + b + '" title="Undo (Ctrl+Z)" aria-label="Undo">\u21b6</button><button type="button" onclick="cdRedo()" style="' + b + '" title="Redo (Ctrl+Y)" aria-label="Redo">\u21b7</button>' +
+      '<span style="width:1px;height:18px;background:#d5cec0"></span>' +
+      '<select onchange="cdCassette(this.value);this.value=\'\'" style="' + b + '" title="Add a whole set of parts at once" aria-label="Add a cassette"><option value="">\uff0b Cassette\u2026</option>' + CASSETTES.map(function (c, i) { return '<option value="' + i + '">' + E(c[0]) + '</option>'; }).join('') + '</select>' +
+      '<span style="font-size:.72rem;color:#8a7f72">New parts go</span><button type="button" onclick="cdAddMode(\'after\')" style="' + (_cd.addMode === 'after' ? on : b) + '" title="Put new parts after the selected part">after selected</button><button type="button" onclick="cdAddMode(\'end\')" style="' + (_cd.addMode === 'end' ? on : b) + '" title="Always put new parts at the end">at the end</button>' +
+      '<button type="button" onclick="cdDup()" style="' + b + '" title="Copy the selected part (Ctrl+D)">\u29c9 Duplicate</button>' +
+      '<span style="margin-left:auto;display:flex;gap:4px;align-items:center"><button type="button" onclick="cdZoom(-1)" style="' + b + '" aria-label="Zoom out" title="Zoom out">\u2212</button><span style="min-width:42px;text-align:center;font-size:.78rem;color:#4a4139" id="cdp-zoom">' + Math.round(zShown * 100) + '%</span><button type="button" onclick="cdZoom(1)" style="' + b + '" aria-label="Zoom in" title="Zoom in">+</button>' +
+      '<button type="button" onclick="cdZoomFit()" style="' + (_cd.zoomFit ? on : b) + '" title="Fit the whole design in the window">Fit</button><button type="button" onclick="cdExportPNG()" style="' + b + '" title="Download the diagram as a PNG picture">PNG</button></span></div>';
+  }
+  window._cdRenderCanvas = _cdRenderCanvas = function () {
+    var el = document.getElementById('cd-canvas'); if (!el) return;
+    cleanRegs();
+    var parts = _cd.parts, slots = [], x = 24, maxLines = 1;
+    parts.forEach(function (p) { var L = lines(p.name), w = Math.max(62, Math.max.apply(null, L.map(function (l) { return l.length * CW; })) + 14); maxLines = Math.max(maxLines, L.length); slots.push({ x: x, w: w, cx: x + w / 2, L: L }); x += w + 4; });
+    var totalW = Math.max(x + 20, 420);
+    var arcs = [];
+    parts.forEach(function (p, i) { (p.regs || []).forEach(function (r) { var j = -1; parts.forEach(function (q, k) { if (q.id === r.to) j = k; }); if (j >= 0 && j !== i) arcs.push({ i: i, j: j, kind: r.kind === 'represses' ? 'represses' : 'activates' }); }); });
+    arcs.forEach(function (a, k) { var lo = Math.min(a.i, a.j), hi = Math.max(a.i, a.j), lvl = 0; for (var m = 0; m < k; m++) { var o = arcs[m], ol = Math.min(o.i, o.j), oh = Math.max(o.i, o.j); if (ol < hi && lo < oh) lvl++; } a.h = Math.min(70, 24 + 0.1 * Math.abs(slots[a.i].cx - slots[a.j].cx)) + lvl * 15; });
+    var topPad = arcs.length ? Math.max.apply(null, arcs.map(function (a) { return a.h; })) + 30 : 22, baseY = topPad + 44, units = tus();
+    var labelBottom = baseY + 38 + 12 * maxLines, bracketY = labelBottom + 8, h = units.length ? bracketY + 30 : labelBottom + 14;
+    var z = _cd.zoom; if (_cd.zoomFit) z = clamp(((el.clientWidth || 900) - 34) / totalW, 0.1, 2.5);          // Fit may go as small as it must (on a phone the canvas is narrow)
+    var s = '<svg id="cd-svg" xmlns="http://www.w3.org/2000/svg" width="' + Math.round(totalW * z) + '" height="' + Math.round(h * z) + '" viewBox="0 0 ' + totalW + ' ' + h + '" style="display:block;cursor:default;max-width:none">';
+    if (parts.length) s += '<line x1="12" y1="' + baseY + '" x2="' + (totalW - 18) + '" y2="' + baseY + '" stroke="#8a7f72" stroke-width="2.5"/>';
+    arcs.forEach(function (a) {                                                                     // regulation arrows above the parts
+      var x1 = slots[a.i].cx, x2 = slots[a.j].cx, y0 = baseY - 42, col = a.kind === 'represses' ? '#c0392b' : '#2e8b57';
+      s += '<path class="cdp-reg" data-kind="' + a.kind + '" d="M ' + x1 + ' ' + y0 + ' Q ' + ((x1 + x2) / 2) + ' ' + (y0 - 2 * a.h) + ' ' + x2 + ' ' + (y0 - 2) + '" fill="none" stroke="' + col + '" stroke-width="1.8"/>';
+      s += a.kind === 'represses' ? '<line x1="' + (x2 - 8) + '" y1="' + (y0 - 2) + '" x2="' + (x2 + 8) + '" y2="' + (y0 - 2) + '" stroke="' + col + '" stroke-width="2.4"/>' : '<polygon points="' + x2 + ',' + (y0 + 1) + ' ' + (x2 - 5) + ',' + (y0 - 9) + ' ' + (x2 + 5) + ',' + (y0 - 9) + '" fill="' + col + '"/>';
+    });
+    parts.forEach(function (p, i) {
+      var sl = slots[i], op = p.enabled === false ? '0.3' : '1', hit = 76 + 12 * (sl.L.length - 1);
+      if (_cd.selectedIdx === i) s += '<rect class="cdp-ui" x="' + (sl.x - 1) + '" y="' + (baseY - 40) + '" width="' + (sl.w + 2) + '" height="' + (hit + 4) + '" rx="5" fill="' + p.color + '" fill-opacity="0.13" stroke="' + p.color + '" stroke-width="1.5"/>';
+      s += '<g opacity="' + op + '">' + _cdDrawSymbol(p.type, sl.cx - 25, baseY, p.color, p.direction, !!p.seq);
+      sl.L.forEach(function (l, k) { s += '<text class="cdp-lbl" x="' + sl.cx + '" y="' + (baseY + 38 + 12 * k) + '" text-anchor="middle" font-size="' + FS + '" font-family="SF Mono,Monaco,Consolas,monospace" fill="#4a4139">' + E(l) + '</text>'; });
+      s += '</g>';
+      s += '<rect class="cdp-ui" x="' + sl.x + '" y="' + (baseY - 38) + '" width="' + sl.w + '" height="' + hit + '" fill="transparent" data-idx="' + i + '" style="cursor:pointer"/>';      // the click target is ON TOP of the drawing, so clicking the glyph itself selects the part
+    });
+    units.forEach(function (u) {                                                                      // a bracket under each transcription unit
+      var x1 = slots[u.start].x + 2, x2 = slots[u.end].x + slots[u.end].w - 2, mid = (x1 + x2) / 2;
+      s += '<path class="cdp-tu" d="M ' + x1 + ' ' + (bracketY - 6) + ' L ' + x1 + ' ' + bracketY + ' L ' + x2 + ' ' + bracketY + ' L ' + x2 + ' ' + (bracketY - 6) + '" fill="none" stroke="#a89e91" stroke-width="1.4"/>';
+      s += '<text class="cdp-tulbl" x="' + mid + '" y="' + (bracketY + 14) + '" text-anchor="middle" font-size="10" font-family="-apple-system,Segoe UI,sans-serif" font-weight="600" fill="#6f655a">' + E(u.name) + '</text>';
+    });
+    s += '</svg>';
+    var legend = arcs.length ? '<div style="font-size:.7rem;color:#8a7f72;margin-top:4px"><span style="color:#2e8b57">\u25b2 activates</span> &nbsp; <span style="color:#c0392b">\u22a3 represses</span></div>' : '';
+    el.innerHTML = bar(z) + '<div id="cdp-scroll" style="overflow-x:auto;padding-bottom:4px">' + s + '</div>' + legend;
+    if (!el._cdpBound) {                                                                              // one delegated set of handlers per canvas element
+      el._cdpBound = true;
+      el.addEventListener('click', function (e) { var t = e.target; if (t && t.getAttribute && t.getAttribute('data-idx') !== null) { e.stopPropagation(); _cdSelectPart(parseInt(t.getAttribute('data-idx'), 10)); return; } if (t && t.closest && (t.closest('.cdp-bar') || t.closest('.cdp-legend'))) return; if (_cd.selectedIdx !== null) { _cd.selectedIdx = null; _cdRenderInspector(); _cdRenderCanvas(); } });
+      el.addEventListener('dblclick', function (e) { var t = e.target; if (t && t.getAttribute && t.getAttribute('data-idx') !== null) { e.stopPropagation(); _cdOpenSeqPanel(parseInt(t.getAttribute('data-idx'), 10)); } });
+      el.addEventListener('mousedown', function (e) { var t = e.target; if (t && t.getAttribute && t.getAttribute('data-idx') !== null) { _cd.dragIdx = parseInt(t.getAttribute('data-idx'), 10); _cd.dragStartX = e.clientX; _cd._preDrag = snap(); } });
+    }
+  };
+  document.addEventListener('mouseup', function () { if (_cd._preDrag) { if (_cd._preDrag !== snap()) { HIST.u.push(_cd._preDrag); if (HIST.u.length > 80) HIST.u.shift(); HIST.r.length = 0; } _cd._preDrag = null; } });
+  window.addEventListener('resize', function () { if (_cd.zoomFit && document.getElementById('cd-canvas')) _cdRenderCanvas(); });
+
+  /* ---- export: SVG and PNG at the design's own size, without the selection box ---- */
+  function svgText() {
+    var s = document.getElementById('cd-svg'); if (!s) return null; var c = s.cloneNode(true), vb = s.viewBox.baseVal, ns = 'http://www.w3.org/2000/svg';
+    Array.prototype.forEach.call(c.querySelectorAll('.cdp-ui'), function (n) { n.remove(); });
+    c.setAttribute('width', Math.round(vb.width * 1.5)); c.setAttribute('height', Math.round(vb.height * 1.5)); c.removeAttribute('style');
+    var bg = document.createElementNS(ns, 'rect'); bg.setAttribute('width', vb.width); bg.setAttribute('height', vb.height); bg.setAttribute('fill', '#ffffff'); c.insertBefore(bg, c.firstChild);
+    return { text: new XMLSerializer().serializeToString(c), w: vb.width, h: vb.height };
+  }
+  function fname(ext) { return (_cd.name || 'circuit').replace(/[^\w\-]+/g, '_') + '.' + ext; }
+  function download(blob, name) { var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); setTimeout(function () { a.remove(); URL.revokeObjectURL(a.href); }, 500); }
+  window._cdExportSVG = _cdExportSVG = window.cdExportSVG = function () { var o = svgText(); if (!o) { say('No canvas to export'); return; } download(new Blob([o.text], { type: 'image/svg+xml' }), fname('svg')); say('SVG exported'); };
+  window.cdExportPNG = function () {
+    var o = svgText(); if (!o) { say('No canvas to export'); return; } var img = new Image();
+    img.onload = function () { var cv = document.createElement('canvas'), sc = 2; cv.width = Math.round(o.w * sc); cv.height = Math.round(o.h * sc); var cx = cv.getContext('2d'); cx.fillStyle = '#fff'; cx.fillRect(0, 0, cv.width, cv.height); cx.drawImage(img, 0, 0, cv.width, cv.height); cv.toBlob(function (b) { if (b) { download(b, fname('png')); say('PNG exported'); } else say('Could not make the PNG'); }, 'image/png'); };
+    img.onerror = function () { say('Could not make the PNG'); }; img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(o.text);
+  };
+
+  /* ---- inspector: duplicate, unit name, regulation, joined regions ---- */
+  var oInsp = _cdRenderInspector;
+  window._cdRenderInspector = _cdRenderInspector = function () {
+    oInsp.apply(this, arguments);
+    try {
+      var el = document.getElementById('cd-inspector'), p = _cd.selectedIdx !== null ? _cd.parts[_cd.selectedIdx] : null, box = el && el.firstElementChild; if (!p || !box) return;
+      ['cd-part-name', 'cd-part-color'].forEach(function (id) { var i = document.getElementById(id); if (i) i.addEventListener('focus', pushUndo); });
+      var sel = 'padding:3px 6px;border:1px solid #d5cec0;border-radius:4px;background:#fff;font:inherit;font-size:.8rem', btn = 'padding:3px 10px;border:1px solid #d5cec0;border-radius:4px;background:#faf8f4;cursor:pointer;font:inherit;font-size:.8rem;color:#4a4139';
+      var others = _cd.parts.map(function (q, i) { return i === _cd.selectedIdx ? '' : '<option value="' + q.id + '">' + (i + 1) + '. ' + E(q.name) + '</option>'; }).join('');
+      var regs = (p.regs || []).map(function (r, k) { var q = _cd.parts.filter(function (x) { return x.id === r.to; })[0]; return q ? '<span style="display:inline-flex;gap:4px;align-items:center;margin:2px 8px 2px 0;font-size:.8rem;color:' + (r.kind === 'represses' ? '#c0392b' : '#2e8b57') + '">' + (r.kind === 'represses' ? '\u22a3 represses' : '\u25b2 activates') + ' <b>' + E(q.name) + '</b><button type="button" onclick="cdRegDel(' + k + ')" style="border:none;background:none;cursor:pointer;color:#8a7f72" aria-label="Remove">\u00d7</button></span>' : ''; }).join('');
+      var h = '<div id="cdp-ext" style="margin-top:10px;border-top:1px solid #d5cec0;padding-top:8px;font-size:.8rem;color:#4a4139">' +
+        (p.type === 'promoter' ? '<div style="display:flex;gap:8px;align-items:center;margin-bottom:6px"><label style="font-size:.72rem;text-transform:uppercase;letter-spacing:.12em;color:#8a7f72">Transcription unit</label><input id="cdp-tu" type="text" value="' + E(p.tu || '') + '" placeholder="TU name (shown under the unit)" style="' + sel + ';flex:1;max-width:260px" oninput="cdTuName(this.value)"></div>' : '') +
+        '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><label style="font-size:.72rem;text-transform:uppercase;letter-spacing:.12em;color:#8a7f72">Regulates</label>' + (others ? '<select id="cdp-reg-to" style="' + sel + '" aria-label="Regulates">' + others + '</select><select id="cdp-reg-kind" style="' + sel + '" aria-label="How"><option value="activates">activates</option><option value="represses">represses</option></select><button type="button" onclick="cdRegAdd()" style="' + btn + '">+ Add arrow</button>' : '<span style="color:#8a7f72">add another part first</span>') + '</div>' +
+        (regs ? '<div style="margin-top:4px">' + regs + '</div>' : '') +
+        (p.regions && p.regions.length ? '<div style="margin-top:6px;color:#8a7f72">Joined from ' + p.regions.length + ' regions: ' + p.regions.map(function (r) { return E(r.name || 'region') + ' (' + r.start + '\u2013' + r.end + ')'; }).join(' + ') + '</div>' : '') + '</div>';
+      box.insertAdjacentHTML('beforeend', h);
+      var tuIn = document.getElementById('cdp-tu'); if (tuIn) tuIn.addEventListener('focus', pushUndo);
+    } catch (e) { if (window.console) console.warn('circuits-plus:', e && e.message ? e.message : e); }
+  };
+  window.cdRegAdd = function () {
+    var p = _cd.parts[_cd.selectedIdx], to = document.getElementById('cdp-reg-to'), kind = document.getElementById('cdp-reg-kind'); if (!p || !to || !to.value) return; pushUndo();
+    if (!Array.isArray(p.regs)) p.regs = []; var id = parseInt(to.value, 10); p.regs = p.regs.filter(function (r) { return r.to !== id; }); p.regs.push({ to: id, kind: kind.value === 'represses' ? 'represses' : 'activates' });
+    _cd.dirty = true; _cdRenderCanvas(); _cdRenderInspector();
+  };
+  window.cdRegDel = function (k) { var p = _cd.parts[_cd.selectedIdx]; if (!p || !p.regs) return; pushUndo(); p.regs.splice(k, 1); _cd.dirty = true; _cdRenderCanvas(); _cdRenderInspector(); };
+  window.cdTuName = function (v) { var p = _cd.parts[_cd.selectedIdx]; if (!p) return; p.tu = v; _cd.dirty = true; _cdRenderCanvas(); };
+
+  /* ---- joined regions in the Assign Sequence panel ---- */
+  function regionsHtml() {
+    var parsed = _cd.browseParsed, b = 'padding:4px 10px;border:1px solid #d5cec0;border-radius:4px;background:#faf8f4;cursor:pointer;font:inherit;font-size:.8rem;color:#4a4139';
+    var anns = (parsed && parsed.annotations) || [];
+    var total = _cd.regions.reduce(function (n, r) { return n + r.len; }, 0);
+    var h = '<div style="font-size:.72rem;text-transform:uppercase;letter-spacing:.12em;color:#8a7f72;margin-bottom:4px">Join regions into one part <span style="text-transform:none;letter-spacing:0">(the DNA between them is skipped)</span></div>' +
+      '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' +
+      (anns.length ? '<select id="cdp-ann" style="padding:4px 6px;border:1px solid #d5cec0;border-radius:4px;background:#fff;font:inherit;font-size:.8rem;max-width:240px" aria-label="Annotation">' + anns.map(function (a, i) { return '<option value="' + i + '">' + E(a.name || 'feature') + ' (' + a.start + '\u2013' + a.end + ')</option>'; }).join('') + '</select><button type="button" onclick="cdRegionAddAnn()" style="' + b + '">+ Add annotation</button>' : '<span style="font-size:.8rem;color:#8a7f72">' + (parsed ? 'This sequence has no annotations. ' : 'Load a sequence first. ') + '</span>') +
+      '<button type="button" onclick="cdRegionAddSel()" style="' + b + '">+ Add selection</button></div>';
+    if (_cd.regions.length) {
+      h += '<div id="cdp-region-list" style="margin-top:6px">' + _cd.regions.map(function (r, i) { return '<div class="cdp-region" style="display:flex;gap:6px;align-items:center;padding:2px 0;font-size:.82rem"><span style="color:#8a7f72;min-width:16px">' + (i + 1) + '.</span><span style="flex:1"><b>' + E(r.name) + '</b> <span style="color:#8a7f72">' + r.start + '\u2013' + r.end + ' \u00b7 ' + r.len + ' bp</span>' + (r.rc ? ' <span style="color:#c0392b;font-size:.75rem">reverse complement</span>' : '') + '</span>' +
+        '<button type="button" onclick="cdRegionRc(' + i + ')" style="' + b + ';padding:1px 7px' + (r.rc ? ';background:#fbe9e7;border-color:#e0a99f' : '') + '" title="Use the reverse complement of this region" aria-label="Reverse complement of this region">\u21c4</button><button type="button" onclick="cdRegionMove(' + i + ',-1)" style="' + b + ';padding:1px 7px" aria-label="Move up">\u25b2</button><button type="button" onclick="cdRegionMove(' + i + ',1)" style="' + b + ';padding:1px 7px" aria-label="Move down">\u25bc</button><button type="button" onclick="cdRegionDel(' + i + ')" style="' + b + ';padding:1px 7px;color:#c0392b" aria-label="Remove">\u00d7</button></div>'; }).join('') + '</div>' +
+        '<div style="display:flex;gap:6px;margin-top:6px;align-items:center"><button type="button" id="cdp-region-use" onclick="cdRegionUse()" style="padding:4px 12px;border:1px solid #5b7a5e;border-radius:4px;background:#5b7a5e;color:#fff;cursor:pointer;font:inherit;font-size:.82rem">Use joined regions (' + _cd.regions.length + ', ' + total + ' bp)</button><button type="button" onclick="cdRegionClear()" style="' + b + '">Clear</button></div>';
+    }
+    return h;
+  }
+  function injectRegions() {
+    var ctr = document.getElementById('cd-seq-controls'); if (!ctr) return; var old = document.getElementById('cdp-regions'); if (old) old.remove();
+    var d = document.createElement('div'); d.id = 'cdp-regions'; d.style.cssText = 'margin-top:10px;border-top:1px solid #d5cec0;padding-top:10px'; d.innerHTML = regionsHtml();
+    var paste = document.getElementById('cd-paste-seq'), anchor = paste ? paste.parentNode : null; if (anchor && anchor.parentNode === ctr) ctr.insertBefore(d, anchor); else ctr.appendChild(d);
+  }
+  var oPanel = _cdRenderSeqPanel;
+  window._cdRenderSeqPanel = _cdRenderSeqPanel = function () { _cd.regions = []; var r = oPanel.apply(this, arguments); try { injectRegions(); } catch (e) { /* the panel works without it */ } return r; };
+  var oViz = _cdRenderSeqViz;
+  window._cdRenderSeqViz = _cdRenderSeqViz = function (parsed) {
+    var key = parsed ? parsed.name + '|' + parsed.length : ''; if (_cd._regKey !== key) { _cd._regKey = key; _cd.regions = []; }
+    var r = oViz.apply(this, arguments); try { injectRegions(); } catch (e) { /* the panel works without it */ } return r;
+  };
+  function addRegion(start, end, name) {
+    var parsed = _cd.browseParsed; if (!parsed) { say('Load a sequence first'); return; }
+    var len = _cdSelLen(parsed.seq, start, end); if (!(len > 0)) { say('That region is empty'); return; }
+    _cd.regions.push({ start: start, end: end, name: name, len: len }); injectRegions();
+  }
+  window.cdRegionAddSel = function () {
+    var s = _cd.browseSel; if (!_cd.browseParsed || !s || (s.start === 0 && s.end === 0)) { say('Drag to select a region in the viewer first'); return; }
+    addRegion(s.start, s.end, 'selection ' + (_cd.regions.length + 1));
+  };
+  window.cdRegionAddAnn = function () {
+    var sel = document.getElementById('cdp-ann'), a = sel && _cd.browseParsed && _cd.browseParsed.annotations[parseInt(sel.value, 10)]; if (!a) return; addRegion(a.start, a.end, a.name || 'feature');
+  };
+  window.cdRegionDel = function (i) { _cd.regions.splice(i, 1); injectRegions(); };
+  window.cdRegionMove = function (i, d) { var j = i + d; if (j < 0 || j >= _cd.regions.length) return; var t = _cd.regions[i]; _cd.regions[i] = _cd.regions[j]; _cd.regions[j] = t; injectRegions(); };
+  window.cdRegionRc = function (i) { var r = _cd.regions[i]; if (!r) return; r.rc = !r.rc; injectRegions(); };
+  window.cdRegionClear = function () { _cd.regions = []; injectRegions(); };
+  window.cdRegionUse = function () {
+    var parsed = _cd.browseParsed, idx = _cd.seqPanelTarget; if (!parsed || !_cd.regions.length || idx === null || !_cd.parts[idx]) return;
+    var rcs = function (s) { var c = { A: 'T', T: 'A', G: 'C', C: 'G' }; return s.split('').reverse().map(function (x) { return c[x] || 'N'; }).join(''); };
+    var seq = _cd.regions.map(function (r) { var piece = _cdGetSelSeq(parsed.seq, r.start, r.end); return r.rc ? rcs(piece.toUpperCase()) : piece; }).join(''), srcName = parsed.name || 'sequence', regions = _cd.regions.map(function (r) { return { start: r.start, end: r.end, name: r.name, rc: !!r.rc }; });
+    var label = srcName + ' (' + regions.map(function (r) { return r.start + '\u2013' + r.end + (r.rc ? ' rc' : ''); }).join(' + ') + ')', nm = regions.length > 1 ? regions.map(function (r) { return r.name; }).join(' + ') : srcName;
+    _cdAssignSeq(seq, label, nm); if (_cd.parts[idx]) { _cd.parts[idx].regions = regions.length > 1 ? regions : undefined; _cdRenderInspector(); }
+  };
+  var oAssign = _cdAssignSeq;
+  window._cdAssignSeq = _cdAssignSeq = function (seq, source, seqName) { var idx = _cd.seqPanelTarget; if (idx !== null && _cd.parts[idx]) delete _cd.parts[idx].regions; return oAssign.apply(this, arguments); };
+})();
+/* END (circuits-plus) */
+
+/* BEGIN (circuits-checks) */
+(function () {
+  var need = ['_cdRenderCanvas', '_cdRenderInspector', '_cdRenderComposite', '_cdAssignSeq', '_cdUseSelection', '_cdUseFull', '_cdActiveParts'], miss = need.filter(function (n) { try { return typeof eval(n) !== 'function'; } catch (e) { return true; } });
+  if (miss.length) { if (window.console) console.warn('circuits-checks: not installed, missing ' + miss.join(', ')); return; }
+  /* Circuits stage 2 (circuits-checks). Checks, links and hand-offs for a circuit.
+     CHECKS (run in the browser, instantly, on every change; a badge on each part's glyph, a summary and a panel under the composite, and a list in the part's inspector):
+       * every coding run (a CDS, with any tags next to it of the same direction, read as ONE fusion): a start codon (ATG; GTG / TTG are flagged), a length that keeps the frame (a part in the middle whose length
+         is not a multiple of 3 throws the next part out of frame), no stop codon inside, a stop codon at the end; a reverse-direction part is read as its reverse complement;
+       * restriction sites inside the composite, both strands, round the join of a circle and ACROSS the joins between parts: the Golden Gate enzymes (BsaI, BsmBI, BbsI, SapI; the one chosen as the assembly enzyme is a
+         problem, the others are to watch) and, if asked, common cloning sites (information);
+       * the same part sequence used twice (recombination / synthesis risk);
+       * the composite's synthesis complexity, from the DNA manager's own service (POST /api/dna/complexity/sequence: GC, runs, repeats, hairpins).
+     LINKS: a part remembers the DNA entry it was assigned from (part.ref {type, id, name, start, end}; saved with the design): open it in the DNA manager or in Cloning from the inspector. The composite can be saved
+       as a part and opened in Cloning, and its parts sent to Cloning's Assembly designer as Gibson Simulate pieces or as Golden Gate bins (one bin per part). Settings: localStorage lab_cd_chk. */
+  var KEY = 'lab_cd_chk', CFG = { enzyme: 'BsaI', common: false };
+  try { var o = JSON.parse(localStorage.getItem(KEY) || 'null'); if (o) { if (['BsaI', 'BsmBI', 'BbsI', 'SapI'].indexOf(o.enzyme) >= 0) CFG.enzyme = o.enzyme; CFG.common = !!o.common; } } catch (e) { /* defaults */ }
+  var GG = { BsaI: 'GGTCTC', BsmBI: 'CGTCTC', BbsI: 'GAAGAC', SapI: 'GCTCTTC' };
+  var COMMON = { EcoRI: 'GAATTC', BamHI: 'GGATCC', HindIII: 'AAGCTT', XhoI: 'CTCGAG', NdeI: 'CATATG', NcoI: 'CCATGG', XbaI: 'TCTAGA', SpeI: 'ACTAGT', PstI: 'CTGCAG', NotI: 'GCGGCCGC', KpnI: 'GGTACC', SacI: 'GAGCTC', SalI: 'GTCGAC', NheI: 'GCTAGC', BglII: 'AGATCT', EcoRV: 'GATATC' };
+  var RANK = { ok: 0, info: 1, watch: 2, problem: 3 }, ICON = { ok: '\u2713', info: 'i', watch: '!', problem: '\u2715' }, COL = { ok: '#3d8b5a', info: '#6b86a8', watch: '#d08a1c', problem: '#c0392b' };
+  var STOP = { TAA: 1, TAG: 1, TGA: 1 }, STARTS = { ATG: 'ok', GTG: 'watch', TTG: 'watch' };
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function say(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  var COMPLEMENT = { A: 'T', T: 'A', G: 'C', C: 'G', N: 'N' };
+  function rc(s) { var o = new Array(s.length); for (var i = 0, n = s.length; i < n; i++) o[n - 1 - i] = COMPLEMENT[s.charAt(i)] || 'N'; return o.join(''); }
+  function clean(s) { return String(s || '').toUpperCase().replace(/[^ACGTN]/g, ''); }
+  function worse(a, b) { return RANK[a] >= RANK[b] ? a : b; }
+  function nm(p) { return p.name || p.type; }
+
+  /* ---- the checks ---- */
+  function findAll(hay, needle) { var out = [], i = hay.indexOf(needle); while (i >= 0) { out.push(i); i = hay.indexOf(needle, i + 1); } return out; }
+  function sitesOf(seq) {                                                      // composite sites, both strands, across the origin of the circle
+    var n = seq.length, res = [], set = {}; Object.keys(GG).forEach(function (k) { set[k] = GG[k]; }); if (CFG.common) Object.keys(COMMON).forEach(function (k) { set[k] = COMMON[k]; });
+    Object.keys(set).forEach(function (name) {
+      var S = set[name], R = rc(S), hay = n > S.length ? seq + seq.slice(0, S.length - 1) : seq, pos = {};
+      findAll(hay, S).forEach(function (p) { if (p < n) pos[p] = 1; }); if (R !== S) findAll(hay, R).forEach(function (p) { if (p < n) pos[p] = 1; });
+      Object.keys(pos).map(Number).sort(function (a, b) { return a - b; }).forEach(function (p) { res.push({ enzyme: name, start: p, len: S.length, site: S }); });
+    });
+    return res;
+  }
+  function partsWithSeq() { var off = 0; return _cdActiveParts().map(function (p) { var c = { part: p, off: off, len: p.seq.length, s: clean(p.seq) }; off += p.seq.length; return c; }); }
+  function check() {
+    var list = partsWithSeq(), items = [], byPart = {}, total = list.reduce(function (n, c) { return n + c.len; }, 0);
+    var add = function (c, level, what, text) { items.push({ pid: c ? c.part.id : null, scope: c ? nm(c.part) : 'Composite', level: level, check: what, text: text }); if (c) byPart[c.part.id] = worse(byPart[c.part.id] || 'ok', level); };
+    list.forEach(function (c) { byPart[c.part.id] = 'ok'; });
+    /* coding runs */
+    var groups = [], cur = null;
+    list.forEach(function (c) { var t = c.part.type, dir = c.part.direction === -1 ? -1 : 1, coding = t === 'cds' || t === 'tag'; if (coding && cur && cur.dir === dir) cur.items.push(c); else if (coding) { cur = { dir: dir, items: [c] }; groups.push(cur); } else cur = null; });
+    groups.filter(function (g) { return g.items.some(function (c) { return c.part.type === 'cds'; }); }).forEach(function (g) {
+      var ord = g.dir === -1 ? g.items.slice().reverse() : g.items.slice(), segs = ord.map(function (c) { return { c: c, s: g.dir === -1 ? rc(c.s) : c.s }; }), full = segs.map(function (x) { return x.s; }).join(''), L = full.length;
+      var firstC = segs[0].c, lastC = segs[segs.length - 1].c, fusion = segs.length > 1, label = fusion ? 'the fusion ' + segs.map(function (x) { return nm(x.c.part); }).join(' + ') : nm(firstC.part), bad = false;
+      var codon0 = full.slice(0, 3); if (!STARTS[codon0]) { add(firstC, 'problem', 'start', label + ' does not start with a start codon (it starts ' + (codon0 || 'empty') + ')'); bad = true; } else if (STARTS[codon0] === 'watch') add(firstC, 'watch', 'start', label + ' starts ' + codon0 + ' (not ATG: a weaker start in most hosts)');
+      var run = 0, shifted = false; segs.forEach(function (x, i) { if (run % 3 !== 0 && !shifted) { add(x.c, 'problem', 'frame', nm(x.c.part) + ' is read out of frame: the part(s) before it add up to ' + run + ' bp, which is not a multiple of 3'); shifted = true; bad = true; } run += x.s.length; });
+      if (L % 3 !== 0) { add(lastC, 'problem', 'frame', label + ' is ' + L + ' bp: not a multiple of 3 (' + (L % 3) + ' base' + (L % 3 === 1 ? '' : 's') + ' over)'); bad = true; }
+      var stops = [], o = 0, ofs = []; segs.forEach(function (x) { ofs.push(o); o += x.s.length; });
+      for (var i = 0; i + 3 <= L - 3 && stops.length < 3; i += 3) { if (STOP[full.substr(i, 3)]) stops.push(i); }
+      stops.forEach(function (p) { var k = 0; while (k + 1 < ofs.length && ofs[k + 1] <= p) k++; add(segs[k].c, 'problem', 'stop', 'a stop codon (' + full.substr(p, 3) + ') at codon ' + (p / 3 + 1) + ' of ' + label + ' ends the protein early (in ' + nm(segs[k].c.part) + ')'); bad = true; });
+      if (L >= 3 && !STOP[full.slice(L - 3)]) { add(lastC, 'problem', 'stop', label + ' has no stop codon at its end (it ends ' + full.slice(L - 3) + ')'); bad = true; }
+      if (!bad) add(null, 'ok', 'cds', label + ': ' + (L / 3 - 1) + ' codons, a start and a stop, in frame' + (g.dir === -1 ? ' (read on the reverse strand)' : '')), items[items.length - 1].pid = firstC.part.id;
+    });
+    /* restriction sites in the composite */
+    if (total >= 6) {
+      var seq = list.map(function (c) { return c.part.seq; }).join(''); seq = clean(seq);
+      var where = function (pos, len) { var a = null, b = null; list.forEach(function (c) { if (pos >= c.off && pos < c.off + c.len) a = c; var e = (pos + len - 1) % total; if (e >= c.off && e < c.off + c.len) b = c; }); return [a, b]; };
+      var byEnz = {}; sitesOf(seq).forEach(function (s) { (byEnz[s.enzyme] = byEnz[s.enzyme] || []).push(s); });
+      Object.keys(byEnz).forEach(function (name) {
+        var isGG = !!GG[name], lv = !isGG ? 'info' : (name === CFG.enzyme ? 'problem' : 'watch');
+        byEnz[name].forEach(function (s) {
+          var w = where(s.start, s.len), a = w[0], b = w[1], text, owner = a;
+          if (a && b && a !== b) text = name + ' site (' + s.site + ') across the join of ' + nm(a.part) + ' and ' + nm(b.part) + ', at ' + (s.start + 1) + (isGG && name === CFG.enzyme ? ': it would be cut when assembling with ' + name : '');
+          else text = name + ' site (' + s.site + ') at ' + (s.start + 1) + (a ? ' in ' + nm(a.part) : '') + (isGG && name === CFG.enzyme ? ': it would be cut when assembling with ' + name : '');
+          add(owner, lv, 'site', text); if (a && b && a !== b) byPart[b.part.id] = worse(byPart[b.part.id] || 'ok', lv);
+        });
+      });
+    }
+    /* the same part twice */
+    var seen = {}; list.forEach(function (c) { if (c.s.length < 40) return; var k = c.s < rc(c.s) ? c.s : rc(c.s); (seen[k] = seen[k] || []).push(c); });
+    Object.keys(seen).forEach(function (k) { if (seen[k].length > 1) seen[k].forEach(function (c) { add(c, 'watch', 'duplicate', nm(c.part) + ' has the same sequence as ' + (seen[k].length - 1) + ' other part' + (seen[k].length === 2 ? '' : 's') + ' here: repeats are a recombination and synthesis risk'); }); });
+    var worst = 'ok'; items.forEach(function (i) { worst = worse(worst, i.level); });
+    return { items: items, byPart: byPart, worst: worst, total: total, n: list.length };
+  }
+  var SIG = '', RES = null;
+  function sig() { return JSON.stringify([CFG, _cd.parts.map(function (p) { var s = p.seq || ''; return [p.id, p.type, p.direction, p.enabled !== false, s.length, s.slice(0, 24), s.slice(-24)]; })]); }
+  function result() { var s = sig(); if (s !== SIG) { SIG = s; RES = check(); } return RES; }
+  window._cdCheck = function () { SIG = ''; return result(); };
+  window._cdCheckConfig = CFG;
+
+  /* ---- synthesis complexity of the composite (the DNA manager's service) ---- */
+  var SY = { key: '', res: null, busy: false }, syT = null;
+  function hash(s) { var h = 5381; for (var i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return h; }
+  function synthKey() { return partsWithSeq().map(function (c) { return c.part.seq; }).join(''); }
+  function ensureSynth() {
+    var seq = synthKey(), key = seq.length + ':' + hash(seq); if (!seq) { SY = { key: '', res: null, busy: false }; return; } if (SY.key === key && (SY.res || SY.busy)) return;
+    SY = { key: key, res: null, busy: true }; clearTimeout(syT);
+    syT = setTimeout(function () { api('POST', '/api/dna/complexity/sequence', { sequence: seq, kind: 'gblock' }).then(function (r) { if (SY.key === key) { SY = { key: key, res: r, busy: false }; refreshStrip(); } }, function () { if (SY.key === key) { SY = { key: key, res: { level: 'info', findings: [{ level: 'info', text: 'the complexity check could not be reached' }] }, busy: false }; refreshStrip(); } }); }, 500);
+  }
+  function synthItems() { var r = SY.res; if (!r) return []; return (r.findings || []).filter(function (f) { return f.level === 'watch' || f.level === 'problem'; }).slice(0, 8).map(function (f) { return { pid: null, scope: 'Composite', level: f.level, check: 'synthesis', text: 'Synthesis: ' + f.text }; }); }
+
+  /* ---- badges on the glyphs ---- */
+  function badges() {
+    var ch = result(); var rects = document.querySelectorAll('#circuits-view rect[data-idx]');
+    Array.prototype.forEach.call(rects, function (r) {
+      var p = _cd.parts[parseInt(r.getAttribute('data-idx'), 10)]; if (!p || !p.seq || p.enabled === false) return; var lv = ch.byPart[p.id] || 'ok';
+      var x = parseFloat(r.getAttribute('x')) + parseFloat(r.getAttribute('width')) - 4, y = parseFloat(r.getAttribute('y')) + 5, g = document.createElementNS('http://www.w3.org/2000/svg', 'g'); g.setAttribute('class', 'cdc-badge'); g.setAttribute('pointer-events', 'none'); g.setAttribute('data-level', lv);
+      g.innerHTML = '<circle cx="' + x + '" cy="' + y + '" r="8" fill="' + COL[lv] + '" stroke="#fff" stroke-width="1.5"/><text x="' + x + '" y="' + (y + 3.6) + '" text-anchor="middle" font-size="10" font-weight="700" fill="#fff" font-family="sans-serif">' + ICON[lv] + '</text><title>' + E(nm(p) + ': ' + (lv === 'ok' ? 'no problems found' : lv === 'problem' ? 'a problem was found' : lv === 'watch' ? 'something to watch' : 'for information')) + '</title>';
+      r.parentNode.appendChild(g);
+    });
+  }
+  var oCanvas = _cdRenderCanvas; window._cdRenderCanvas = _cdRenderCanvas = function () { var r = oCanvas.apply(this, arguments); try { badges(); } catch (e) { if (window.console) console.warn('circuits-checks:', e && e.message ? e.message : e); } return r; };
+
+  /* ---- where a part came from ---- */
+  var REF = null;
+  function refNow() { var b = _cd.browseType, p = _cd.browseParsed, s = _cd.browseSel || {}; return (b && p && b.id != null) ? { type: b.type, id: b.id, name: p.name || '', start: s.start, end: s.end } : null; }
+  var oSel = _cdUseSelection; window.cdUseSelection = _cdUseSelection = function () { REF = refNow(); try { return oSel.apply(this, arguments); } finally { REF = null; } };
+  var oFull = _cdUseFull; window.cdUseFull = _cdUseFull = function () { var r = refNow(); if (r) { r.start = 0; r.end = _cd.browseParsed ? _cd.browseParsed.length : 0; } REF = r; try { return oFull.apply(this, arguments); } finally { REF = null; } };
+  if (typeof window.cdRegionUse === 'function') { var oRU = window.cdRegionUse; window.cdRegionUse = function () { var r = refNow(), rg = _cd.regions || []; if (r && rg.length) { r.start = rg[0].start; r.end = rg[rg.length - 1].end; r.joined = rg.length; } REF = r; try { return oRU.apply(this, arguments); } finally { REF = null; } }; }          // joined regions: the part still remembers its entry
+  var oAssign = _cdAssignSeq;
+  window._cdAssignSeq = _cdAssignSeq = function (seq) {
+    var idx = _cd.seqPanelTarget, r = REF; var out = oAssign.apply(this, arguments);
+    if (idx !== null && _cd.parts[idx] && _cd.parts[idx].seq === seq) { if (r) _cd.parts[idx].ref = JSON.parse(JSON.stringify(r)); else delete _cd.parts[idx].ref; try { _cdRenderInspector(); _cdRenderCanvas(); _cdRenderComposite(); } catch (e) { /* redrawn later */ } }
+    return out;
+  };
+  var TABLES = { plasmid: 'plasmids', gblock: 'gblocks', part: 'parts', kitpart: 'kit_parts', kit_part: 'kit_parts', primer: 'primers' };
+  window.cdOpenRef = function (idx, where) {
+    var p = _cd.parts[idx], r = p && p.ref; if (!r || typeof navigateWith !== 'function') { say('That part has no source entry', true); return; }
+    if (where === 'dna') navigateWith('import_data', { dnaTable: TABLES[r.type] || (r.type + 's'), dnaId: r.id, dnaName: r.name }); else navigateWith('cloning', { type: r.type, id: r.id });
+  };
+
+  /* ---- the inspector ---- */
+  function partBlock(idx) {
+    var p = _cd.parts[idx], ch = result(), mine = ch.items.filter(function (i) { return i.pid === p.id; }), h = '<div class="cdc-pb" style="margin-top:10px;border-top:1px solid #d5cec0;padding-top:8px">';
+    if (p.ref) h += '<div style="font-size:.8rem;margin-bottom:6px">\uD83D\uDD17 From <b>' + E(p.ref.name || 'an entry') + '</b> <span style="color:#8a7f72">(' + E(p.ref.type) + (p.ref.start != null && p.ref.end ? ', ' + p.ref.start + '\u2013' + p.ref.end : '') + ')</span> <button type="button" class="cdc-b" onclick="cdOpenRef(' + idx + ',\'dna\')">Open in DNA manager</button> <button type="button" class="cdc-b" onclick="cdOpenRef(' + idx + ',\'cloning\')">Open in Cloning</button></div>';
+    if (p.seq && p.enabled !== false) {
+      h += '<div style="font-size:.72rem;text-transform:uppercase;letter-spacing:.12em;color:#8a7f72;margin-bottom:3px">Checks</div>';
+      h += mine.length ? mine.map(function (i) { return '<div class="cdc-li"><span class="cdc-ic" style="background:' + COL[i.level] + '">' + ICON[i.level] + '</span><span>' + E(i.text) + '</span></div>'; }).join('') : '<div class="cdc-li"><span class="cdc-ic" style="background:' + COL.ok + '">\u2713</span><span>No problems found for this part.</span></div>';
+    }
+    return h + '</div>';
+  }
+  var oInsp = _cdRenderInspector; window._cdRenderInspector = _cdRenderInspector = function () {
+    var r = oInsp.apply(this, arguments);
+    try { var el = document.getElementById('cd-inspector'), i = _cd.selectedIdx; if (el && i !== null && _cd.parts[i] && el.firstElementChild) el.firstElementChild.insertAdjacentHTML('beforeend', partBlock(i)); } catch (e) { if (window.console) console.warn('circuits-checks:', e && e.message ? e.message : e); }
+    return r;
+  };
+
+  /* ---- the composite: summary, panel, open in Cloning, send to Assembly ---- */
+  var OPEN = false;
+  function counts(items) { var c = { problem: 0, watch: 0, info: 0, ok: 0 }; items.forEach(function (i) { c[i.level]++; }); return c; }
+  function stripHtml() {
+    var ch = result(), all = ch.items.concat(synthItems()), c = counts(all); if (!ch.n) return '';
+    var lvl = c.problem ? 'problem' : (c.watch ? 'watch' : 'ok'), sum = c.problem || c.watch ? (c.problem ? c.problem + ' problem' + (c.problem === 1 ? '' : 's') : '') + (c.problem && c.watch ? ' \u00B7 ' : '') + (c.watch ? c.watch + ' to watch' : '') : 'no problems found', h = '';
+    h += '<div id="cd-checks" style="padding:6px 16px 10px;border-top:1px solid #ece7dd"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><span class="cdc-sum" role="button" tabindex="0" onclick="cdChecksToggle()" title="Show the checks" style="cursor:pointer"><span class="cdc-ic" style="background:' + COL[lvl] + '">' + ICON[lvl] + '</span> <b>Checks:</b> ' + sum + (SY.busy ? ' <span style="color:#8a7f72">(checking synthesis\u2026)</span>' : '') + ' <span style="color:#8a7f72">' + (OPEN ? '\u25B4' : '\u25BE') + '</span></span>' +
+      '<span style="margin-left:auto;display:flex;gap:6px;position:relative"><button type="button" class="cdc-b" id="cdc-open" onclick="cdOpenInCloning()" title="Save the composite as a part (named like this design) and open it in Cloning">\uD83E\uDDEC Open in Cloning</button><button type="button" class="cdc-b" id="cdc-send" onclick="cdSendMenu(event)" title="Send the parts to the Assembly designer in Cloning">\u2794 Send to Assembly \u25BE</button></span></div>';
+    if (OPEN) {
+      h += '<div class="cdc-panel" style="margin-top:8px"><div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:.8rem;margin-bottom:6px">Assembly enzyme <select id="cdc-enz" onchange="cdChecksCfg(\'enzyme\',this.value)" style="padding:2px 6px;border:1px solid #d5cec0;border-radius:4px">' + Object.keys(GG).map(function (k) { return '<option' + (k === CFG.enzyme ? ' selected' : '') + '>' + k + '</option>'; }).join('') + '</select><label style="display:flex;gap:4px;align-items:center;cursor:pointer"><input type="checkbox" id="cdc-common" onchange="cdChecksCfg(\'common\',this.checked)"' + (CFG.common ? ' checked' : '') + '> also common cloning sites</label></div>';
+      h += all.length ? all.map(function (i) { return '<div class="cdc-li"><span class="cdc-ic" style="background:' + COL[i.level] + '">' + ICON[i.level] + '</span><span>' + E(i.text) + (i.scope && i.scope !== 'Composite' && i.text.indexOf(i.scope) < 0 ? ' <span style="color:#8a7f72">(' + E(i.scope) + ')</span>' : '') + '</span></div>'; }).join('') : '<div style="color:#8a7f72;font-size:.8rem">Nothing to report.</div>';
+      if (SY.res) h += '<div style="color:#8a7f72;font-size:.76rem;margin-top:4px">Synthesis check: ' + E(SY.res.length || ch.total) + ' bp' + (SY.res.gc != null ? ', GC ' + (+SY.res.gc).toFixed(1) + ' %' : '') + ', overall ' + E(SY.res.level || 'ok') + '. Restriction sites are looked for on both strands, round the join of the circle and across the joins between parts.</div>';
+      h += '</div>';
+    }
+    return h + '</div>';
+  }
+  function refreshStrip() { var el = document.getElementById('cd-composite'); if (!el) return; var old = document.getElementById('cd-checks'); if (old) old.remove(); var h = stripHtml(); if (h) el.insertAdjacentHTML('beforeend', h); }
+  var oComp = _cdRenderComposite; window._cdRenderComposite = _cdRenderComposite = function () {
+    var r = oComp.apply(this, arguments); try { ensureSynth(); refreshStrip(); } catch (e) { if (window.console) console.warn('circuits-checks:', e && e.message ? e.message : e); } return r;
+  };
+  window.cdChecksToggle = function () { OPEN = !OPEN; refreshStrip(); };
+  window.cdChecksCfg = function (k, v) { CFG[k] = k === 'common' ? !!v : v; try { localStorage.setItem(KEY, JSON.stringify(CFG)); } catch (e) { /* this visit only */ } SIG = ''; try { _cdRenderCanvas(); _cdRenderInspector(); } catch (e) { /* redrawn later */ } refreshStrip(); };
+
+  function compositeParts() { return _cdActiveParts().map(function (p) { return { p: p, seq: clean(p.seq) }; }); }
+  function annsOf(p, seq) { return [{ name: nm(p), start: 0, end: seq.length, direction: p.direction === -1 ? -1 : 1, color: p.color, type: p.type }]; }
+  async function saveComposite() {
+    var parts = compositeParts(); if (!parts.length) { say('No enabled parts with sequences yet', true); return null; }
+    var off = 0, seq = '', anns = []; parts.forEach(function (x) { anns.push({ name: nm(x.p), start: off, end: off + x.seq.length, direction: x.p.direction === -1 ? -1 : 1, color: x.p.color, type: x.p.type }); off += x.seq.length; seq += x.seq; });
+    var name = (_cd.name || 'Circuit').trim() || 'Circuit';
+    var r = await api('POST', '/api/cloning/save-product', { mode: 'circuit', product_seq: seq, product_annotations: anns, product_name: name, save_as: 'part', topology: 'linear', overwrite: true, template_name: name, use_text: 'Composite of the circuit \u201C' + name + '\u201D' });          // the product-save route: it knows "part" (bulk-save would have made a plasmid)
+    if (!r || r.plasmid_id == null) { say('Could not save the composite', true); return null; } return { type: r.save_as || 'part', id: r.plasmid_id, _name: name };
+  }
+  async function toCloning(after) {
+    var it = await saveComposite(); if (!it) return; if (typeof navigateWith !== 'function') { say('Cannot open Cloning from here', true); return; }
+    navigateWith('cloning', { type: it.type || 'part', id: it.id });
+    if (!after) { say('Saved as the part \u201C' + it._name + '\u201D and opened in Cloning'); return; }
+    for (var i = 0; i < 50; i++) { await new Promise(function (r) { setTimeout(r, 200); }); try { if (typeof _cl !== 'undefined' && _cl.parsed && _cl.parsed.name === it._name && _cl.ad) break; } catch (e) { /* keep waiting */ } }
+    try { after(it); } catch (e) { say('Opened in Cloning, but the parts could not be sent: ' + (e && e.message ? e.message : e), true); }
+  }
+  window.cdOpenInCloning = function () { toCloning(null); };
+  window.cdSendMenu = function (ev) {
+    if (ev) ev.stopPropagation(); var old = document.getElementById('cdc-menu'); if (old) { old.remove(); return; }
+    var b = document.getElementById('cdc-send'); if (!b) return; var r = b.getBoundingClientRect(), m = document.createElement('div'); m.id = 'cdc-menu'; m.style.cssText = 'position:fixed;z-index:9000;background:#fffdf9;border:1px solid #d5cec0;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.25);padding:6px;min-width:260px;top:' + (r.bottom + 4) + 'px;left:' + Math.max(8, Math.min(r.left - 80, window.innerWidth - 290)) + 'px';
+    m.innerHTML = '<button type="button" class="cdc-mi" data-k="gibson"><b>Gibson (simulate)</b><span>each part becomes a piece in Gibson Simulate, in this order</span></button><button type="button" class="cdc-mi" data-k="gg"><b>Golden Gate (' + CFG.enzyme + ')</b><span>one bin per part, in this order</span></button>';
+    document.body.appendChild(m); m.onclick = function (e) { var k = e.target.closest && e.target.closest('[data-k]'); if (k) { m.remove(); window.cdSendTo(k.getAttribute('data-k')); } };
+    setTimeout(function () { document.addEventListener('click', function close(e) { if (!m.contains(e.target)) { m.remove(); document.removeEventListener('click', close); } }); }, 0);
+  };
+  window.cdSendTo = function (kind) {
+    var parts = compositeParts(); if (!parts.length) { say('No enabled parts with sequences yet', true); return; }
+    toCloning(function (it) {
+      var ad = _cl.ad, src = 'Circuit: ' + (it._name || _cd.name || '');
+      if (kind === 'gibson') {
+        ad.expanded = true; ad.mode = 'gibson'; ad.gibsonSub = 'sim';
+        var s = ad.sim || (ad.sim = { pieces: [], circular: true, minOverlap: 15, autoOrient: true, autoOrder: true, result: null, running: false, n: 0 });
+        s.pieces = s.pieces.filter(function (x) { return !(x.source && String(x.source).indexOf('Circuit: ') === 0) && x.seq; });
+        parts.forEach(function (x) { s.n = (s.n || 0) + 1; s.pieces.push({ name: nm(x.p), auto: false, seq: x.seq, annotations: annsOf(x.p, x.seq), circular: false, source: src }); });
+        s.result = null; say(parts.length + ' parts are pieces in Gibson Simulate');
+      } else {
+        var gg = ad.goldengate; if (gg.bins && gg.bins.length && !confirm('Replace the ' + gg.bins.length + ' bin' + (gg.bins.length === 1 ? '' : 's') + ' already in the Golden Gate designer with this circuit\u2019s ' + parts.length + ' parts?')) return;
+        ad.expanded = true; ad.mode = 'goldengate'; ad.ggSub = 'design'; gg.enzyme = CFG.enzyme; gg.result = null;
+        gg.bins = parts.map(function (x) { return { name: nm(x.p), fragments: [{ name: nm(x.p), seq: x.seq, annotations: annsOf(x.p, x.seq) }] }; }); say(parts.length + ' parts are bins in the Golden Gate designer (' + CFG.enzyme + ')');
+      }
+      if (typeof _clRender === 'function') _clRender();
+    });
+  };
+
+  (function css() {
+    if (document.getElementById('cdc-css')) return; var st = document.createElement('style'); st.id = 'cdc-css';
+    st.textContent = '.cdc-ic{display:inline-flex;align-items:center;justify-content:center;width:17px;height:17px;border-radius:50%;color:#fff;font:700 10px sans-serif;flex:0 0 auto;vertical-align:middle}.cdc-li{display:flex;gap:7px;align-items:flex-start;padding:2px 0;font-size:.8rem;line-height:1.4;color:#4a4139}.cdc-li .cdc-ic{margin-top:1px}' +
+      '.cdc-b{padding:3px 10px;border:1px solid #d5cec0;border-radius:4px;background:#faf8f4;cursor:pointer;font:inherit;font-size:.78rem;color:#4a4139}.cdc-b:hover{background:#f0ebe3}.cdc-mi{display:block;width:100%;text-align:left;padding:7px 10px;border:none;background:none;cursor:pointer;font:inherit;font-size:.82rem;color:#4a4139;border-radius:5px}.cdc-mi:hover{background:#f0ebe3}.cdc-mi span{display:block;color:#8a7f72;font-size:.72rem}';
+    document.head.appendChild(st);
+  })();
+})();
+/* END (circuits-checks) */
+
+/* BEGIN (circuits-dna-pick) */
+(function () {
+  if (typeof _cdRenderSeqPanel !== 'function' || typeof _cdLoadSequence !== 'function') { if (window.console) console.warn('circuits-dna-pick: not installed'); return; }
+  /* Assign Sequence: the sequence is chosen with the shared DNA picker (window._dlPick, as in the Assembly designer) instead of the narrow list down the left of the panel; the viewer, region selection and paste are unchanged. */
+  var o = _cdRenderSeqPanel; _cdRenderSeqPanel = function (pasteMode) { var r = o.apply(this, arguments); try { swap(); } catch (e) { if (window.console) console.warn('circuits-dna-pick:', e); } return r; };
+  function paint() { var el = document.getElementById('cd-dl-cur'); if (!el) return; var p = _cd.browseParsed; el.innerHTML = p ? 'Browsing <b>' + esc(p.name || '') + '</b>' : 'Choose a sequence, then drag to select a region.'; }
+  function swap() {
+    var sb = document.getElementById('cd-seq-sidebar'); if (!sb || sb.getAttribute('data-dl')) return; sb.setAttribute('data-dl', '1'); sb.style.width = '176px'; sb.style.minWidth = '150px';
+    sb.innerHTML = '<div style="padding:10px"><button type="button" id="cd-dl-btn" style="width:100%;padding:8px 10px;border:1px solid #5b7a5e;border-radius:6px;background:#5b7a5e;color:#fff;cursor:pointer;font-size:.82rem;font-weight:600">Choose from your DNA lists\u2026</button><div id="cd-dl-cur" style="margin-top:8px;font-size:.78rem;color:#8a7f72"></div></div><div id="cd-seq-list" style="display:none"></div>';
+    document.getElementById('cd-dl-btn').onclick = pick; paint();
+  }
+  function pick() {
+    if (typeof window._dlPick !== 'function') { toast('The DNA list is not available here', true); return; }
+    var part = _cd.parts[_cd.seqPanelTarget];
+    window._dlPick({ title: 'Choose a sequence' + (part ? ' for ' + part.name : ''), types: ['plasmid', 'gblock', 'part', 'kitpart'], multi: false, okLabel: 'Use', onPick: function (items) {
+      var it = items[0]; if (!it) return; if (!it.has_file) { toast(it.name + ' has no sequence file (.gb) to browse yet. Open it in Cloning and save it first.', true); return; }
+      _cdLoadSequence(it.type, it.id); setTimeout(paint, 900); setTimeout(paint, 2500);
+    } });
+  }
+})();
+/* END (circuits-dna-pick) */

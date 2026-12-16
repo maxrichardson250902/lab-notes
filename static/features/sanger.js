@@ -298,6 +298,7 @@ async function sgRunAlign() {
     else if(res.errors&&res.errors.length) { toast('All failed: '+res.errors[0].error,true); btn.disabled=false; btn.textContent='Align'; status.textContent=''; return; }
     else toast(res.items.length+' alignment'+(res.items.length>1?'s':'')+' complete');
     SG.batchId=res.batch_id;
+    if (window._sgApplyPairs) { try { await window._sgApplyPairs(res.batch_id); } catch (pe) { toast('Aligned, but the pairs could not be saved: ' + (pe.message || pe), true); } }
     sgOpenBatch(res.batch_id);
   } catch(e) { toast(e.message,true); btn.disabled=false; btn.textContent='Align'; status.textContent=''; }
 }
@@ -1237,3 +1238,261 @@ function sgStyles() {
 }
 
 registerView('sanger', renderSanger, {wide:true});
+
+/* BEGIN (sanger-plus) */
+(function () {
+  if (typeof renderSanger !== 'function' || typeof renderNew !== 'function' || typeof api !== 'function') { if (window.console) console.warn('sanger-plus: not installed, the Sanger page was not found'); return; }
+  /* Sanger plus (sanger-plus), with features/sanger_pairs.
+     * REFERENCES come from the DNA panel (Alt+P, the DNA tab): "Choose from the DNA list" on New alignment, on Screen (several references) and on Compare (each side) opens the same floating / docked list as Cloning's \u00BB
+       button, and clicking a row (or Enter) picks it, leaving the panel open. The old drop-downs and checkbox list are gone from view (the drop-downs stay in the page, hidden, so the run code is unchanged).
+       A primer, a pair, or an item with no .gb file cannot be a reference, and the toast says why.
+     * PAIRS before the run: New alignment lists the files you chose with a row per forward + reverse pair (found by name: c1_F / c1_R, fwd / rev, M13F / M13R ...; change them or add your own, name the clone). They are sent right
+       after the run (PUT /api/sanger/batch/{id}/pairs). "Pair reads..." on a result does the same later.
+     * SCORE: a batch shows its BEST clone's best read (never a mean), and a pair's differences that the other read, nearer its own start, does not show are not counted (the list shows each, with why).
+     * UPDATE THE REFERENCE: "Update the reference..." on a result lists its differences (the counted and confirmed ones ticked, the uncounted ones not; tick any by hand) and saves the backbone with the ticked ones made as a NEW DNA listing
+       (name, project, plasmid / gBlock / part / kit part, circular, the changes marked as features). Made to your original .gb when it is still the sequence that was aligned, so its features and notes are kept; the original is never changed.
+     * WORKED: a button on the list row and on the result (it can name the clone). ADD TO WORKFLOW writes the result into the day (anchored, rewritten in place when pairs or Worked change) with a link #sanger/<batch> that opens it here. */
+  var TABLE = { plasmids: 'plasmids', gblocks: 'gblocks', kitparts: 'kit_parts', parts: 'parts' }, TYPE_TABLE = { plasmid: 'plasmids', gblock: 'gblocks', kitpart: 'kit_parts', part: 'parts' };
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function say(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  function mark() { if (typeof window._pfMark === 'function') window._pfMark(); }
+  function content() { return document.getElementById('content'); }
+  (function css() {
+    if (document.getElementById('sgp-css')) return; var st = document.createElement('style'); st.id = 'sgp-css';
+    st.textContent = '.sgp-pickrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px}.sgp-picked{font-size:.88rem;color:#4a4139}.sgp-picked a{color:#8a7f72;margin-left:6px;font-size:.78rem}' +
+      '.sgp-chip{display:inline-flex;gap:6px;align-items:center;background:#eef2ee;border:1px solid #c8d8c8;border-radius:14px;padding:2px 4px 2px 10px;margin:2px 4px 2px 0;font-size:.82rem}.sgp-chip a{cursor:pointer;color:#c25a4a;padding:0 5px}' +
+      '.sgp-pr{display:flex;gap:6px;align-items:center;margin-bottom:6px;flex-wrap:wrap}.sgp-pr select{padding:6px 8px;border:1px solid #d5cec0;border-radius:6px;background:#fff;font-size:.82rem;max-width:230px}.sgp-pr input{flex:1 1 140px;min-width:120px;padding:6px 8px!important}' +
+      '.sgp-card{border:1px solid #d5cec0;border-radius:8px;background:#fffdf9;padding:14px 16px;margin-bottom:16px}.sgp-top{display:flex;gap:14px;align-items:center;flex-wrap:wrap}.sgp-top .grow{flex:1;min-width:200px}.sgp-actions{display:flex;gap:6px;align-items:center;flex-wrap:wrap}' +
+      '.sgp-worked{display:inline-block;background:#5b7a5e;color:#fff;border-radius:12px;padding:1px 10px;font-size:.74rem;font-weight:600}.sgp-t{width:100%;border-collapse:collapse;font-size:.82rem;margin-top:10px}.sgp-t th{text-align:left;font-size:.68rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;padding:5px 8px;border-bottom:1px solid #d5cec0}' +
+      '.sgp-t td{padding:6px 8px;border-bottom:1px solid #f0ebe3;vertical-align:top}.sgp-m{display:flex;gap:6px;align-items:baseline;flex-wrap:wrap;font-size:.78rem;margin:2px 0}.sgp-m code{font-weight:700}.sgp-s{padding:0 7px;border-radius:9px;font-size:.68rem;color:#fff}' +
+      '.sgp-s.counted{background:#c25a4a}.sgp-s.confirmed{background:#a03a2c}.sgp-s.discounted{background:#a39a8c}.sgp-m.discounted code{text-decoration:line-through;color:#a39a8c}.sgp-why{color:#8a7f72}' +
+      '#sgp-modal{position:fixed;inset:0;background:rgba(40,36,30,.45);z-index:9000;display:flex;align-items:center;justify-content:center;padding:14px}#sgp-modal .box{background:#fffdf9;border-radius:10px;width:min(620px,100%);max-height:90vh;overflow:auto;padding:16px 18px;box-shadow:0 12px 40px rgba(0,0,0,.35);font-size:.88rem;color:#4a4139}';
+    document.head.appendChild(st);
+  })();
+
+  /* ---- choosing a reference from the DNA panel ---- */
+  function refFor(entry) {
+    var table = TABLE[entry.tab]; if (!table) { say((entry.tab === 'primers' ? 'A primer' : 'A pair') + ' cannot be a reference: choose a plasmid, gBlock, part or kit part', true); return null; }
+    var key = table + ':' + entry.id, hit = (SG.refs || []).filter(function (r) { return r.type + ':' + r.id === key; })[0];
+    if (!hit) { say(entry.name + ' has no sequence file (.gb) yet, so it cannot be a reference. Open it in Cloning and save it first.', true); return null; }
+    return { key: key, name: hit.name, label: hit.label, meta: hit.meta };
+  }
+  function openPanel(tab) {
+    var p = document.getElementById('pf-panel'); if (!p || !p.classList.contains('open')) { if (typeof window._pfToggle === 'function') window._pfToggle(); }
+    setTimeout(function () { if (window._pfLists) window._pfLists.tab(tab || 'plasmids'); mark(); }, 150);
+  }
+  function pickDna(o) { if (typeof window._dlPick !== 'function') { say('The DNA list is not available on this page', true); return; } window._dlPick({ title: o.title, types: ['plasmid', 'gblock', 'part', 'kitpart'], multi: !!o.multi, okLabel: o.multi ? 'Add' : 'Use', onPick: o.onPick }); }
+  function keyOfItem(it) { return (TYPE_TABLE[it.type] || '') + ':' + it.id; }
+  function ensureOption(sel, key, name) { if (!Array.prototype.some.call(sel.options, function (o) { return o.value === key; })) sel.add(new Option(name, key)); }
+  function pickInto(sel, span, label, onChange) {
+    var paint = function () { var o = sel.options[sel.selectedIndex]; span.innerHTML = sel.value ? '<b>' + E(o.textContent) + '</b><a href="#" data-clear="1">clear</a>' : '<span style="color:#8a7f72">nothing chosen yet</span>'; };
+    span.addEventListener('click', function (e) { if (e.target.getAttribute && e.target.getAttribute('data-clear')) { e.preventDefault(); sel.value = ''; paint(); } });
+    paint(); setTimeout(paint, 150);
+    return { paint: paint, activate: function () {
+      pickDna({ title: 'Choose the ' + label, multi: false, onPick: function (items) { var it = items[0]; if (!it) return; var key = keyOfItem(it); ensureOption(sel, key, it.name); sel.value = key; paint(); say('The ' + label + ' is ' + it.name); if (onChange) onChange(); } });
+    } };
+  }
+  var oRenderSanger = renderSanger; renderSanger = function (el) { window._pfPick = null; return oRenderSanger.apply(this, arguments); };
+
+  /* ---- New alignment: the reference, and the pairs ---- */
+  var oNew = renderNew; renderNew = async function (el) { window._pfPick = null; await oNew(el); try { augmentNew(); } catch (e) { if (window.console) console.warn('sanger-plus:', e); } };
+  function augmentNew() {
+    var sel = document.getElementById('sg-ref-plasmid');
+    if (sel) {
+      sel.style.display = 'none'; var row = document.createElement('div'); row.className = 'sgp-pickrow'; row.id = 'sgp-newref'; row.innerHTML = '<button type="button" class="sg-btn-ghost" id="sgp-pick">Choose from the DNA list\u2026</button><span class="sgp-picked" id="sgp-picked"></span>'; sel.parentNode.insertBefore(row, sel);
+      var p = pickInto(sel, row.querySelector('#sgp-picked'), 'reference'); row.querySelector('#sgp-pick').onclick = p.activate;
+    }
+    var fl = document.getElementById('sg-file-list'); if (fl && !document.getElementById('sgp-pairs')) { var box = document.createElement('div'); box.id = 'sgp-pairs'; fl.parentNode.insertBefore(box, fl.nextSibling); box.addEventListener('change', onPairChange); box.addEventListener('input', onPairChange); box.addEventListener('click', onPairClick); }
+    SG._pairs = SG._pairs || []; autoPair(); renderPairs();
+  }
+  var DIRF = /^(?:m13)?(?:f|fwd|for|forward|fw)$/i, DIRR = /^(?:m13)?(?:r|rev|reverse|rv)$/i;
+  function parseName(n) {
+    var b = String(n).replace(/\.(ab1|abi)$/i, ''), parts = b.split(/[-_.\s]+/), dir = '', keep = [];
+    parts.forEach(function (p) { if (!dir && DIRF.test(p)) dir = 'f'; else if (!dir && DIRR.test(p)) dir = 'r'; else keep.push(p); });
+    if (!dir) { var m = /^(.*\d)([fr])$/i.exec(b); if (m) { dir = m[2].toLowerCase(); keep = [m[1]]; } }
+    return { dir: dir, key: keep.join('_').toLowerCase(), label: keep.join(' ') || b };
+  }
+  function fileNames() { var inp = document.getElementById('sg-ab1-input'); return inp ? Array.prototype.map.call(inp.files, function (f) { return f.name; }) : []; }
+  function autoPair() {
+    var names = fileNames(), used = {}; SG._pairs = (SG._pairs || []).filter(function (p) { return (!p.a || names.indexOf(p.a) >= 0) && (!p.b || names.indexOf(p.b) >= 0); });
+    SG._pairs.forEach(function (p) { used[p.a] = used[p.b] = true; });
+    var by = {}; names.forEach(function (n) { if (used[n]) return; var q = parseName(n); if (q.dir && q.key) (by[q.key] = by[q.key] || { f: [], r: [], label: q.label })[q.dir].push(n); });
+    Object.keys(by).forEach(function (k) { var g = by[k]; if (g.f.length === 1 && g.r.length === 1) SG._pairs.push({ a: g.f[0], b: g.r[0], name: g.label, auto: true }); });
+  }
+  function renderPairs() {
+    var box = document.getElementById('sgp-pairs'); if (!box) return; var names = fileNames();
+    if (names.length < 2) { box.innerHTML = ''; return; }
+    var opts = function (cur) { return '<option value="">\u2014</option>' + names.map(function (n) { return '<option' + (n === cur ? ' selected' : '') + '>' + E(n) + '</option>'; }).join(''); }, inPair = {};
+    SG._pairs.forEach(function (p) { inPair[p.a] = inPair[p.b] = 1; }); var alone = names.filter(function (n) { return !inPair[n]; }).length;
+    var h = '<div class="sg-label" style="margin-top:16px">Pair a forward and a reverse read <span style="font-variant:normal;text-transform:none;letter-spacing:0;color:#b0a89a">(optional)</span></div><div style="font-size:.78rem;color:#8a7f72;margin-bottom:6px">Two reads of one clone. A difference that shows in one read but not the other, and lies nearer the other read\u2019s start, is not counted, and the clone is scored by its best read.</div>';
+    SG._pairs.forEach(function (p, i) { h += '<div class="sgp-pr" data-i="' + i + '"><select data-k="a" aria-label="First read">' + opts(p.a) + '</select><span>+</span><select data-k="b" aria-label="Second read">' + opts(p.b) + '</select><input class="sg-input" data-k="n" placeholder="Clone name" value="' + E(p.name || '') + '"><button type="button" class="sg-btn-x" data-rm="' + i + '" title="Unpair">\u2715</button></div>'; });
+    h += '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button type="button" class="sg-btn-ghost sg-btn-sm" id="sgp-add">+ Add a pair</button><button type="button" class="sg-btn-ghost sg-btn-sm" id="sgp-auto">Pair by name</button><span style="font-size:.78rem;color:#8a7f72">' + (alone ? alone + ' read' + (alone === 1 ? '' : 's') + ' on their own' : 'every read is in a pair') + '</span></div>';
+    box.innerHTML = h;
+  }
+  function onPairChange(e) {
+    var t = e.target, row = t.closest && t.closest('.sgp-pr'); if (!row) return; var p = SG._pairs[parseInt(row.getAttribute('data-i'), 10)]; if (!p) return; var k = t.getAttribute('data-k');
+    if (k === 'n') { p.name = t.value; p.auto = false; return; }
+    if (e.type !== 'change') return; p[k] = t.value; p.auto = false;
+    SG._pairs.forEach(function (q) { if (q !== p && t.value) { if (q.a === t.value) q.a = ''; if (q.b === t.value) q.b = ''; } }); renderPairs();
+  }
+  function onPairClick(e) {
+    var rm = e.target.closest && e.target.closest('[data-rm]'); if (rm) { SG._pairs.splice(parseInt(rm.getAttribute('data-rm'), 10), 1); renderPairs(); return; }
+    if (e.target.id === 'sgp-add') { SG._pairs.push({ a: '', b: '', name: '' }); renderPairs(); }
+    if (e.target.id === 'sgp-auto') { SG._pairs = []; autoPair(); renderPairs(); say(SG._pairs.length ? SG._pairs.length + ' pair' + (SG._pairs.length === 1 ? '' : 's') + ' found by name' : 'No forward / reverse names to pair (try F / R, fwd / rev in the file names)', !SG._pairs.length); }
+  }
+  var oUF = sgUpdateFiles; sgUpdateFiles = function () { var r = oUF.apply(this, arguments); try { autoPair(); renderPairs(); } catch (e) { /* the file list still shows */ } return r; };
+  window._sgApplyPairs = async function (bid) {
+    var ps = (SG._pairs || []).filter(function (p) { return p.a && p.b && p.a !== p.b; }).map(function (p) { return { name: p.name || '', files: [p.a, p.b] }; }); SG._pairs = []; if (!ps.length) return;
+    await api('PUT', '/api/sanger/batch/' + bid + '/pairs', { pairs: ps });
+  };
+
+  /* ---- Compare: each side's reference ---- */
+  var oCmp = renderCompare; renderCompare = async function (el) { window._pfPick = null; await oCmp(el); try { ['q', 'r'].forEach(function (side) {
+    var sel = document.getElementById('sg-cmp-' + side + '-sel'); if (!sel) return; sel.style.display = 'none'; var row = document.createElement('div'); row.className = 'sgp-pickrow'; row.innerHTML = '<button type="button" class="sg-btn-ghost">Choose from the DNA list\u2026</button><span class="sgp-picked"></span>'; sel.parentNode.insertBefore(row, sel);
+    var p = pickInto(sel, row.querySelector('.sgp-picked'), side === 'q' ? 'query' : 'reference'); row.querySelector('button').onclick = p.activate;
+  }); } catch (e) { if (window.console) console.warn('sanger-plus:', e); } };
+
+  /* ---- Screen: several references ---- */
+  function nameOfKey(k) { var r = (SG.refs || []).filter(function (x) { return x.type + ':' + x.id === k; })[0]; return r ? r.name : ((SG._screenNames || {})[k] || k); }
+  _sgScreenRefListHtml = function () {
+    var keys = Object.keys(SG._screenSelectedRefs || {}).filter(function (k) { return SG._screenSelectedRefs[k]; });
+    return (keys.length ? keys.map(function (k) { return '<span class="sgp-chip">' + E(nameOfKey(k)) + '<a data-rk="' + E(k) + '" title="Remove">\u2715</a></span>'; }).join('') : '<span style="color:#8a7f72;font-size:.85rem">No references yet: choose them from your DNA lists.</span>');
+  };
+  var oScr = renderScreen; renderScreen = async function (el) { window._pfPick = null; await oScr(el); try {
+    var f = document.getElementById('sg-scr-filter'); if (f && f.parentNode) f.parentNode.style.display = 'none'; var box = document.getElementById('sg-scr-refs'); if (!box) return; box.style.maxHeight = 'none'; box.style.background = 'transparent'; box.style.border = 'none'; box.style.padding = '0';
+    var bar = document.createElement('div'); bar.className = 'sgp-pickrow'; bar.innerHTML = '<button type="button" class="sg-btn-ghost" id="sgp-scr-add">Add references from the DNA list\u2026</button><button type="button" class="sg-btn-ghost sg-btn-sm" id="sgp-scr-clear">Clear</button>'; box.parentNode.insertBefore(bar, box);
+    var repaint = function () { box.innerHTML = _sgScreenRefListHtml(); var c = document.getElementById('sg-scr-count'); if (c) c.textContent = _sgScreenCountText(); };
+    bar.querySelector('#sgp-scr-add').onclick = function () {
+      pickDna({ title: 'Add references from your lists', multi: true, onPick: function (items) { SG._screenNames = SG._screenNames || {}; items.forEach(function (it) { var k = keyOfItem(it); SG._screenSelectedRefs[k] = true; SG._screenNames[k] = it.name; }); repaint(); say('Added ' + items.length + ' reference' + (items.length === 1 ? '' : 's')); } });
+    };
+    bar.querySelector('#sgp-scr-clear').onclick = function () { SG._screenSelectedRefs = {}; repaint(); };
+    box.addEventListener('click', function (e) { var a = e.target.closest && e.target.closest('[data-rk]'); if (a) { SG._screenSelectedRefs[a.getAttribute('data-rk')] = false; repaint(); } });
+  } catch (e) { if (window.console) console.warn('sanger-plus:', e); } };
+
+  /* ---- the list: the best of each batch, and a Worked button ---- */
+  var oList = renderList; renderList = async function (el) { window._pfPick = null; await oList(el); try { await patchList(el); } catch (e) { if (window.console) console.warn('sanger-plus:', e); } };
+  async function patchList(el) {
+    var sm = (await api('GET', '/api/sanger/summaries')).items || [], by = {}; sm.forEach(function (s) { by[s.batch_id] = s; });
+    Array.prototype.forEach.call(el.querySelectorAll('tr.sg-row'), function (tr) {
+      var m = /sgOpenBatch\('([^']+)'\)/.exec(tr.getAttribute('onclick') || ''); if (!m || !by[m[1]]) return; var s = by[m[1]], td = tr.children[2]; if (!td) return;
+      td.innerHTML = identityBadge(s.best_identity) + ' <span style="font-size:.72rem;color:#8a7f72" title="The best clone, by its best read. A mean would hide a success behind one poor read.">best' + (s.clones.length > 1 ? ' of ' + s.clones.length + ' clones' : '') + '</span> ' +
+        (s.worked ? '<span class="sgp-worked" title="' + E(s.worked_clone ? 'Worked: ' + s.worked_clone : 'Worked') + '">\u2713 worked</span> <button type="button" class="sg-btn-ghost sg-btn-sm" data-sgw="' + E(s.batch_id) + '" title="Un-mark">undo</button>' : '<button type="button" class="sg-btn-ghost sg-btn-sm" data-sgw="' + E(s.batch_id) + '" title="Press once this one has worked">Worked</button>');
+    });
+  }
+  document.addEventListener('click', function (e) { var b = e.target.closest && e.target.closest('[data-sgw]'); if (!b) return; e.stopPropagation(); e.preventDefault(); window.sgToggleWorked(b.getAttribute('data-sgw')); }, true);
+
+  /* ---- the result: score, differences, Worked, Workflow, pairs ---- */
+  var oView = renderViewer; renderViewer = async function (el) { window._pfPick = null; await oView(el); try { await card(el); } catch (e) { if (window.console) console.warn('sanger-plus:', e); } };
+  function ident(p) { return identityBadge(p); }
+  function mutText(m) { return m.kind === 'sub' ? m.ref + m.pos + m.alt : (m.kind === 'del' ? '\u0394' + m.ref + m.pos : 'ins ' + m.alt + ' before ' + m.pos); }
+  function cardHtml(s) {
+    var multi = s.clones.length > 1, h = '<div id="sgp-card" class="sgp-card"><div class="sgp-top"><div class="grow"><div class="sg-label" style="margin:0 0 4px">Result</div>' + ident(s.best_identity) + ' <b>best</b>' + (s.best_clone ? ' <span style="color:#8a7f72">(' + E(s.best_clone) + ')</span>' : '') + '<span style="color:#8a7f72;font-size:.78rem"> \u00B7 ' + s.reads + ' read' + (s.reads === 1 ? '' : 's') + (multi ? ', ' + s.clones.length + ' clones' : '') + ' \u00B7 you only need one clone to be right</span></div><div class="sgp-actions">';
+    if (s.worked) h += '<span class="sgp-worked" style="font-size:.82rem;padding:4px 12px">\u2713 Worked' + (s.worked_clone ? ' \u00B7 ' + E(s.worked_clone) : '') + '</span><button type="button" class="sg-btn-ghost sg-btn-sm" id="sgp-unworked">undo</button>';
+    else h += (multi ? '<select id="sgp-wclone" aria-label="Which clone worked" style="padding:5px 8px;border:1px solid #d5cec0;border-radius:6px;font-size:.8rem">' + s.clones.map(function (c) { return '<option' + (c.name === s.best_clone ? ' selected' : '') + '>' + E(c.name) + '</option>'; }).join('') + '</select>' : '') + '<button type="button" class="sg-btn-pri" id="sgp-worked" title="Press once it has worked">\u2713 Worked</button>';
+    h += s.workflow_date ? '<button type="button" class="sg-btn-ghost" id="sgp-wfopen" title="Open that day in Workflow">In Workflow (' + E(s.workflow_date) + ') \u2197</button>' : '<button type="button" class="sg-btn-ghost" id="sgp-wf">Add to Workflow</button>';
+    h += '<button type="button" class="sg-btn-ghost" id="sgp-update" title="Make the changes this result shows in the reference backbone and save it as a new DNA listing">Update the reference\u2026</button><button type="button" class="sg-btn-ghost" id="sgp-pair">Pair reads\u2026</button></div></div>';
+    if (s.made && s.made.length) h += '<div style="margin-top:8px;font-size:.82rem;color:#4a4139">Updated reference saved as ' + s.made.map(function (m) { return '<a href="#" data-made="' + E(m.type) + ':' + m.id + '" style="color:#3d6b4f;font-weight:600">' + E(m.name) + '</a> <span style="color:#8a7f72">(' + m.changes + ' change' + (m.changes === 1 ? '' : 's') + ', ' + E(m.date) + ')</span>'; }).join(', ') + '</div>';
+    h += '<table class="sgp-t"><thead><tr><th>Clone</th><th>Reads (identity, with the uncounted differences taken out)</th><th>Differences</th></tr></thead><tbody>';
+    s.clones.forEach(function (c) {
+      h += '<tr><td><b>' + E(c.name) + '</b><div style="color:#8a7f72;font-size:.74rem">' + (c.paired ? 'forward + reverse pair' : 'single read') + '</div><div style="margin-top:3px">' + ident(c.best_identity) + ' <span style="font-size:.7rem;color:#8a7f72">best</span></div>' + (c.paired ? '<div style="font-size:.72rem;color:#8a7f72;margin-top:2px">consensus ' + c.consensus_identity.toFixed(2) + '%</div>' : '') + '</td><td>' +
+        c.reads.map(function (r) { return '<div>' + E(r.name) + ' <span style="color:#8a7f72">(' + r.orientation + ', ' + r.length + ' bp)</span> ' + r.identity.toFixed(2) + '%' + (r.not_counted ? ' \u2192 <b>' + r.adj_identity.toFixed(2) + '%</b>' : '') + '</div>'; }).join('') + '</td><td>' +
+        (c.mutations.length ? c.mutations.map(function (m) { var st = m.status === 'discounted' ? 'not counted' : (m.status === 'confirmed' ? 'both reads' : 'counted'); return '<div class="sgp-m ' + m.status + '"><code>' + E(mutText(m)) + '</code><span class="sgp-s ' + m.status + '">' + st + '</span><span class="sgp-why">' + E(m.reason.replace(/^not counted: /, '')) + '</span></div>'; }).join('') : '<span style="color:#5b7a5e">none</span>') + '</td></tr>';
+    });
+    return h + '</tbody></table></div>';
+  }
+  async function card(el) {
+    var bid = SG.batchId; if (!bid) return; var s = await api('GET', '/api/sanger/batch/' + bid + '/summary'); SG._sum = s; var old = document.getElementById('sgp-card'); if (old) old.remove();
+    var hdr = el.querySelector(':scope > div'); if (hdr) hdr.insertAdjacentHTML('afterend', cardHtml(s));
+    var q = function (id) { return document.getElementById(id); };
+    if (q('sgp-worked')) q('sgp-worked').onclick = function () { window.sgToggleWorked(bid, (q('sgp-wclone') || {}).value || ''); };
+    if (q('sgp-unworked')) q('sgp-unworked').onclick = function () { window.sgToggleWorked(bid); };
+    if (q('sgp-wf')) q('sgp-wf').onclick = function () { window.sgToWorkflow(bid); };
+    if (q('sgp-wfopen')) q('sgp-wfopen').onclick = function () { _workflowDate = s.workflow_date; if (typeof _wfActiveTab !== 'undefined') _wfActiveTab = 'workflow'; setView('workflow'); };
+    if (q('sgp-pair')) q('sgp-pair').onclick = function () { pairDialog(s); };
+    if (q('sgp-update')) q('sgp-update').onclick = function () { updateDialog(s); };
+    Array.prototype.forEach.call(document.querySelectorAll('#sgp-card [data-made]'), function (a) { a.onclick = function (e) { e.preventDefault(); var p = a.getAttribute('data-made').split(':'); openListing(p[0], parseInt(p[1], 10), a.textContent); }; });
+  }
+  async function refresh() { var el = content(); if (!el) return; if (SG.view === 'viewer') await card(el); else if (SG.view === 'list' || !SG.view) await renderList(el); }
+  window.sgToggleWorked = async function (bid, clone) {
+    var s = (SG._sum && SG._sum.batch_id === bid) ? SG._sum : await api('GET', '/api/sanger/batch/' + bid + '/summary'), on = !s.worked; clone = clone || (on ? (s.clones.length === 1 ? s.clones[0].name : s.best_clone) : '');
+    var r; try { r = await api('PUT', '/api/sanger/batch/' + bid + '/worked', { worked: on, clone: clone }); } catch (e) { say('Could not save that: ' + (e.message || e), true); return; }
+    SG._sum = r; say(on ? 'Marked as worked' + (clone ? ': ' + clone : '') : 'No longer marked as worked');
+    if (on && !r.workflow_date && confirm('Marked as worked. Add it to today\u2019s Workflow too?')) { await window.sgToWorkflow(bid, true); return; }
+    refresh();
+  };
+  window.sgToWorkflow = async function (bid, quiet) {
+    var r; try { r = await api('POST', '/api/sanger/batch/' + bid + '/to-workflow', { project: (typeof _wfActiveProject === 'string' ? _wfActiveProject : '') || '' }); } catch (e) { say('Could not add it: ' + (e.message || e), true); return; }
+    SG._sum = r.summary; say('Added to Workflow (' + r.date + '), with a link back to this result'); refresh();
+  };
+  function pairDialog(s) {
+    var old = document.getElementById('sgp-modal'); if (old) old.remove(); var reads = []; s.clones.forEach(function (c) { c.reads.forEach(function (r) { reads.push(r); }); });
+    var pairs = s.clones.filter(function (c) { return c.paired; }).map(function (c) { return { a: c.reads[0].id, b: c.reads[1].id, name: c.name }; });
+    var ov = document.createElement('div'); ov.id = 'sgp-modal'; ov.onclick = function (e) { if (e.target === ov) ov.remove(); };
+    var draw = function () {
+      var opts = function (cur) { return '<option value="">\u2014</option>' + reads.map(function (r) { return '<option value="' + r.id + '"' + (r.id === cur ? ' selected' : '') + '>' + E(r.name) + ' (' + r.orientation + ')</option>'; }).join(''); };
+      ov.innerHTML = '<div class="box"><h3 style="margin:0 0 4px">Pair reads</h3><div style="color:#8a7f72;font-size:.8rem;margin-bottom:8px">Pick the forward and reverse read of each clone. A difference that shows in one read but not the other, and lies nearer the other read\u2019s start, is not counted.</div>' +
+        pairs.map(function (p, i) { return '<div class="sgp-pr" data-i="' + i + '"><select data-k="a">' + opts(p.a) + '</select><span>+</span><select data-k="b">' + opts(p.b) + '</select><input class="sg-input" data-k="n" placeholder="Clone name" value="' + E(p.name || '') + '"><button type="button" class="sg-btn-x" data-rm="' + i + '">\u2715</button></div>'; }).join('') +
+        '<div style="display:flex;gap:8px;margin-top:10px;justify-content:space-between"><button type="button" class="sg-btn-ghost sg-btn-sm" data-m="add">+ Add a pair</button><span><button type="button" class="sg-btn-ghost" data-m="close">Cancel</button> <button type="button" class="sg-btn-pri" data-m="save">Save pairs</button></span></div></div>';
+    };
+    draw(); document.body.appendChild(ov);
+    ov.addEventListener('change', function (e) { var row = e.target.closest('.sgp-pr'); if (!row) return; var p = pairs[parseInt(row.getAttribute('data-i'), 10)], k = e.target.getAttribute('data-k'); if (k === 'n') { p.name = e.target.value; return; } p[k] = parseInt(e.target.value, 10) || ''; pairs.forEach(function (q) { if (q !== p && p[k]) { if (q.a === p[k]) q.a = ''; if (q.b === p[k]) q.b = ''; } }); draw(); });
+    ov.addEventListener('click', async function (e) {
+      var b = e.target.closest && e.target.closest('button'); if (!b) return; var rm = b.getAttribute('data-rm'); if (rm != null) { pairs.splice(parseInt(rm, 10), 1); draw(); return; }
+      var m = b.getAttribute('data-m'); if (m === 'close') ov.remove(); else if (m === 'add') { pairs.push({ a: '', b: '', name: '' }); draw(); }
+      else if (m === 'save') { try { SG._sum = await api('PUT', '/api/sanger/batch/' + s.batch_id + '/pairs', { pairs: pairs.filter(function (p) { return p.a && p.b && p.a !== p.b; }).map(function (p) { return { name: p.name || '', ids: [p.a, p.b] }; }) }); ov.remove(); say('Pairs saved'); refresh(); } catch (er) { say('Could not save the pairs: ' + (er.message || er), true); } }
+    });
+  }
+
+  /* ---- update the reference from this result ---- */
+  var TABLES = { plasmid: 'plasmids', gblock: 'gblocks', kitpart: 'kit_parts', part: 'parts' };
+  function openListing(type, id, name, where) { if (typeof navigateWith !== 'function') return; if (where === 'dna') navigateWith('import_data', { dnaTable: TABLES[type], dnaId: id, dnaName: name }); else navigateWith('cloning', { type: type, id: id }); }
+  async function updateDialog(s) {
+    var old = document.getElementById('sgp-modal'); if (old) old.remove(), old = null; var pv;
+    try { pv = await api('GET', '/api/sanger/batch/' + s.batch_id + '/update-preview'); } catch (e) { say('This result has no reference to update: ' + (e.message || e), true); return; }
+    if (!pv.changes.length) { say('This result shows no differences from the reference, so there is nothing to update', true); return; }
+    var ov = document.createElement('div'); ov.id = 'sgp-modal'; ov.onclick = function (e) { if (e.target === ov) ov.remove(); };
+    var rows = pv.changes.map(function (c) { return '<tr class="' + c.status + '"><td><input type="checkbox" data-k="' + E(c.key) + '"' + (c.default ? ' checked' : '') + ' aria-label="Apply this change"></td><td><code>' + E(mutText(c)) + '</code></td><td><span class="sgp-s ' + c.status + '">' + (c.status === 'discounted' ? 'not counted' : (c.status === 'confirmed' ? 'both reads' : 'counted')) + '</span></td><td style="font-size:.76rem;color:#8a7f72">' + E(c.reads.join(', ')) + (c.clone ? ' \u00B7 ' + E(c.clone) : '') + '<div>' + E(c.reason.replace(/^not counted: /, '')) + '</div></td></tr>'; }).join('');
+    ov.innerHTML = '<div class="box" style="width:min(720px,100%)"><div id="sgu-body"><h3 style="margin:0 0 4px">Save the reference with these changes</h3><div style="font-size:.8rem;color:#8a7f72;margin-bottom:8px"><b>' + E(pv.ref_name) + '</b> (' + pv.length.toLocaleString() + ' bp). ' + (pv.used === 'original' ? 'The changes are made to your original listing\u2019s sequence file, so its features and notes are kept. The original is not changed.' : 'The listing has changed since this alignment, so the reference as it was aligned is used, with its simplified features. The original is not changed.') + '</div>' +
+      '<table class="sgp-t"><thead><tr><th></th><th>Change</th><th></th><th>Seen in</th></tr></thead><tbody>' + rows + '</tbody></table>' +
+      '<div style="display:flex;gap:8px;margin:6px 0"><button type="button" class="sg-btn-ghost sg-btn-sm" data-m="counted">Tick the counted ones</button><button type="button" class="sg-btn-ghost sg-btn-sm" data-m="none">Tick none</button></div><div id="sgu-prev" style="font-size:.82rem;margin:6px 0;color:#4a4139;min-height:1.2em"></div>' +
+      '<label class="sg-label">Name of the new listing</label><div style="display:flex;gap:6px"><input id="sgu-name" class="sg-input" value="' + E(pv.suggest.name) + '"><button type="button" class="sg-btn-ghost sg-btn-sm" id="sgu-num" title="Name it by your numbering for the project">Use my numbering</button></div>' +
+      '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px"><div><label class="sg-label">Project</label><input id="sgu-project" class="sg-input" value="' + E(pv.suggest.project) + '"></div><div><label class="sg-label">Save as</label><select id="sgu-type" class="sg-input"><option value="plasmid">Plasmid</option><option value="gblock">gBlock</option><option value="part">Part</option><option value="kitpart">Kit part</option></select></div></div>' +
+      '<div style="display:flex;gap:16px;margin-top:8px;font-size:.84rem;flex-wrap:wrap"><label style="cursor:pointer"><input type="checkbox" id="sgu-circ"' + (pv.circular ? ' checked' : '') + '> circular</label><label style="cursor:pointer"><input type="checkbox" id="sgu-mark" checked> mark the changes as features</label></div>' +
+      '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px"><button type="button" class="sg-btn-ghost" data-m="close">Cancel</button><button type="button" class="sg-btn-pri" id="sgu-save">Save as a new listing</button></div></div></div>';
+    document.body.appendChild(ov); var $ = function (id) { return document.getElementById(id); }; $('sgu-type').value = pv.suggest.save_as;
+    var keys = function () { return Array.prototype.map.call(ov.querySelectorAll('input[data-k]:checked'), function (c) { return c.getAttribute('data-k'); }); };
+    var body = function (dry) { return { keys: keys(), name: $('sgu-name').value, project: $('sgu-project').value, save_as: $('sgu-type').value, circular: $('sgu-circ').checked, mark: $('sgu-mark').checked, dry_run: !!dry }; };
+    var T = null, seq = 0;
+    var check = function () {
+      clearTimeout(T); T = setTimeout(async function () {
+        var my = ++seq, pr = $('sgu-prev'), sv = $('sgu-save'); if (!pr) return; if (!keys().length) { pr.innerHTML = '<span style="color:#c25a4a">Tick at least one change.</span>'; sv.disabled = true; return; }
+        try { var r = await api('POST', '/api/sanger/batch/' + s.batch_id + '/update-reference', body(true)); if (my !== seq || !$('sgu-prev')) return;
+          var bits = [r.subs ? r.subs + ' substitution' + (r.subs === 1 ? '' : 's') : '', r.dels ? r.dels + ' deletion' + (r.dels === 1 ? '' : 's') : '', r.ins ? r.ins + ' insertion' + (r.ins === 1 ? '' : 's') : ''].filter(Boolean).join(', ');
+          pr.innerHTML = 'New sequence ' + r.length.toLocaleString() + ' bp (was ' + r.old_length.toLocaleString() + '): ' + bits + '. Features kept: ' + r.kept + (r.shortened ? ' (' + r.shortened + ' lengthened or shortened)' : '') + (r.dropped ? ', <b>' + r.dropped + ' lost</b> (all of their bases were deleted)' : '') + '.' + (r.name_taken ? ' <span style="color:#c25a4a">A listing with that name already exists: choose another.</span>' : '');
+          sv.disabled = !!r.name_taken || !$('sgu-name').value.trim();
+        } catch (e) { if (my !== seq || !$('sgu-prev')) return; var m = (e && e.message) || ''; try { m = JSON.parse(m).detail || m; } catch (x) { /* plain text */ } pr.innerHTML = '<span style="color:#c25a4a">' + E(m) + '</span>'; sv.disabled = true; }
+      }, 220);
+    };
+    ov.addEventListener('change', check); ov.addEventListener('input', check); check();
+    ov.addEventListener('click', async function (e) {
+      var b = e.target.closest && e.target.closest('button'); if (!b) return; var m = b.getAttribute('data-m');
+      if (m === 'close') { ov.remove(); return; }
+      if (m === 'none' || m === 'counted') { Array.prototype.forEach.call(ov.querySelectorAll('input[data-k]'), function (c, i) { c.checked = m === 'counted' && pv.changes[i].status !== 'discounted'; }); check(); return; }
+      if (b.id === 'sgu-num') { var kind = $('sgu-type').value; if (kind !== 'plasmid' && kind !== 'gblock') { say('Parts and kit parts are not numbered', true); return; }
+        try { var r = await api('GET', '/api/dna/next-names?kind=' + kind + '&project=' + encodeURIComponent($('sgu-project').value) + '&n=1'); if (r.names && r.names[0]) { $('sgu-name').value = r.names[0]; say(r.names[0] + (r.warnings && r.warnings.length ? ': ' + r.warnings[0] : '')); check(); } } catch (er) { say('Could not get a number: ' + (er.message || er), true); } return; }
+      if (b.id === 'sgu-save') {
+        b.disabled = true; b.textContent = 'Saving\u2026';
+        try { var out = await api('POST', '/api/sanger/batch/' + s.batch_id + '/update-reference', body(false)); SG._sum = null;
+          $('sgu-body').innerHTML = '<h3 style="margin:0 0 6px">Saved</h3><div style="margin-bottom:10px"><b>' + E(out.name) + '</b> is a new ' + E(out.type === 'kitpart' ? 'kit part' : out.type) + ' of ' + out.length.toLocaleString() + ' bp with ' + out.applied + ' change' + (out.applied === 1 ? '' : 's') + ' made to ' + E(pv.ref_name) + '.' + (out.used === 'original' ? ' Its features and notes came from your original listing.' : '') + '</div><div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end"><button type="button" class="sg-btn-ghost" data-o="cloning">Open in Cloning</button><button type="button" class="sg-btn-ghost" data-o="dna">Open in the DNA manager</button><button type="button" class="sg-btn-pri" data-o="close">Done</button></div>';
+          ov.addEventListener('click', function (ev) { var o = ev.target.closest && ev.target.closest('button[data-o]'); if (!o) return; var w = o.getAttribute('data-o'); ov.remove(); if (w === 'close') { refresh(); return; } openListing(out.type, out.id, out.name, w); });
+          say('Saved as ' + out.name); } catch (er) { b.disabled = false; b.textContent = 'Save as a new listing'; var msg = (er && er.message) || ''; try { msg = JSON.parse(msg).detail || msg; } catch (x) { /* plain text */ } say('Could not save it: ' + msg, true); }
+      }
+    });
+  }
+
+  /* ---- a link in a Workflow day opens the result ---- */
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest && e.target.closest('a.wf-sg-link'); if (!a) return; var m = /#sanger\/([^\/\s"]+)/.exec(a.getAttribute('href') || ''); if (!m) return; e.preventDefault(); e.stopPropagation(); sgOpenBatch(m[1]);
+  }, true);
+})();
+/* END (sanger-plus) */

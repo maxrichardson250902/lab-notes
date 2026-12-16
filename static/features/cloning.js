@@ -17,7 +17,7 @@ var _cl = {
   showTranslation: false,
   filter: '',
   ocFilter: '',
-  sidebarOpen: true,
+  sidebarOpen: false,
   ocSidebarOpen: true,
   featuresOpen: false,
   editFeature: null,   // index into parsed.annotations, or 'new' for adding
@@ -474,6 +474,15 @@ function _clRenderSeqViz() {
           if (!translations.some(function(t0) { return t0._k === tkey; })) translations.push({ start: a.start, end: a.end, direction: a.direction || 1, _k: tkey });
         }
       });
+      // AUTOSCAN (aa-autoscan): the ORFs found by scanning the sequence itself, so a plasmid with no CDS annotations still shows its proteins; one that lies in the same frame as an annotated CDS is not drawn twice
+      if (_cl.aaScan !== false && typeof window._clAaScan === 'function') {
+        try {
+          window._clAaScan(_cl.parsed.seq || '', (_cl.parsed.topology || '').toLowerCase() === 'circular').orfs.forEach(function(o) {
+            if (translations.some(function(t0) { return window._clAaCovered(t0, o); })) return;
+            translations.push({ start: o.start, end: o.end, direction: o.direction, _k: o.start + ':' + o.end + ':' + o.direction });
+          });
+        } catch (e) { /* the CDS translations stay */ }
+      }
       // If no CDS annotations found, show from ORF finder results
       if (_aaAll && translations.length === 0 && _cl.sa.orfs.result && _cl.sa.orfs.result.orfs) {
         _cl.sa.orfs.result.orfs.forEach(function(o, idx) {
@@ -1318,7 +1327,7 @@ function _clRenderViewerTab() {
     h += '<div style="text-align:center;max-width:280px;">';
     h += '<div style="font-size:2.5rem;margin-bottom:.7rem;opacity:.5;">\ud83e\uddec</div>';
     h += '<div style="font-size:.95rem;font-weight:500;color:#4a4139;margin-bottom:.3rem;">Select a sequence</div>';
-    h += '<div style="font-size:.8rem;">Choose a plasmid or primer from the ' + (sb ? 'left panel' : 'sidebar (\u00bb)') + ' to view its sequence map and features.</div>';
+    h += '<div style="font-size:.8rem;">Choose a sequence from the DNA list: <button class="btn" onclick="_pfToggle()">Open the DNA list</button> (or press Alt+P).</div>';
     h += '</div></div>';
   }
   h += '</div>'; // viewer card
@@ -3595,6 +3604,10 @@ function _clRenderIPCRPanel() {
 function _ipcrToggle() { _cl.ipcr.expanded = !_cl.ipcr.expanded; _clRender(); }
 
 function _ipcrPickPrimer(num) {
+  if (typeof window._dlPick === 'function') {                       // the shared DNA picker (the Assembly designer's "Choose the vector" dialog)
+    window._dlPick({ title: 'Choose primer ' + num, types: ['primer'], multi: false, okLabel: 'Use', onPick: function (items) { var p = items[0]; if (p && p.sequence) _ipcrSetPrimer(num, p.sequence, p.name); else toast('That primer has no sequence', true); } });
+    return;
+  }
   _cl.ipcr._picking = num;
   _cl.ipcr._pickFilter = '';
   _clRender();
@@ -4103,7 +4116,7 @@ function _clToggleView(which) {
     var _aaMsg;
     if (!_cl.showTranslation && _cl.aaAuto !== false) { _cl.aaAuto = false; _aaMsg = 'Amino acids: off'; }
     else if (!_cl.showTranslation) { _cl.showTranslation = true; _aaMsg = 'Amino acids: CDS, plus ORFs or all three frames when there is no CDS'; }
-    else { _cl.showTranslation = false; _cl.aaAuto = true; _aaMsg = 'Amino acids: CDS only (automatic)'; }
+    else { _cl.showTranslation = false; _cl.aaAuto = true; _aaMsg = 'Amino acids: automatic (' + (_cl.aaScan === false ? 'annotated CDS only' : 'annotated CDS + ORFs of at least ' + (_cl.aaMin || 100) + ' aa found by scanning') + ')'; }
     toast(_aaMsg); _seqVizForceRefresh(); _clRender(); return;
   }
   else _cl.showLinear = !_cl.showLinear;
@@ -4116,7 +4129,7 @@ function _clToggleView(which) {
 }
 function _clFilterChange(val) { _cl.filter = val; _clRender(); }
 function _clOcFilterChange(val) { _cl.ocFilter = val; _clRender(); }
-function _clToggleSidebar() { _cl.sidebarOpen = !_cl.sidebarOpen; _clRender(); }
+function _clToggleSidebar() { if (typeof window._pfToggle === 'function') { window._pfToggle(); return; } _cl.sidebarOpen = !_cl.sidebarOpen; _clRender(); }          // the \u00bb button opens the DNA panel (Alt+P) instead
 function _clToggleOcSidebar() { _cl.ocSidebarOpen = !_cl.ocSidebarOpen; _clRender(); }
 function _clToggleFeatures() { _cl.featuresOpen = !_cl.featuresOpen; _clRender(); }
 
@@ -8167,6 +8180,35 @@ registerView('cloning', renderCloning, {wide:true});
   function derivedProj(r) { return (window._clDerivedProject && window._clDerivedProject(r.kind, san(r.name))) || ''; }
   function rowProj(r, c) { var own = r.projManual ? (r.project || '').trim() : (derivedProj(r) || (r.project || '').trim()); return own || ((c && c.project) || '').trim(); }
   function needProject(c) { return c.parts.filter(function (r) { return r.dest !== 'skip' && !rowProj(r, c); }); }
+  /* NAMES BY PROJECT (autonames). A plasmid or gBlock row with a project (its own, or the Default project) is named by that project: the HIGHEST NUMBER IN THAT PROJECT plus one
+     (GET /api/dna/next-names; the DNA manager's "projects by the hundred" count too). Set the project, and the name follows; several rows in one project get consecutive numbers; a name you
+     typed yourself is never replaced (the Auto-Name button does replace it); changing the project renames the rows that were named automatically. The project you chose is the one saved
+     (it is not re-derived from the new number's hundred). Primers keep their own numbering. */
+  var ANSEQ = 0;
+  function numProject(r, c) { return ((r.projManual && !r.projFromAuto) ? (r.project || '') : '').trim() || ((c && c.project) || '').trim() || (r.projFromAuto ? '' : (r.project || '').trim()) || (r.nameAuto ? '' : derivedProj(r)); }
+  function autoNames(force) {
+    var c = CH; if (!c) return; var groups = {};
+    c.parts.forEach(function (r) {
+      if (!(r.kind === 'plasmid' || r.kind === 'gblock') || r.dest === 'skip') return;
+      if (r.nameManual && !force) return;
+      var p = numProject(r, c); if (!p) return;                                              // no project yet: nothing to number within
+      var key = r.kind + '|' + p; if (!force && r.autoKey === key) return;
+      (groups[key] = groups[key] || { kind: r.kind, project: p, rows: [] }).rows.push(r); r.autoKey = key;
+    });
+    Object.keys(groups).forEach(function (key) {
+      var g = groups[key]; ++ANSEQ;
+      api('GET', '/api/dna/next-names?kind=' + g.kind + '&project=' + encodeURIComponent(g.project) + '&n=' + g.rows.length).then(function (d) {
+        if (CH !== c || !d || !d.names) return;
+        g.rows.forEach(function (r, i) {
+          if (!d.names[i]) return; if (!r.nameAuto && !r.origName) r.origName = r.name;
+          r.name = d.names[i]; r.nameAuto = true; r.nameManual = false; r.project = g.project; r.projManual = true; r.projFromAuto = true;
+          if (r.origName && r.origName !== r.name && !/^was /.test(r.note || '')) r.note = 'was \u201C' + r.origName + '\u201D' + (r.note ? ' \u00B7 ' + r.note : '');
+        });
+        c.msg = 'Named by project ' + g.project + ': ' + d.names[0] + (d.names.length > 1 ? ' to ' + d.names[d.names.length - 1] : '') + (d.basis === 'project' ? ' (its highest number was ' + d.highest + ')' : (d.basis === 'hundred' ? ' (the start of its hundred)' : '')) + ((d.warnings && d.warnings.length) ? ' \u26A0 ' + d.warnings[0] : '');
+        drawCh();
+      }, function () { g.rows.forEach(function (r) { r.autoKey = ''; }); });
+    });
+  }
   function rowExtra(r, i) {
     var d = derivedProj(r), shown = r.projManual ? (r.project || '') : (d || r.project || ''), auto = !r.projManual && !!d, none = !rowProj(r, CH);
     return '<div style="flex-basis:100%;display:flex;gap:.4rem;flex-wrap:wrap;">' +
@@ -8177,6 +8219,7 @@ registerView('cloning', renderCloning, {wide:true});
   function destLabel(r, d) { return d === 'list' ? '\uD83D\uDCDA ' + KIND_LIST[r.kind] + ' list' : (d === 'pending' ? '\u23F3 Pending' : 'Skip'); }
   function drawCh() {
     var box = document.getElementById('al-box'); if (!box || !CH) return;
+    autoNames();
     var cnt = { list: 0, pending: 0, skip: 0 }, bad = 0, blank = 0;
     CH.parts.forEach(function (r) { cnt[r.dest]++; if (clash(r)) bad++; if (r.dest !== 'skip' && !san(r.name)) blank++; });
     var off = bad || blank || CH.busy || (!cnt.list && !cnt.pending);
@@ -8185,9 +8228,9 @@ registerView('cloning', renderCloning, {wide:true});
     var h = '<div style="display:flex;justify-content:space-between;align-items:center;gap:.6rem;"><div style="font-size:1.05rem;font-weight:600;">Save DNA</div><button type="button" class="al-b" onclick="_alClose()" aria-label="Close" style="padding:.2rem .6rem;font-size:.9rem;border:1px solid #d5cec0;border-radius:4px;background:#fff;cursor:pointer;">\u00D7</button></div>' +
       '<div style="font-size:.76rem;color:#8a7f72;margin:.3rem 0 .5rem;line-height:1.45;">From <b>' + E(CH.src.title || 'this design') + '</b>. Each part is set to go to <b>its own list</b>. Choose <b>Pending</b> to hold it (designed, not ordered yet) or <b>Skip</b> to leave it out. Nothing is saved until you press Save.</div>' +
       '<div style="display:flex;gap:.35rem;flex-wrap:wrap;align-items:center;font-size:.74rem;margin-bottom:.3rem;">Set all: ' + [['list', 'Their lists'], ['pending', 'Pending'], ['skip', 'Skip']].map(function (d) { return '<button type="button" class="al-b" onclick="_alAll(\'' + d[0] + '\')" style="padding:.2rem .55rem;font-size:.72rem;border:1px solid #d5cec0;border-radius:4px;background:#fff;color:#4a4139;cursor:pointer;">' + d[1] + '</button>'; }).join('') +
-      '<button type="button" class="al-b" onclick="_alAutoName()" style="padding:.2rem .55rem;font-size:.72rem;border:1px solid #5b7a5e;border-radius:4px;background:#fff;color:#5b7a5e;cursor:pointer;" title="Name the primers the way your DNA settings do: your prefix, then the next numbers">Name primers by your numbering</button>' +
+      '<button type="button" class="al-b" onclick="_alAutoName()" style="padding:.2rem .55rem;font-size:.72rem;border:1px solid #5b7a5e;border-radius:4px;background:#fff;color:#5b7a5e;cursor:pointer;" title="Name the DNA the way your DNA settings do. Primers: your prefix and the next numbers. Plasmids and gBlocks: the highest number in their project plus one (set the project first)">Name by your numbering</button>' +
       '<button type="button" class="al-b" onclick="_alCopy()" style="padding:.2rem .55rem;font-size:.72rem;border:1px solid #4682B4;border-radius:4px;background:#fff;color:#4682B4;cursor:pointer;">Copy (name \u21E5 sequence)</button></div>' +
-      byType + '<div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;font-size:.74rem;margin-bottom:.2rem;">Default project <input id="al-proj" list="global-projects" type="text" value="' + E(CH.project) + '" oninput="_alProj(this.value)" placeholder="used for any row below that has no project of its own" style="flex:1 1 180px;min-width:0;padding:.25rem .4rem;border:1px solid #d5cec0;border-radius:3px;font-size:.78rem;box-sizing:border-box;"></div>';
+      byType + '<div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;font-size:.74rem;margin-bottom:.2rem;">Default project <input id="al-proj" list="global-projects" type="text" value="' + E(CH.project) + '" oninput="_alProj(this.value)" onchange="_alRedraw()" placeholder="used for any row below that has no project of its own" style="flex:1 1 180px;min-width:0;padding:.25rem .4rem;border:1px solid #d5cec0;border-radius:3px;font-size:.78rem;box-sizing:border-box;"></div>';
     if (CH.msg) h += '<div style="font-size:.74rem;color:' + (/Already|Problem|clash|no project/i.test(CH.msg) ? '#c0392b' : '#5b7a5e') + ';margin:.2rem 0;">' + E(CH.msg) + '</div>';
     CH.parts.forEach(function (r, i) {
       var c = clash(r);
@@ -8209,7 +8252,7 @@ registerView('cloning', renderCloning, {wide:true});
   window._alOpen = openChooser;                                   // the one entry point: other tools (KLD bin, Ends, Simulate...) call this too
   window._alKind = function (kind, d) { if (CH && d) { CH.parts.forEach(function (r) { if (r.kind === kind) r.dest = d; }); drawCh(); } };
   window._alAll = function (d) { if (CH) { CH.parts.forEach(function (r) { r.dest = d; }); drawCh(); } };
-  window._alEdit = function (i, k, v) { if (CH && CH.parts[i]) { CH.parts[i][k] = v; if (k === 'project') { CH.parts[i].projManual = true; CH.askedProject = false; } } };
+  window._alEdit = function (i, k, v) { if (CH && CH.parts[i]) { CH.parts[i][k] = v; if (k === 'name') { CH.parts[i].nameManual = true; CH.parts[i].nameAuto = false; } if (k === 'project') { CH.parts[i].projManual = true; CH.parts[i].projFromAuto = false; CH.parts[i].autoKey = ''; CH.askedProject = false; } } };
   window._alProj = function (v) { if (CH) { CH.project = v; CH.askedProject = false; } };
   window._alRedraw = function () { drawCh(); };
   window._alCopy = function () {
@@ -8221,6 +8264,16 @@ registerView('cloning', renderCloning, {wide:true});
     if (!rows.length) { toast2('There are no primers here to name', true); return; }
     try { var d = await api('GET', '/api/dna/next-primer-names?n=' + rows.length); rows.forEach(function (r, i) { r.name = d.names[i]; }); CH.msg = 'Named ' + d.names[0] + (d.names.length > 1 ? ' to ' + d.names[d.names.length - 1] : '') + ' (your prefix \u201C' + d.prefix + '\u201D, after the newest primer).'; drawCh(); }
     catch (e) { toast2(errText(e), true); }
+  };
+  var _anPrimers = window._alAutoName;                              // the original: numbers the primers
+  window._alAutoName = async function () {                           // plasmids and gBlocks are numbered within their project, primers as before
+    if (!CH) return; var pr = CH.parts.filter(function (r) { return r.kind === 'primer' && r.dest !== 'skip'; }), np = CH.parts.filter(function (r) { return (r.kind === 'plasmid' || r.kind === 'gblock') && r.dest !== 'skip'; });
+    if (!pr.length && !np.length) { toast2('There is nothing here to name', true); return; }
+    if (np.length) {
+      if (!np.some(function (r) { return numProject(r, CH); })) { CH.msg = 'Set the project first (the Default project below, or a row\u2019s own): plasmids and gBlocks are numbered within their project.'; drawCh(); if (!pr.length) return; }
+      else { np.forEach(function (r) { r.nameManual = false; r.autoKey = ''; }); autoNames(true); }
+    }
+    if (pr.length && _anPrimers) await _anPrimers.apply(this, arguments);
   };
   window._alApply = async function () {
     if (!CH || CH.busy) return; var c = CH, opts = c.opts, src = c.src;
@@ -9350,3 +9403,714 @@ registerView('cloning', renderCloning, {wide:true});
   }
 })();
 /* END (cl-save-details) */
+
+/* BEGIN (pairs-cloning) */
+(function () {
+  if (typeof _clRender !== 'function' || typeof _clRenderIPCRPanel !== 'function' || typeof _cl === 'undefined' || typeof api !== 'function') { if (window.console) console.warn('pairs-cloning: not installed, a Cloning function is missing'); return; }
+  /* Primer pairs in Cloning (pairs-cloning). The DNA manager's Pairs tab (dna-pairs block in import_data.js) sets window._pairPending and opens the pair's plasmid here;
+     the first _clRender after that plasmid is the open sequence applies the pair:
+       1. iPCR panel: forward and reverse boxes (and names) are filled and the panel opens;
+       2. Gibson Simulate: the plasmid is added as a piece, amplified with the pair (the Assembly designer opens on Simulate);
+       3. the map: "Primers that bind" is switched on and narrowed to the pair's two primers.
+     Nothing is run and nothing is saved. The iPCR panel also gets a "Pairs for this plasmid" row, so a pair can be loaded without leaving Cloning. */
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function say(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  var CACHE = {};
+  window._pairCacheClear = function () { CACHE = {}; };
+
+  function applyPair(p) {
+    var parsed = _cl.parsed; if (!parsed || !parsed.seq) return;
+    var did = [];
+    var ip = _cl.ipcr; ip.primer1 = p.fwd.sequence || ''; ip.name1 = p.fwd.name || 'Forward'; ip.primer2 = p.rev.sequence || ''; ip.name2 = p.rev.name || 'Reverse';
+    ip.result = null; ip.loading = false; ip._picking = null; ip.expanded = true; did.push('iPCR');
+    var ad = _cl.ad; ad.expanded = true; ad.mode = 'gibson'; ad.gibsonSub = 'sim';
+    var s = ad.sim || (ad.sim = { pieces: [], circular: true, minOverlap: 15, autoOrient: true, autoOrder: true, result: null, running: false, n: 0 });
+    while (s.pieces.length && !s.pieces[s.pieces.length - 1].seq) s.pieces.pop();
+    var src = (parsed.name || 'plasmid') + ' (plasmid)';
+    var dup = s.pieces.filter(function (x) { return x.source === src && x.fwdName === p.fwd.name && x.revName === p.rev.name; })[0];
+    if (!dup) { s.n++; s.pieces.push({ name: parsed.name || 'plasmid', auto: false, seq: parsed.seq, annotations: parsed.annotations || [], circular: String(parsed.topology || '').toLowerCase() === 'circular', source: src, mode: 'pcr', fwd: p.fwd.sequence || '', fwdName: p.fwd.name || '', rev: p.rev.sequence || '', revName: p.rev.name || '' }); }
+    s.result = null; did.push('Gibson Simulate');
+    say('Pair ' + (p.name || '') + ' loaded: ' + did.join(', ') + ' and the map.');
+    showOnMap(p, 0);
+  }
+  window._pairApply = applyPair;
+
+  /* the map: switch "Primers that bind" on, let it scan, then hide every hit that is not one of the pair's two primers */
+  function showOnMap(p, tries) {
+    var bp = _cl.bp;
+    if (!bp) { if (tries < 40) setTimeout(function () { showOnMap(p, tries + 1); }, 150); return; }
+    var host = document.getElementById('cl-bp');
+    if (!host) { if (tries < 40) setTimeout(function () { showOnMap(p, tries + 1); }, 150); return; }
+    if (!bp.result) {
+      if (!bp.loading) { var master = host.querySelector('input[data-bp="master"]'); if (master) { master.checked = true; master.dispatchEvent(new Event('change', { bubbles: true })); } }
+      if (tries < 60) setTimeout(function () { showOnMap(p, tries + 1); }, 200); return;
+    }
+    var hits = bp.result.hits || [], keep = {}; keep[p.fwd.id] = 1; keep[p.rev.id] = 1;
+    var none = host.querySelector('a[data-bp="none"]');
+    if (!bp.open) { var tg = host.querySelector('[data-bp="toggle"]'); if (tg) tg.click(); }
+    host = document.getElementById('cl-bp'); none = host && host.querySelector('a[data-bp="none"]');
+    if (none) none.click();
+    host = document.getElementById('cl-bp');
+    hits.forEach(function (h, i) { if (keep[h.id]) { var cb = host && host.querySelector('input[data-bp-hit="' + i + '"]'); if (cb) { cb.checked = true; cb.dispatchEvent(new Event('change', { bubbles: true })); } } });
+  }
+
+  var oRender = _clRender;
+  _clRender = function () {
+    try {
+      var pp = window._pairPending;
+      if (pp) {
+        if (Date.now() - pp.at > 30000) window._pairPending = null;
+        else if (_cl.selected && _cl.selected.type === 'plasmid' && _cl.selected.id === pp.plasmid_id && _cl.parsed && _cl.parsed.seq && !(_cl.pd && _cl.pd._viewingProduct)) { window._pairPending = null; applyPair(pp); }
+      }
+    } catch (e) { if (window.console) console.warn('pairs-cloning:', e && e.message ? e.message : e); }
+    return oRender.apply(this, arguments);
+  };
+
+  /* When the pair's plasmid is already the open tab, Cloning just switches to it and does not draw again, so nothing would trigger the render above. After a plasmid is selected
+     with a pair waiting, look (for up to 3 s) until that plasmid is the open one and draw once. */
+  if (typeof _clSelectSequence === 'function') {
+    var oSel = _clSelectSequence;
+    _clSelectSequence = function () {
+      var r = oSel.apply(this, arguments);
+      if (window._pairPending) {
+        var n = 0, iv = setInterval(function () {
+          var pp = window._pairPending;
+          if (!pp || ++n > 20) { clearInterval(iv); return; }
+          if (_cl.selected && _cl.selected.type === 'plasmid' && _cl.selected.id === pp.plasmid_id && _cl.parsed && _cl.parsed.seq) { clearInterval(iv); _clRender(); }
+        }, 150);
+      }
+      return r;
+    };
+  }
+
+  /* ---- the iPCR panel: pairs saved for this plasmid ---- */
+  function pairsFor(id) {
+    var c = CACHE[id];
+    if (c && (c.items || Date.now() - c.at < 8000)) { if (c.items && Date.now() - c.at > 15000 && !c.busy) fetchPairs(id, true); return c.items || null; }
+    fetchPairs(id, false); return null;
+  }
+  function fetchPairs(id, quiet) {
+    var c = CACHE[id] = CACHE[id] || { items: null, at: Date.now(), busy: false }; if (c.busy) return; c.busy = true;
+    api('GET', '/api/dna/pairs?plasmid_id=' + id).then(function (r) { c.items = r.items || []; c.at = Date.now(); c.busy = false; if (!quiet && _cl.ipcr && _cl.ipcr.expanded && _cl.selected && _cl.selected.id === id) _clRender(); })
+      .catch(function () { c.items = []; c.at = Date.now(); c.busy = false; });
+  }
+  var oIp = _clRenderIPCRPanel;
+  _clRenderIPCRPanel = function () {
+    var h = oIp.apply(this, arguments);
+    try {
+      if (!_cl.selected || _cl.selected.type !== 'plasmid') return h;
+      var items = pairsFor(_cl.selected.id); if (items === null) return h;
+      var row = '<div style="border:1px solid #d5cec0;border-radius:5px;background:#faf8f4;padding:.45rem .6rem;margin:0 0 .7rem;font-size:.76rem;color:#4a4139;">';
+      if (!items.length) row += '<span style="color:#8a7f72;">No primer pair is saved for this plasmid. In the DNA manager tick two primers and use Make pair.</span>';
+      else {
+        row += '<span style="font-size:.68rem;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;font-weight:600;">Pairs for this plasmid</span> <select id="cl-pair-sel" style="padding:.25rem .4rem;border:1px solid #d5cec0;border-radius:3px;font-size:.78rem;max-width:100%;">' +
+          items.map(function (it) { var a = it.analysis || {}; return '<option value="' + it.id + '">' + E(it.name) + (a.ok ? ' \u2014 ' + Number(a.region_bp).toLocaleString() + ' bp region' + (a.ta != null ? ', anneal ' + a.ta + ' \u00B0C' : '') : ' \u2014 not checked') + '</option>'; }).join('') +
+          '</select> <button type="button" onclick="_pairLoadSelected()" style="padding:.25rem .6rem;font-size:.72rem;color:#fff;background:#5b7a5e;border:none;border-radius:4px;cursor:pointer;font-weight:600;">Load pair</button> <span style="color:#8a7f72;">fills iPCR, Gibson Simulate and the map</span>';
+      }
+      row += '</div>';
+      var i = h.indexOf('</p>'); if (i >= 0) h = h.slice(0, i + 4) + row + h.slice(i + 4);
+    } catch (e) { if (window.console) console.warn('pairs-cloning:', e && e.message ? e.message : e); }
+    return h;
+  };
+  window._pairLoadSelected = function () {
+    var sel = document.getElementById('cl-pair-sel'); if (!sel || !_cl.selected) return;
+    var items = (CACHE[_cl.selected.id] || {}).items || [], it = items.filter(function (x) { return String(x.id) === sel.value; })[0]; if (!it) return;
+    applyPair({ id: it.id, name: it.name, plasmid_id: it.plasmid_id, fwd: { id: it.fwd_id, name: it.fwd_name, sequence: it.fwd_sequence }, rev: { id: it.rev_id, name: it.rev_name, sequence: it.rev_sequence } });
+    _clRender();
+  };
+})();
+/* END (pairs-cloning) */
+
+/* BEGIN (primer-row) */
+(function () {
+  if (typeof _clRenderSeqViz !== 'function' || typeof _clTopoBtn !== 'function' || typeof _clRender !== 'function') { if (window.console) console.warn('primer-row: not installed, a Cloning function is missing'); return; }
+  /* Primers drawn as primers (primer-row). SeqViz has a separate `primers` prop: forward primers are drawn as arrows above the sequence, reverse ones below, in their own rows,
+     instead of among the feature annotations. SeqViz only draws it on the LINEAR map (its own limit, in 3.10), so:
+       linear map, or both maps  -> every primer-like annotation is moved out of `annotations` into `primers` (the circular map then shows no primer marks);
+       circular map only         -> unchanged: primers stay annotations, because that map cannot draw primers.
+     Primer-like = type primer_bind (the "Primers that bind" hits, iPCR product primers, primer_bind features in a .gb) or one of the designers' own labels with no type
+     (Fwd primer, Rev primer, Fwd anneal, Rev anneal, Primer, Seq#n, off-target warnings). Assembly-design primers carry no type or fixed name and stay as annotations.
+     A button beside the topology label turns this off (localStorage lab_primer_row = 0) if you would rather see them as annotations on both maps. Nothing is saved to the .gb.
+     The wrapper must run closest to SeqViz so it sees what the other map blocks added: it is hooked from _clRenderSeqViz before they hook theirs. */
+  var KEY = 'lab_primer_row';
+  function on() { try { return localStorage.getItem(KEY) !== '0'; } catch (e) { return true; } }
+  var NAMED = /^(fwd|rev) (primer|anneal)$|^primer$|^seq#\d+$|^\u26a0 off-target: /i;
+  function isPrimer(a) {
+    var t = String(a && a.type || '').toLowerCase();
+    if (t === 'primer_bind' || t === 'primer') return true;
+    return !t && NAMED.test(String(a && a.name || ''));
+  }
+  function adjust(props) {
+    try {
+      if (!on() || !props || !props.annotations || props.viewer === 'circular') return props;
+      var rows = [], keep = [];
+      props.annotations.forEach(function (a) { (isPrimer(a) && (a.direction === 1 || a.direction === -1) && a.end > a.start ? rows : keep).push(a); });
+      if (!rows.length) return props;
+      var p2 = {}; for (var k in props) p2[k] = props[k];
+      p2.annotations = keep;
+      p2.primers = (props.primers || []).concat(rows.map(function (a) { var o = { name: a.name, start: a.start, end: a.end, direction: a.direction }; if (a.color) o.color = a.color; return o; }));
+      return p2;
+    } catch (e) { return props; }
+  }
+  function hook() {
+    var sv = window.seqviz; if (!sv || sv.__prHooked) return;
+    try {
+      if (typeof sv.Viewer === 'function') { var origV = sv.Viewer; sv.Viewer = function (el, props) { return origV.call(this, el, adjust(props)); }; }
+      if (typeof sv.SeqViz === 'function' && window.React) { var Orig = sv.SeqViz; sv.SeqViz = function (props) { return window.React.createElement(Orig, adjust(props)); }; }
+      sv.__prHooked = true;
+    } catch (e) { if (window.console) console.warn('primer-row:', e && e.message ? e.message : e); }
+  }
+  var oRSV = _clRenderSeqViz;
+  _clRenderSeqViz = function () { hook(); return oRSV.apply(this, arguments); };
+
+  var oTopo = _clTopoBtn;
+  _clTopoBtn = function () {
+    var h = oTopo.apply(this, arguments) || '';
+    try { var sel = _cl.selected; if (sel && _cl.parsed && sel.type !== 'primer') h += '<button type="button" class="ti-tb" onclick="_clPrimerRowToggle()" title="' + (on() ? 'Primers are drawn as arrows in their own rows on the linear map (the circular map cannot draw them). Click to show them as ordinary annotations on both maps.' : 'Primers are shown as annotations on both maps. Click to draw them as arrows in their own rows on the linear map.') + '">' + (on() ? '\u21E2 Primers: arrows' : '\u25AD Primers: marks') + '</button>'; } catch (e) { /* the toolbar is drawn without it */ }
+    return h;
+  };
+  window._clPrimerRowToggle = function () {
+    try { localStorage.setItem(KEY, on() ? '0' : '1'); } catch (e) { /* this visit only */ }
+    if (typeof _seqVizFingerprint !== 'undefined') _seqVizFingerprint = null;
+    _clRender();
+  };
+})();
+/* END (primer-row) */
+
+/* BEGIN (primer-project-block) */
+(function () {
+  if (typeof window._alApply !== 'function') { if (window.console) console.warn('primer-project-block: not installed, the Save DNA popup was not found'); return; }
+  /* Save DNA popup: a PRIMER with no project is not saved (primer-project-block). Before this, the popup warned once about any part without a project and then saved on the second
+     press ("Save anyway"). That still happens for gBlocks, parts and plasmids. For primers it now refuses every time, until each primer going to a list or to Pending has a project:
+     type it in the row's Project box, or fill the Default project at the top (that covers every row without its own). A primer set to Skip is not checked.
+     The check reads the popup's own rows (a row's Project box has an amber border when nothing covers it), so the popup's code is untouched. It guards this popup only: the
+     routes themselves still accept a blank project from other callers. */
+  var oApply = window._alApply;
+  window._alApply = function () {
+    try {
+      var missing = [].filter.call(document.querySelectorAll('#al-box .al-part'), function (row) {
+        var t = row.querySelector('select[aria-label="Type"]'), d = row.querySelector('select[aria-label="Where it goes"]'), p = row.querySelector('input[aria-label="Project"]');
+        return t && d && p && t.value === 'primer' && d.value !== 'skip' && /d4a017/i.test(p.getAttribute('style') || '');
+      });
+      if (missing.length) {
+        var names = missing.slice(0, 4).map(function (row) { var n = row.querySelector('input[aria-label="Name"]'); return (n && n.value.trim()) || 'unnamed'; }).join(', ') + (missing.length > 4 ? ', \u2026' : '');
+        var msg = missing.length + (missing.length === 1 ? ' primer has' : ' primers have') + ' no project (' + names + '). Primers need one: fill the Project box on the row, or the Default project at the top. Nothing was saved.';
+        var box = document.getElementById('al-box'), old = document.getElementById('al-projblock'); if (old) old.remove();
+        if (box) { var d = document.createElement('div'); d.id = 'al-projblock'; d.setAttribute('role', 'alert'); d.style.cssText = 'font-size:.78rem;color:#c0392b;font-weight:600;margin:.3rem 0;padding:.35rem .5rem;border:1px solid #e8b4b0;background:#fdf7f6;border-radius:4px;'; d.textContent = msg; box.insertBefore(d, box.firstChild.nextSibling || null); }
+        var first = missing[0].querySelector('input[aria-label="Project"]'); if (first) { try { first.focus(); first.scrollIntoView({ block: 'nearest' }); } catch (e) { /* focus is a courtesy */ } }
+        if (typeof toast === 'function') toast(msg, true);
+        return;
+      }
+    } catch (e) { if (window.console) console.warn('primer-project-block:', e && e.message ? e.message : e); }
+    return oApply.apply(this, arguments);
+  };
+})();
+/* END (primer-project-block) */
+
+/* BEGIN (ipcr-tm) */
+(function () {
+  if (typeof api !== 'function' || typeof _clRenderIPCRPanel !== 'function' || typeof _clRender !== 'function') { if (window.console) console.warn('ipcr-tm: not installed, a Cloning function is missing'); return; }
+  /* iPCR Tm from the polymerase (ipcr-tm). The iPCR screen showed Tm from the designers' own function, about 10 C below the Tm Calculator for the same primer. Now the iPCR request goes to
+     /api/dna/ipcr (features/ipcr_tm) with the polymerase chosen here, so the Tm shown for each primer is the Tm Calculator's value for that polymerase on the part that anneals, and the
+     annealing temperature is shown. The chooser shares the Tm Calculator's setting (localStorage lab_tm_poly). Nothing else about iPCR changes; the designers' Tm scale is untouched. */
+  var KEY = 'lab_tm_poly', POLYS = [{ id: 'q5', name: 'Q5 High-Fidelity' }];
+  function poly() { try { return localStorage.getItem(KEY) || 'q5'; } catch (e) { return 'q5'; } }
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  api('GET', '/api/tm/polymerases').then(function (r) { if (r && r.items && r.items.length) { POLYS = r.items.map(function (p) { return { id: p.id, name: p.name }; }); if (_cl.ipcr && _cl.ipcr.expanded) _clRender(); } }, function () { /* the Q5 default */ });
+
+  var oApi = api;
+  api = function (method, path, body) {
+    if (method === 'POST' && path === '/api/cloning/in-silico-pcr' && body) { body = Object.assign({}, body, { polymerase: poly() }); path = '/api/dna/ipcr'; }
+    return oApi.call(this, method, path, body);
+  };
+
+  var oIp = _clRenderIPCRPanel;
+  _clRenderIPCRPanel = function () {
+    var h = oIp.apply(this, arguments);
+    try {
+      var r = _cl.ipcr && _cl.ipcr.result, tm = r && r.tm, p = r && r.primary;
+      var row = '<div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin:0 0 .6rem;font-size:.76rem;color:#4a4139;">' +
+        '<span style="font-size:.68rem;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;font-weight:600;">Tm for</span> <select onchange="_ipcrPoly(this.value)" aria-label="Polymerase for Tm" style="padding:.25rem .4rem;border:1px solid #d5cec0;border-radius:3px;font-size:.78rem;max-width:100%;">' +
+        POLYS.map(function (x) { return '<option value="' + E(x.id) + '"' + (x.id === poly() ? ' selected' : '') + '>' + E(x.name) + '</option>'; }).join('') + '</select>';
+      if (tm && tm.ta != null && p) row += '<span style="border:1px solid #e5dfd4;border-radius:5px;background:#faf8f4;padding:.2rem .5rem;"><b>Annealing temperature ' + tm.ta + ' \u00B0C</b> <span style="color:#8a7f72;">(' + E(tm.name) + ', \u0394Tm ' + p.tm_diff + ' \u00B0C)</span></span>';
+      else if (tm && tm.note) row += '<span style="color:#b9770e;">' + E(tm.note) + '</span>';
+      else row += '<span style="color:#8a7f72;">Tm of each primer comes from the Tm Calculator\u2019s engine for this polymerase, on the part that anneals.</span>';
+      row += '</div>';
+      var i = h.indexOf('</p>'); if (i >= 0) h = h.slice(0, i + 4) + row + h.slice(i + 4);
+    } catch (e) { if (window.console) console.warn('ipcr-tm:', e && e.message ? e.message : e); }
+    return h;
+  };
+  window._ipcrPoly = function (v) {
+    try { localStorage.setItem(KEY, v); } catch (e) { /* this visit only */ }
+    var ip = _cl.ipcr; if (ip && ip.result && typeof _ipcrRun === 'function') _ipcrRun(); else _clRender();
+  };
+})();
+/* END (ipcr-tm) */
+
+/* BEGIN (cloning-drawer) */
+/* retired: the right-hand drawer was replaced by the colored overlay windows of (cloning-windows) at the end of this file */
+/* END (cloning-drawer) */
+
+/* BEGIN (cloning-windows) */
+(function () {
+  if (typeof _clRender !== 'function' || typeof _clRenderSeqViz !== 'function' || typeof _cl === 'undefined') { if (window.console) console.warn('cloning-windows: not installed, a Cloning function is missing'); return; }
+  /* Cloning page: one inline toolbar, coloured overlay tabs with movable windows, an auto-hiding top bar and a scalable viewer (cloning-windows; replaces the right-hand drawer of cloning-drawer).
+     TOOLBAR. The card's toolbar is one row: name, size, topology (+ Make linear) on the left; on the right Circular / Linear / Aa, the viewer size (Fit, -, +, a zoom slider), the primer options
+       (Primers: arrows / marks), Annotate, .gb, Reindex, Circuit and search, all inline with the view controls. The four tool switches (Primers, Analysis, Assembly, iPCR) are no longer in it.
+     OVERLAY TABS. Like the DNA tab on the right edge, six coloured tabs open six windows: Primers (blue), Analysis (purple), Assembly (orange), iPCR (teal), Features (gold) and Binding = Primers that
+       bind (rose). A window floats OVER the sequence, so the viewer keeps its full size; drag it by its header, resize it from its corner, open several at once (the one you click comes to the front);
+       its position and size are remembered. Double-click a header to put it back. The windows hold the page's own panels (the same elements, so every button works); a window is open exactly when its panel is
+       switched on, so anything that switches a panel on (Load into Cloning) opens its window. The DNA tab is moved down on this page when it would sit under the new tabs.
+     TOOL WINDOWS (setting 'Windows' in the toolbar, localStorage lab_cl_win): floating (default: movable, resizable, several open) or docked (one at a time, stuck to the bottom above the tab bar, full width, height by dragging its top edge, lab_cl_dockh; the viewer's Fit leaves room for it; a phone always gets the one-sheet bottom mode).
+     TAB PLACEMENT (setting 'Tabs' in the toolbar, localStorage lab_cl_tabs): bottom (default: a bar stuck to the bottom edge, the viewer leaves room for it), float (the same bar with a handle: drag it anywhere, double-click the handle to reset; lab_cl_tabs_xy) or right (the old column on the right edge). A phone always gets the bottom bar. Every page-level scrollbar (page, #content, .main) is hidden on this page.
+     TOP BAR. On this page the header (the title bar) slides away; it comes back when the pointer touches the top edge. A pin button in the toolbar keeps it showing. Not on a phone (the menu button lives there).
+     SCROLLBAR. On this page the browser's own page scrollbar is hidden (it sat on top of the tabs) and Fit leaves a little more room so the page does not overflow; the wheel and keys still scroll. On a phone only one sheet shows at a time.
+     VIEWER. Fit (default, fills the window), - / + (100 px steps), a drag handle under the viewer, and a zoom slider (SeqViz's own linear zoom; the app passed a fixed 50).
+     OpenCloning stays gone: the title row, the OpenCloning toggle and Send to OC are removed, and _cl.tab is forced to 'viewer'. */
+  var K = { h: 'lab_cl_viewh', z: 'lab_cl_zoom', hdr: 'lab_cl_hdr', w: 'lab_cl_w_' };
+  function ls(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function put(k, v) { try { localStorage.setItem(k, String(v)); } catch (e) { /* this visit only */ } }
+  function clamp(n, a, b) { return Math.max(a, Math.min(b, n)); }
+  var D = { h: 'fit', z: 50, hdr: ls(K.hdr) === 'pin' ? 'pin' : 'auto' };
+  var hh = parseInt(ls(K.h), 10); if (ls(K.h) !== 'fit' && hh >= 300) D.h = hh;
+  var zz = parseInt(ls(K.z), 10); if (zz >= 0 && zz <= 100) D.z = zz;
+  var TABMODES = ['bottom', 'float', 'right'];
+  D.win = ls('lab_cl_win') === 'dock' ? 'dock' : 'float';                                       // how the tool WINDOWS open: free-floating (default) or docked at the bottom, one at a time
+  D.dockH = parseInt(ls('lab_cl_dockh'), 10); if (!(D.dockH >= 160)) D.dockH = 320;
+  D.tabs = TABMODES.indexOf(ls('lab_cl_tabs')) >= 0 ? ls('lab_cl_tabs') : 'bottom';          // where the tool tabs live: a bar stuck to the bottom (default), a bar you can drag anywhere, or a column down the right edge
+
+  var WINS = [
+    { k: 'primers', label: 'Primers', color: '#2f7fb8', w: 560, h: 470, mark: /KLD Insertion|Custom[\s\S]{0,40}PCR/ },
+    { k: 'analysis', label: 'Analysis', color: '#8e44ad', w: 560, h: 430, mark: /ORFs[\s\S]{0,40}RE Sites/ },
+    { k: 'assembly', label: 'Assembly', color: '#d35400', w: 660, h: 580, mark: /Gibson[\s\S]{0,60}Golden Gate/ },
+    { k: 'ipcr', label: 'iPCR', color: '#148f77', w: 540, h: 540, mark: /Simulate PCR with two primers/ },
+    { k: 'features', label: 'Features', color: '#8a6d1f', w: 580, h: 400 },
+    { k: 'bind', label: 'Binding', color: '#b03a6a', w: 540, h: 380 }
+  ];
+  var TITLE = { primers: 'Primer design', analysis: 'Sequence analysis', assembly: 'Assembly designer', ipcr: 'In silico PCR', features: 'Features', bind: 'Primers that bind' };
+  function isOpen(k) {
+    try {
+      if (k === 'primers') return !!_cl.pd.expanded; if (k === 'analysis') return !!_cl.sa.expanded; if (k === 'assembly') return !!_cl.ad.expanded;
+      if (k === 'ipcr') return !!_cl.ipcr.expanded; if (k === 'features') return !!_cl.featuresOpen; if (k === 'bind') return !!(_cl.bp && _cl.bp.open);
+    } catch (e) { /* closed */ }
+    return false;
+  }
+  var TOG = {
+    primers: function () { _pdToggle(); }, analysis: function () { _saToggle(); }, assembly: function () { _adToggle(); }, ipcr: function () { _ipcrToggle(); }, features: function () { _clToggleFeatures(); },
+    bind: function () { var tg = document.querySelector('[data-bp="toggle"]'); if (tg) tg.click(); else setTimeout(function () { var t2 = document.querySelector('[data-bp="toggle"]'); if (t2) t2.click(); }, 700); }      // the panel is drawn a moment after the viewer
+  };
+  var Z = 430, busy = false;
+
+  function mountEl() { return document.getElementById('cl-seqviz-mount'); }
+  function active() { return typeof S !== 'undefined' && S.view === 'cloning' && _cl.tab === 'viewer' && !!mountEl(); }
+  function winEl(k) { return document.getElementById('cldw-' + k); }
+  function bodyEl(k) { var w = winEl(k); return w && w.querySelector('.cldw-b'); }
+
+  /* ---- windows ---- */
+  function geomFor(w) {
+    var g = null; try { g = JSON.parse(ls(K.w + w.k) || 'null'); } catch (e) { g = null; }
+    if (!g || !(g.w > 0)) {
+      var others = WINS.filter(function (x) { return x.k !== w.k && winEl(x.k) && winEl(x.k).style.display !== 'none'; }).map(function (x) { return winEl(x.k); }), n = others.length, x = window.innerWidth - w.w - (effTabs() === 'right' ? 52 : 24), y = 84;
+      if (n) {                                                       // a new window opens beside the ones already open when there is room, else it cascades
+        var left = Math.min.apply(null, others.map(function (o) { return o.getBoundingClientRect().left; })), cand = left - w.w - 12;
+        if (cand >= 12) { x = cand; y = Math.min.apply(null, others.map(function (o) { return o.getBoundingClientRect().top; })); } else { x = window.innerWidth - w.w - (effTabs() === 'right' ? 52 : 24) - n * 26; y = 84 + n * 32; }
+      }
+      g = { w: w.w, h: w.h, x: x, y: y };
+    }
+    g.w = clamp(g.w, 300, Math.max(300, window.innerWidth - 20)); g.h = clamp(g.h, 160, Math.max(160, window.innerHeight - 20));
+    g.x = clamp(g.x, 0, Math.max(0, window.innerWidth - 140)); g.y = clamp(g.y, 0, Math.max(0, window.innerHeight - 60));
+    return g;
+  }
+  function applyGeom(w, g) { var el = winEl(w.k); el.style.left = g.x + 'px'; el.style.top = g.y + 'px'; el.style.width = g.w + 'px'; el.style.height = g.h + 'px'; }
+  function readGeom(k) { var el = winEl(k), r = el.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }; }
+  function raise(k) {
+    var el = winEl(k); if (!el) return; Z++;
+    if (Z > 600) { WINS.map(function (w) { return winEl(w.k); }).filter(Boolean).sort(function (a, b) { return (parseInt(a.style.zIndex, 10) || 0) - (parseInt(b.style.zIndex, 10) || 0); }).forEach(function (e, i) { e.style.zIndex = 430 + i; }); Z = 436; }
+    el.style.zIndex = Z;
+  }
+  function drag(handle, move, end) {
+    handle.addEventListener('pointerdown', function (e) {
+      if (e.button !== undefined && e.button !== 0) return; if (e.target.closest && e.target.closest('button')) return;
+      e.preventDefault(); try { handle.setPointerCapture(e.pointerId); } catch (x) { /* mouse events still arrive */ }
+      var sx = e.clientX, sy = e.clientY, done = false, mv = function (ev) { if (ev.pointerType === 'mouse' && ev.buttons === 0) { up(); return; } move(ev.clientX - sx, ev.clientY - sy); }, up = function () {      // a move with no button held means the release was missed: stop, don't keep dragging
+        if (done) return; done = true; try { handle.releasePointerCapture(e.pointerId); } catch (x) { /* nothing held */ }
+        ['pointermove', 'pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (n) { handle.removeEventListener(n, n === 'pointermove' ? mv : up); }); if (end) end();
+      };
+      handle.addEventListener('pointermove', mv); handle.addEventListener('pointerup', up); handle.addEventListener('pointercancel', up); handle.addEventListener('lostpointercapture', up);      // a release outside the window still ends the drag (Firefox may not send pointerup there)
+    });
+  }
+  function ensureRoot() {
+    var root = document.getElementById('cldw-root'); if (root) return root;
+    root = document.createElement('div'); root.id = 'cldw-root';
+    root.innerHTML = '<div id="cldw-tabs" class="pos-bottom" role="tablist" aria-label="Cloning tools"><span class="cldw-grab" id="cldw-grab" title="Drag the tabs anywhere (double-click to put them back)">\u2807</span>' + WINS.map(function (w) { return '<button type="button" class="cldw-tab" role="tab" aria-selected="false" id="cldw-tab-' + w.k + '" data-k="' + w.k + '" style="--c:' + w.color + '" onclick="_cldwTab(\'' + w.k + '\')" title="' + TITLE[w.k] + '"><span>' + w.label + '</span></button>'; }).join('') + '</div>' +
+      WINS.map(function (w) { return '<section class="cldw" id="cldw-' + w.k + '" data-k="' + w.k + '" style="--c:' + w.color + ';display:none" aria-label="' + TITLE[w.k] + '"><div class="cldw-h" title="Drag to move; double-click to put it back"><span class="cldw-t">' + TITLE[w.k] + '</span><button type="button" class="cldw-md" aria-label="Dock this window at the bottom" title="Dock at the bottom" onclick="_cldwWinToggle()">\u2913</button><button type="button" class="cldw-x" aria-label="Close ' + TITLE[w.k] + '" onclick="_cldwTab(\'' + w.k + '\')">&times;</button></div><div class="cldw-b"></div><div class="cldw-r" title="Drag to resize"></div></section>'; }).join('');
+    document.body.appendChild(root);
+    WINS.forEach(function (w) {
+      var el = winEl(w.k), h = el.querySelector('.cldw-h'), r = el.querySelector('.cldw-r'), g0 = null;
+      el.addEventListener('pointerdown', function () { raise(w.k); }, true);
+      drag(h, function (dx, dy) { if (D.win === 'dock' && !phone()) return; if (!g0) g0 = readGeom(w.k); el.style.left = clamp(g0.x + dx, 0, window.innerWidth - 140) + 'px'; el.style.top = clamp(g0.y + dy, 0, window.innerHeight - 40) + 'px'; }, function () { g0 = null; if (D.win === 'dock' && !phone()) return; put(K.w + w.k, JSON.stringify(readGeom(w.k))); });
+      drag(r, function (dx, dy) { if (!g0) g0 = readGeom(w.k); el.style.width = clamp(g0.w + dx, 300, window.innerWidth - g0.x - 4) + 'px'; el.style.height = clamp(g0.h + dy, 160, window.innerHeight - g0.y - 4) + 'px'; }, function () { g0 = null; put(K.w + w.k, JSON.stringify(readGeom(w.k))); });
+      var dh = document.createElement('div'), h0 = null; dh.className = 'cldw-dh'; dh.title = 'Drag to change the height (double-click: back to the usual)'; el.insertBefore(dh, el.firstChild);
+      drag(dh, function (dx, dy) { if (h0 === null) h0 = D.dockH; D.dockH = clamp(h0 - dy, 160, Math.max(160, Math.round(window.innerHeight * 0.7))); dockApply(); fit(); }, function () { h0 = null; put('lab_cl_dockh', D.dockH); try { window.dispatchEvent(new Event('resize')); } catch (x) { /* next render */ } });
+      dh.addEventListener('dblclick', function () { D.dockH = 320; put('lab_cl_dockh', 320); dockApply(); fit(); });
+      h.addEventListener('dblclick', function (e) { if (D.win === 'dock' && !phone()) return; if (e.target.closest && e.target.closest('button')) return; try { localStorage.removeItem(K.w + w.k); } catch (x) { /* nothing saved */ } applyGeom(w, geomFor(w)); });
+    });
+    return root;
+  }
+  window._cldwTab = function (k) {
+    if (!active() || !TOG[k]) return;
+    if (single()) {
+      var el = winEl(k);
+      if (isOpen(k) && el && el.style.display === 'none') { front = k; place(); return; }      // open but behind: bring it to the front instead of closing it
+      if (!isOpen(k)) front = k;                                                              // a newly opened sheet is the one shown
+    }
+    TOG[k]();
+  };
+  window.addEventListener('resize', function () { try { WINS.forEach(function (w) { var el = winEl(w.k); if (el && el.style.display !== 'none' && window.innerWidth > 640 && D.win !== 'dock') applyGeom(w, readGeomClamped(w)); }); applyTabs(); dockApply(); fit(); hdrApply(); adjustDna(); } catch (e) { /* later */ } });
+  function readGeomClamped(w) { var g = readGeom(w.k); g.w = clamp(g.w, 300, Math.max(300, window.innerWidth - 20)); g.h = clamp(g.h, 160, Math.max(160, window.innerHeight - 20)); g.x = clamp(g.x, 0, Math.max(0, window.innerWidth - 140)); g.y = clamp(g.y, 0, Math.max(0, window.innerHeight - 60)); return g; }
+
+  function nodeFor(k) {
+    var m = mountEl(); if (!m) return null; var card = m.parentElement, col = card && card.parentElement;
+    if (k === 'bind') return document.getElementById('cl-bp');
+    var b = bodyEl(k);
+    if (k === 'features') {
+      var f = null; Array.prototype.forEach.call(card.children, function (c) { if (c.firstElementChild && /_clToggleFeatures/.test(c.firstElementChild.getAttribute('onclick') || '')) f = c; });
+      if (!f && b) Array.prototype.forEach.call(b.children, function (c) { if (c.firstElementChild && /_clToggleFeatures/.test(c.firstElementChild.getAttribute('onclick') || '')) f = c; });
+      return f;
+    }
+    var w = WINS.filter(function (x) { return x.k === k; })[0], found = null;
+    if (col) Array.prototype.forEach.call(col.children, function (c) { if (c !== card && w.mark.test((c.textContent || '').slice(0, 500))) found = c; });
+    if (!found && b && b.firstElementChild && w.mark.test((b.firstElementChild.textContent || '').slice(0, 500))) found = b.firstElementChild;
+    return found;
+  }
+  var PRI = ['ipcr', 'assembly', 'primers', 'analysis', 'features', 'bind'], front = null;
+  function phone() { return window.innerWidth <= 640; }
+  (function css2() { if (document.getElementById('cldw-css2')) return; var st = document.createElement('style'); st.id = 'cldw-css2'; st.textContent = 'html.cl-dock-open #proto-timer-float{bottom:calc(var(--cldw-db,0px) + var(--cldw-dh,0px) + 22px)!important}'; document.head.appendChild(st); })();          // the floating Timer pill sits above a docked tool window, not on its corner
+  function pfLeft() { var r = document.documentElement; return r.classList.contains('pf-dock-open') ? ((parseInt(r.style.getPropertyValue('--pfd-w'), 10) || 340) + 14) : 0; }      // the DNA list docked to the left: the tab bar and the docked tool window start after it
+  function pfopt(k, t, d) { var cur = typeof window._pfDockMode === 'function' ? window._pfDockMode() : 'float'; return '<button type="button" role="menuitemradio" aria-checked="' + (cur === k) + '" data-pf="' + k + '" onclick="_pfSetDock(\'' + k + '\')">' + (cur === k ? '\u25cf ' : '\u25cb ') + '<b>' + t + '</b><span class="dim">' + d + '</span></button>'; }
+  function single() { return phone() || D.win === 'dock'; }                                      // one window at a time: a phone sheet, or the dock
+  function dockPx() { return clamp(D.dockH, 160, Math.max(160, Math.round(window.innerHeight * 0.7))) + 8; }
+  function dockApply() {                                                                       // docked windows: where the dock sits, how tall, and the room the viewer must leave
+    var dk = D.win === 'dock' && !phone(), root = document.documentElement, any = false, bar = document.getElementById('cldw-tabs'), main = document.querySelector('.main');
+    WINS.forEach(function (w) { var el = winEl(w.k); if (!el) return; if (el.classList.contains('cldw-dock') !== dk) el.classList.toggle('cldw-dock', dk); if (dk && el.style.display !== 'none') any = true; });
+    var db = (effTabs() === 'bottom' && bar && bar.style.display !== 'none') ? Math.round(bar.getBoundingClientRect().height) : 0, dl = (main ? Math.round(main.getBoundingClientRect().left) : 0) + 8 + pfLeft(), dh = dockPx() - 8;
+    root.style.setProperty('--cldw-dl', dl + 'px'); root.style.setProperty('--cldw-db', db + 'px'); root.style.setProperty('--cldw-dh', dh + 'px');
+    var want = dk && any && active(); if (root.classList.contains('cl-dock-open') !== want) root.classList.toggle('cl-dock-open', want);
+    WINS.forEach(function (w) { var el = winEl(w.k), md = el && el.querySelector('.cldw-md'); if (!md) return; var g = D.win === 'dock' ? '\u2922' : '\u2913', t = D.win === 'dock' ? 'Float this window (move and resize it anywhere)' : 'Dock at the bottom'; if (md.textContent !== g) { md.textContent = g; md.title = t; md.setAttribute('aria-label', t); } });
+  }
+  function place() {
+    if (!mountEl()) return;
+    var openMap = {};
+    WINS.forEach(function (w) {                                        // pass 1: find each panel and move it into its window
+      var node = nodeFor(w.k), open = isOpen(w.k) && !!node, b = bodyEl(w.k);
+      if (node) {
+        if (open) { node.style.display = ''; if (node.parentNode !== b) b.appendChild(node); }
+        else if (w.k === 'features' || w.k === 'bind') node.style.display = 'none';            // the always-drawn strips stay out of the page while their window is closed
+      }
+      openMap[w.k] = open;
+    });
+    var vis = null;                                                    // on a phone only ONE sheet is shown (stacked sheets covered each other's buttons): the one you last picked, else the first open in this order
+    if (single()) { var opened = PRI.filter(function (k) { return openMap[k]; }); vis = (front && openMap[front]) ? front : (opened[0] || null); }
+    WINS.forEach(function (w) {                                        // pass 2: show / hide
+      var el = winEl(w.k), was = el.style.display !== 'none', open = openMap[w.k], show = open && (!single() || w.k === vis);
+      if (show && !was) { if (D.win !== 'dock') applyGeom(w, geomFor(w)); raise(w.k); }
+      el.style.display = show ? '' : 'none';
+      var t = document.getElementById('cldw-tab-' + w.k); if (t) { t.classList.toggle('on', open); t.classList.toggle('bg', open && !show); t.setAttribute('aria-selected', show ? 'true' : 'false'); }
+      if (w.k === 'features' && show) { var tt = el.querySelector('.cldw-t'), n = ((_cl.parsed && _cl.parsed.annotations) || []).length; if (tt) tt.textContent = 'Features (' + n + ')'; }
+    });
+    dockApply();
+  }
+  function clearBodies() { WINS.forEach(function (w) { var b = bodyEl(w.k); if (b) b.innerHTML = ''; }); }
+
+  /* ---- the toolbar ---- */
+  function slimBar(card) {
+    var bar = card.firstElementChild; if (!bar || bar.classList.contains('cldw-bar')) return bar;
+    var left = bar.children[0], right = bar.children[1]; if (!left || !right || !bar.querySelector('button[onclick^="_clToggleView"]')) return null;
+    bar.classList.add('cldw-bar');
+    Array.prototype.forEach.call(bar.querySelectorAll('button[onclick*="_clSendToOC"]'), function (b) { b.remove(); });
+    Array.prototype.slice.call(right.children).forEach(function (d) { if (d.querySelector && d.querySelector('button[onclick^="_pdToggle"]')) d.remove(); });      // the Primers / Analysis / Assembly / iPCR switches: the coloured tabs replace them
+    var spans = 0, toRight = [];
+    Array.prototype.slice.call(left.children).forEach(function (k) {
+      if (k.tagName === 'SPAN') { spans++; return; }
+      if (spans >= 3 && (/_clPrimerRowToggle/.test(k.getAttribute('onclick') || '') || /Annotate/.test(k.textContent || ''))) toRight.push(k);      // Make linear stays beside the topology
+    });
+    var viewDiv = right.children[0], gb = right.querySelector('a[download]'), re = right.querySelector('button[onclick^="_clReindex"]'), ci = right.querySelector('button[onclick^="_clSendToCircuit"]'), se = right.querySelector('button[onclick^="_clSearchToggle"]');
+    var ctl = document.createElement('div'); ctl.className = 'cldw-ctl';
+    ctl.innerHTML = '<span class="cldw-lab">Size</span><button type="button" id="cld-fit-btn" class="' + (D.h === 'fit' ? 'on' : '') + '" onclick="_cldH(\'fit\')" title="Fill the window">Fit</button><button type="button" onclick="_cldH(-100)" title="100 px shorter" aria-label="Shorter">&minus;</button><button type="button" onclick="_cldH(100)" title="100 px taller" aria-label="Taller">+</button>' +
+      '<input type="range" id="cld-zoom" min="0" max="100" value="' + D.z + '" oninput="_cldZoom(this.value)" title="Linear zoom: ' + D.z + '" aria-label="Linear zoom"><button type="button" id="cld-pin" class="' + (D.hdr === 'pin' ? 'on' : '') + '" onclick="_cldwPin()" title="' + (D.hdr === 'pin' ? 'The top bar stays showing. Click to let it hide.' : 'The top bar hides. Click to keep it showing.') + '" aria-label="Keep the top bar showing">\ud83d\udccc Bar</button><button type="button" id="cld-tabs-btn" onclick="_cldwTabsMenu(event)" aria-haspopup="true" title="Layout: where the tool tabs live, and whether the tool windows float or dock at the bottom">Layout \u25be</button>';
+    var sep = function () { var s = document.createElement('span'); s.className = 'cldw-sep'; return s; };
+    right.style.flexWrap = 'wrap'; right.style.rowGap = '.3rem';
+    var order = [viewDiv, ctl, sep()].concat(toRight, toRight.length ? [sep()] : [], [gb, re, ci, se]);
+    order.forEach(function (n) { if (n) right.appendChild(n); });
+    return bar;
+  }
+
+  /* ---- the viewer size and zoom ---- */
+  function fit() {
+    var m = mountEl(); if (!m) return; var card = m.parentElement, grid = card && card.parentElement;
+    if (grid) { grid.style.minHeight = '0'; if (grid.parentElement) grid.parentElement.style.minHeight = '0'; }
+    var h = D.h;
+    if (h === 'fit') { var mr = m.getBoundingClientRect(), grip = card.querySelector('.cldw-vgrip'), se = document.scrollingElement || document.documentElement; h = clamp(Math.floor(window.innerHeight - (mr.top + se.scrollTop) - (grip ? grip.offsetHeight : 0) - 22 - (document.documentElement.classList.contains('cl-tabs-bottom') ? 40 : 0) - (document.documentElement.classList.contains('cl-dock-open') ? dockPx() : 0)), (document.documentElement.classList.contains('cl-dock-open') ? 220 : 420), 3000); }
+    if (parseInt(m.style.height, 10) !== h) { m.style.minHeight = h + 'px'; m.style.height = h + 'px'; m.style.flex = '0 0 auto'; }
+    var f = document.getElementById('cld-fit-btn'); if (f) f.classList.toggle('on', D.h === 'fit');
+  }
+  window._cldH = function (v) {
+    var m = mountEl(); if (v === 'fit') D.h = 'fit'; else if (m) D.h = clamp(Math.round((m.getBoundingClientRect().height || 500) + v), 300, 2400);
+    put(K.h, D.h); fit(); try { window.dispatchEvent(new Event('resize')); } catch (e) { /* next render */ }
+  };
+  var zt = null;
+  window._cldZoom = function (v) {
+    D.z = clamp(parseInt(v, 10) || 0, 0, 100); put(K.z, D.z); var r = document.getElementById('cld-zoom'); if (r) { if (String(r.value) !== String(D.z)) r.value = D.z; r.title = 'Linear zoom: ' + D.z; }
+    if (zt) clearTimeout(zt); zt = setTimeout(function () { if (typeof _seqVizForceRefresh === 'function') _seqVizForceRefresh(); _clRender(); }, 150);
+  };
+  function hookZoom() {
+    var sv = window.seqviz; if (!sv || sv.__cldZ) return;
+    try {
+      if (typeof sv.Viewer === 'function') { var o = sv.Viewer; sv.Viewer = function (el, props) { var p = {}; for (var k in props) p[k] = props[k]; p.zoom = { linear: D.z }; return o.call(this, el, p); }; }
+      if (typeof sv.SeqViz === 'function' && window.React) { var O = sv.SeqViz; sv.SeqViz = function (props) { var p = {}; for (var k in props) p[k] = props[k]; p.zoom = { linear: D.z }; return window.React.createElement(O, p); }; }
+      sv.__cldZ = true;
+    } catch (e) { if (window.console) console.warn('cloning-windows:', e && e.message ? e.message : e); }
+  }
+  var oRSV = _clRenderSeqViz; _clRenderSeqViz = function () { hookZoom(); return oRSV.apply(this, arguments); };
+
+  /* ---- the top bar ---- */
+  var hdrZone = null, hdrTimer = null;
+  function hdrApply() {
+    var on = typeof S !== 'undefined' && S.view === 'cloning' && window.innerWidth > 640 && D.hdr === 'auto', main = document.querySelector('.main'), hd = document.querySelector('header');
+    document.body.classList.toggle('cl-hdr-auto', on); if (!on) document.body.classList.remove('cl-hdr-peek');
+    if (on && main && hd && !hdrZone) {
+      hdrZone = document.createElement('div'); hdrZone.id = 'cl-hdr-zone'; main.insertBefore(hdrZone, main.firstChild);
+      var show = function () { if (hdrTimer) { clearTimeout(hdrTimer); hdrTimer = null; } document.body.classList.add('cl-hdr-peek'); };
+      var hide = function () { if (hdrTimer) clearTimeout(hdrTimer); hdrTimer = setTimeout(function () { if (!hd.contains(document.activeElement)) document.body.classList.remove('cl-hdr-peek'); }, 420); };
+      hdrZone.addEventListener('mouseenter', show); hd.addEventListener('mouseenter', show); hd.addEventListener('mouseleave', hide); hdrZone.addEventListener('mouseleave', hide);
+    }
+    var p = document.getElementById('cld-pin'); if (p) { p.classList.toggle('on', D.hdr === 'pin'); p.title = D.hdr === 'pin' ? 'The top bar stays showing. Click to let it hide.' : 'The top bar hides. Click to keep it showing.'; }
+  }
+  window._cldwPin = function () { D.hdr = D.hdr === 'pin' ? 'auto' : 'pin'; put(K.hdr, D.hdr); hdrApply(); setTimeout(function () { fit(); try { window.dispatchEvent(new Event('resize')); } catch (e) { /* next render */ } }, 240); };
+  function effTabs() { return phone() ? 'bottom' : D.tabs; }
+  function stackSize() { var st = document.getElementById('cldw-tabs'), r = st ? st.getBoundingClientRect() : null; return { w: (r && r.width) || 420, h: (r && r.height) || 34 }; }
+  function floatXY() {
+    var xy = null; try { xy = JSON.parse(ls('lab_cl_tabs_xy') || 'null'); } catch (e) { xy = null; } var sz = stackSize();
+    if (!xy || typeof xy.x !== 'number') xy = { x: Math.round((window.innerWidth - sz.w) / 2), y: window.innerHeight - sz.h - 56 };
+    return { x: clamp(xy.x, 0, Math.max(0, window.innerWidth - sz.w)), y: clamp(xy.y, 0, Math.max(0, window.innerHeight - sz.h)) };
+  }
+  function applyTabs() {                                             // put the tab bar where the setting says; reserve its room on the page
+    var st = document.getElementById('cldw-tabs'); if (!st) return; var m = effTabs(), on = active(), h = document.documentElement.classList;
+    st.className = 'pos-' + m; h.toggle('cl-tabs-bottom', on && m === 'bottom'); h.toggle('cl-tabs-right', on && m === 'right'); h.toggle('cl-tabs-float', on && m === 'float');
+    if (m === 'bottom') { var main = document.querySelector('.main'), left = phone() ? 0 : ((main ? Math.round(main.getBoundingClientRect().left) + 14 : 14) + pfLeft()); st.style.left = left + 'px'; st.style.top = ''; st.style.right = phone() ? '0' : 'auto'; st.style.bottom = '0'; }
+    else if (m === 'float') { var xy = floatXY(); st.style.left = xy.x + 'px'; st.style.top = xy.y + 'px'; st.style.right = 'auto'; st.style.bottom = 'auto'; }
+    else { st.style.left = ''; st.style.top = ''; st.style.right = ''; st.style.bottom = ''; }
+    var b = document.getElementById('cld-tabs-btn'); if (b && b.textContent !== 'Layout \u25be') b.textContent = 'Layout \u25be';
+  }
+  window._cldwPos = function (m) {
+    if (TABMODES.indexOf(m) < 0) return; D.tabs = m; put('lab_cl_tabs', m); var mm = document.getElementById('cldw-menu'); if (mm) mm.remove();
+    applyTabs(); dockApply(); adjustDna(); fit(); try { window.dispatchEvent(new Event('resize')); } catch (e) { /* next render */ }
+    setTimeout(function () { try { dockApply(); adjustDna(); fit(); } catch (e) { /* later */ } }, 260);        // the tabs animate their padding when the mode changes: measure again when they have settled
+  };
+  window._cldwTabsMenu = function (ev) {
+    if (ev) ev.stopPropagation(); var old = document.getElementById('cldw-menu'); if (old) { old.remove(); return; }
+    var b = document.getElementById('cld-tabs-btn'); if (!b) return; var r = b.getBoundingClientRect(), m = document.createElement('div'); m.id = 'cldw-menu'; m.setAttribute('role', 'menu');
+    var opt = function (k, t, d) { return '<button type="button" role="menuitemradio" aria-checked="' + (D.tabs === k) + '" data-pos="' + k + '" onclick="_cldwPos(\'' + k + '\')">' + (D.tabs === k ? '\u25cf ' : '\u25cb ') + '<b>' + t + '</b><span class="dim">' + d + '</span></button>'; };
+    var wopt = function (k, t, d) { return '<button type="button" role="menuitemradio" aria-checked="' + (D.win === k) + '" data-win="' + k + '" onclick="_cldwWin(\'' + k + '\')">' + (D.win === k ? '\u25cf ' : '\u25cb ') + '<b>' + t + '</b><span class="dim">' + d + '</span></button>'; };
+    m.innerHTML = '<div class="cldw-mh">Tab bar</div>' + opt('bottom', 'Bottom bar', 'Stuck to the bottom of the screen') + opt('float', 'Free float', 'A small bar you drag anywhere (double-click its handle to put it back)') + opt('right', 'Right edge', 'A column down the right-hand side') +
+      '<div class="cldw-mh" style="margin-top:6px;border-top:1px solid #ece7dd;padding-top:8px">Tool windows (Primers, Analysis, Assembly ...)</div>' + wopt('float', 'Free floating', 'Move and resize each one anywhere; several can be open at once') + wopt('dock', 'Docked at the bottom', 'One at a time, stuck to the bottom of the screen; drag its top edge for the height. The viewer makes room for it') +
+      (typeof window._pfSetDock === 'function' ? '<div class="cldw-mh" style="margin-top:6px;border-top:1px solid #ece7dd;padding-top:8px">DNA list (the \u00bb button, Alt+P)</div>' + pfopt('float', 'Free floating', 'Move and resize it anywhere') + pfopt('left', 'Docked to the left', 'Stuck to the left of the page, full height; the page makes room. Drag its right edge for the width') : '');
+    document.body.appendChild(m); m.style.top = (r.bottom + 4) + 'px'; m.style.left = clamp(r.left - 120, 8, Math.max(8, window.innerWidth - 270)) + 'px';
+    setTimeout(function () { document.addEventListener('click', function close(e) { if (!m.contains(e.target)) { m.remove(); document.removeEventListener('click', close); } }); }, 0);
+  };
+  window._cldwWinToggle = function () { window._cldwWin(D.win === 'dock' ? 'float' : 'dock'); };
+  window._cldwWin = function (m) {
+    if (m !== 'float' && m !== 'dock') return; var was = D.win; D.win = m; put('lab_cl_win', m); var mm = document.getElementById('cldw-menu'); if (mm) mm.remove();
+    if (m === 'dock' && was !== 'dock') {                                                       // the window you used last stays; the others wait behind it (their tabs stay lit, grey)
+      var top = null, zt = -1; WINS.forEach(function (w) { var el = winEl(w.k); if (el && el.style.display !== 'none') { var z = parseInt(el.style.zIndex, 10) || 0; if (z >= zt) { zt = z; top = w.k; } } }); if (top) front = top;
+    }
+    place(); dockApply(); fit(); try { window.dispatchEvent(new Event('resize')); } catch (e) { /* next render */ }
+  };
+  function bindTabs() {                                              // the free-float bar is moved by its handle
+    var g = document.getElementById('cldw-grab'); if (!g || g._b) return; g._b = true; var st = document.getElementById('cldw-tabs'), x0, y0;
+    var saveT = null, saveXY = function () { var r = st.getBoundingClientRect(); put('lab_cl_tabs_xy', JSON.stringify({ x: Math.round(r.left), y: Math.round(r.top) })); };
+    drag(g, function (dx, dy) { if (x0 === undefined) { var r = st.getBoundingClientRect(); x0 = r.left; y0 = r.top; } var sz = stackSize(); st.style.left = clamp(x0 + dx, 0, Math.max(0, window.innerWidth - sz.w)) + 'px'; st.style.top = clamp(y0 + dy, 0, Math.max(0, window.innerHeight - sz.h)) + 'px'; if (saveT) clearTimeout(saveT); saveT = setTimeout(saveXY, 250); },      // also saved a moment after the last move, in case the release is never seen
+      function () { x0 = undefined; if (saveT) clearTimeout(saveT); saveXY(); });
+    g.addEventListener('dblclick', function () { try { localStorage.removeItem('lab_cl_tabs_xy'); } catch (e) { /* nothing saved */ } applyTabs(); });
+  }
+  function adjustDna() {                                             // the DNA tab (Alt+P) sits at 42 % of the height at the right edge: only the right-edge column could cover it
+    var pf = document.getElementById('pf-tab'), st = document.getElementById('cldw-tabs'); if (!pf) return;
+    if (effTabs() === 'right' && active() && st && st.style.display !== 'none') { var b = st.getBoundingClientRect().bottom + 14; if (b > pf.getBoundingClientRect().top - 2 || pf.style.top) pf.style.top = Math.max(b, 0) + 'px'; } else if (pf.style.top) pf.style.top = '';
+  }
+
+
+  /* ---- sync ---- */
+  function sync(fresh) {
+    ensureRoot(); var on = active();
+    var st = document.getElementById('cldw-tabs'); if (st) st.style.display = on ? '' : 'none';
+    applyTabs(); document.documentElement.classList.toggle('cl-noscroll', on);          // the page's own scrollbar is hidden here (the wheel and keys still scroll): it sat on top of the coloured tabs at the right edge
+    if (!on) { WINS.forEach(function (w) { var e = winEl(w.k); if (e) e.style.display = 'none'; }); dockApply(); hdrApply(); adjustDna(); return; }
+    var el = (typeof _clEl !== 'undefined') ? _clEl : null;
+    if (fresh && el) {
+      var first = el.firstElementChild; if (first && first.querySelector && first.querySelector('h2') && /Cloning Workbench/.test(first.textContent)) first.remove();       // the title row and the OpenCloning toggle
+      var m = mountEl(), card = m.parentElement; slimBar(card);
+      if (!card.querySelector('.cldw-vgrip')) {
+        var g = document.createElement('div'); g.className = 'cldw-vgrip'; g.title = 'Drag to change the viewer height'; g.innerHTML = '<span></span>'; card.appendChild(g);
+        drag(g, function (dx, dy) { var r = m.getBoundingClientRect(); D.h = clamp(Math.round(r.height + dy - (g._dy || 0)), 300, 2400); g._dy = dy; fit(); }, function () { g._dy = 0; put(K.h, D.h); try { window.dispatchEvent(new Event('resize')); } catch (x) { /* next render */ } });
+      }
+    }
+    place(); hdrApply(); fit(); adjustDna();
+  }
+  function focusInfo() { var a = document.activeElement; if (!a || !a.id || !(a.tagName === 'INPUT' || a.tagName === 'TEXTAREA')) return null; return { id: a.id, s: a.selectionStart, e: a.selectionEnd, v: a.value }; }
+  function restore(f) { if (!f) return; var el = document.getElementById(f.id); if (el && document.activeElement !== el) { el.value = f.v; el.focus(); try { el.setSelectionRange(f.s, f.e); } catch (x) { /* not a text box */ } } }
+
+  var oRender = _clRender, obs = null;
+  _clRender = function () {
+    var f = focusInfo(), r; ensureRoot(); clearBodies(); busy = true;
+    try { _cl.tab = 'viewer'; } catch (e) { /* the state object is there */ }
+    try { r = oRender.apply(this, arguments); } finally { busy = false; }
+    try { busy = true; sync(true); restore(f); } catch (e) { if (window.console) console.warn('cloning-windows:', e && e.message ? e.message : e); } finally { busy = false; try { if (obs) obs.takeRecords(); } catch (x) { /* nothing queued */ } }
+    return r;
+  };
+  var pend = false;
+  function watch() {
+    var c = document.getElementById('content'); if (!c || !window.MutationObserver) return;
+    obs = new MutationObserver(function () { if (busy || pend) return; pend = true; requestAnimationFrame(function () { pend = false; if (busy) return; try { busy = true; sync(false); } catch (e) { /* the next render fixes it */ } finally { busy = false; try { obs.takeRecords(); } catch (x) { /* nothing queued */ } } }); });
+    obs.observe(c, { childList: true, subtree: true });
+    var root = document.getElementById('cldw-root');                  // panels redraw themselves (Primers that bind does, without a page render): watch the windows too
+    if (root) obs.observe(root, { childList: true, subtree: true });
+  }
+  if (document.body) { ensureRoot(); bindTabs(); watch(); } else document.addEventListener('DOMContentLoaded', function () { ensureRoot(); bindTabs(); watch(); });
+
+  (function css() {
+    if (document.getElementById('cldw-css')) return; var st = document.createElement('style'); st.id = 'cldw-css';
+    st.textContent =
+      '#cldw-tabs{position:fixed;z-index:6800;display:flex;gap:3px}#cldw-tabs.pos-right{right:0;top:70px;flex-direction:column}.cldw-tab{writing-mode:vertical-rl;padding:.62rem .28rem;font:600 .68rem var(--sans,sans-serif);letter-spacing:.1em;text-transform:uppercase;color:#fff;background:var(--c);border:none;border-radius:6px 0 0 6px;cursor:pointer;opacity:.82;box-shadow:-1px 1px 4px rgba(0,0,0,.18);transition:opacity .12s,padding .12s,margin .12s}' +
+      '.cldw-tab:hover{opacity:1}.cldw-tab.on{opacity:1;padding-right:.5rem;margin-left:-5px;box-shadow:-2px 1px 8px rgba(0,0,0,.3)}.cldw-tab span{display:block}' +
+      '.cldw{position:fixed;z-index:430;display:flex;flex-direction:column;background:#fffdf9;border:1px solid var(--c);border-top:3px solid var(--c);border-radius:6px;box-shadow:0 8px 30px rgba(0,0,0,.28);min-width:300px;min-height:160px;box-sizing:border-box}' +
+      '.cldw-h{display:flex;justify-content:space-between;align-items:center;padding:6px 6px 6px 12px;background:#f3efe8;background:color-mix(in srgb,var(--c) 14%,#fff);cursor:move;user-select:none;touch-action:none;flex:0 0 auto;border-bottom:1px solid #e2ddd6;border-bottom:1px solid color-mix(in srgb,var(--c) 35%,#fff)}.cldw-t{font:700 .82rem var(--sans,sans-serif);color:var(--c)}' +
+      '.cldw-x{border:none;background:none;font-size:1.3rem;line-height:1;color:#8a7f72;cursor:pointer;padding:0 6px}.cldw-x:hover{color:#c0392b}.cldw-b{flex:1;overflow:auto;padding:0;min-height:0}.cldw-b>*{max-width:100%;box-sizing:border-box}' +
+      '.cldw-r{position:absolute;right:0;bottom:0;width:18px;height:18px;cursor:nwse-resize;touch-action:none;background:linear-gradient(135deg,transparent 52%,var(--c) 52%,var(--c) 60%,transparent 60%,transparent 74%,var(--c) 74%,var(--c) 82%,transparent 82%)}' +
+      '.cldw-bar{padding:.3rem .7rem!important;gap:.3rem!important}.cldw-ctl{display:flex;align-items:center;gap:.22rem}.cldw-lab{font-size:.62rem;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;font-weight:600;margin-right:2px}' +
+      '.cldw-ctl button{padding:.2rem .5rem;font:inherit;font-size:.72rem;border:1px solid #d5cec0;border-radius:4px;background:#faf8f4;color:#4a4139;cursor:pointer}.cldw-ctl button.on{background:#5b7a5e;border-color:#5b7a5e;color:#fff}.cldw-ctl input[type=range]{width:74px;margin:0 2px}.cldw-sep{width:1px;height:18px;background:#d5cec0;margin:0 3px}' +
+      '.cldw-vgrip{flex:0 0 auto;height:10px;cursor:ns-resize;display:flex;align-items:center;justify-content:center;background:#faf8f4;border-top:1px solid #e8e2d8;touch-action:none}.cldw-vgrip span{width:44px;height:3px;border-radius:2px;background:#d5cec0}.cldw-vgrip:hover span{background:#5b7a5e}' +
+      'body.cl-hdr-auto .main{position:relative}body.cl-hdr-auto header{position:absolute;top:0;left:0;right:0;z-index:320;transform:translateY(-101%);transition:transform .18s ease;box-shadow:none}body.cl-hdr-auto.cl-hdr-peek header{transform:none;box-shadow:0 4px 14px rgba(0,0,0,.14)}' +
+      '#cl-hdr-zone{position:absolute;top:0;left:0;right:0;height:9px;z-index:319;display:none}body.cl-hdr-auto #cl-hdr-zone{display:block}' +
+      'html.cl-noscroll,html.cl-noscroll body,html.cl-noscroll #content,html.cl-noscroll .main{scrollbar-width:none;-ms-overflow-style:none}html.cl-noscroll::-webkit-scrollbar,html.cl-noscroll body::-webkit-scrollbar,html.cl-noscroll #content::-webkit-scrollbar,html.cl-noscroll .main::-webkit-scrollbar{width:0;height:0;display:none}html.cl-tabs-right #content{padding-right:34px}html.cl-tabs-bottom #content{padding-bottom:44px}' +
+      '#cldw-tabs.pos-bottom,#cldw-tabs.pos-float{flex-direction:row;align-items:flex-end}.pos-bottom .cldw-tab,.pos-float .cldw-tab{writing-mode:horizontal-tb;padding:.42rem .9rem;letter-spacing:.07em;border-radius:7px 7px 0 0;box-shadow:0 -1px 4px rgba(0,0,0,.16);margin:0}.pos-bottom .cldw-tab.on,.pos-float .cldw-tab.on{padding:.42rem .9rem;margin:0;transform:translateY(-3px);box-shadow:0 -3px 8px rgba(0,0,0,.28)}' +
+      '#cldw-tabs.pos-float{padding:4px 8px 4px 4px;background:#fffdf9;border:1px solid #d5cec0;border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,.24);align-items:center}.pos-float .cldw-tab{border-radius:7px}.cldw-grab{display:none;cursor:move;color:#8a7f72;padding:0 7px;font-size:15px;user-select:none;touch-action:none}.pos-float .cldw-grab{display:inline-block}' +
+      '.cldw-md{margin-left:auto;border:none;background:none;cursor:pointer;font-size:1rem;line-height:1;color:#8a7f72;padding:2px 7px;border-radius:4px}.cldw-md:hover{background:rgba(0,0,0,.07);color:#4a4139}.cldw-md+.cldw-x{margin-left:2px}' +
+      '.cldw.cldw-dock{left:var(--cldw-dl,0)!important;right:34px!important;top:auto!important;bottom:var(--cldw-db,0)!important;width:auto!important;height:var(--cldw-dh,320px)!important;border-radius:8px 8px 0 0;z-index:431}.cldw.cldw-dock .cldw-h{cursor:default}.cldw.cldw-dock .cldw-r{display:none}' +
+      '.cldw-dh{display:none}.cldw.cldw-dock .cldw-dh{display:block;position:absolute;left:0;right:0;top:-8px;height:14px;cursor:ns-resize;touch-action:none;z-index:4}.cldw.cldw-dock .cldw-dh::after{content:"";position:absolute;left:50%;top:5px;width:60px;height:4px;margin-left:-30px;border-radius:2px;background:var(--c);opacity:.6}' +
+      'html.cl-dock-open #content{padding-bottom:calc(var(--cldw-dh,320px) + 56px)}' +
+      '.cldw-mh{font-size:.66rem;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;font-weight:700;padding:3px 10px 5px}' +
+      '#cldw-menu{position:fixed;z-index:6900;background:#fffdf9;border:1px solid #d5cec0;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.25);padding:6px;min-width:280px;max-width:min(330px,94vw)}#cldw-menu button{display:block;width:100%;text-align:left;padding:7px 10px;border:none;background:none;font:inherit;font-size:.8rem;color:#4a4139;cursor:pointer;border-radius:5px}#cldw-menu button:hover{background:#f0ebe3}#cldw-menu .dim{color:#8a7f72;font-size:.72rem;display:block;font-weight:400;margin-left:15px}.cldw-tab.bg{opacity:.55;border-left:3px solid rgba(255,255,255,.7)}' +
+      '@media (max-width:640px){.cldw-bar>div:nth-child(2){flex-wrap:nowrap!important;overflow-x:auto;width:100%;padding-bottom:3px;-webkit-overflow-scrolling:touch}.cldw-bar>div:nth-child(2)>*{flex:0 0 auto}#cldw-tabs.pos-bottom{left:0!important;right:0!important;gap:2px;padding:0 4px}.pos-bottom .cldw-tab{flex:1 1 0;text-align:center;padding:.5rem .1rem;font-size:.62rem;letter-spacing:.02em}#cld-tabs-btn,#cld-win-btn{display:none}.cldw{left:0!important;right:0!important;top:auto!important;bottom:34px!important;width:100%!important;height:64vh!important;border-radius:10px 10px 0 0;min-width:0}.cldw-r{display:none}.cldw-h{cursor:default}.cldw-ctl button{min-height:34px}.cldw-ctl input[type=range]{width:60px}}';
+    document.head.appendChild(st);
+  })();
+})();
+/* END (cloning-windows) */
+
+/* BEGIN (aa-autoscan) */
+(function () {
+  if (typeof _cl === 'undefined' || typeof _clRender !== 'function' || typeof _seqVizForceRefresh !== 'function') { if (window.console) console.warn('aa-autoscan: not installed, the Cloning view was not found'); return; }
+  /* Amino acids that show by themselves (aa-autoscan). The Aa button's "automatic" mode used to translate only ANNOTATED CDS features, so a plasmid without CDS annotations (most imported ones) showed nothing,
+     and "all" needed the ORF finder to have been run first. Now automatic = the annotated CDS + the ORFs found by SCANNING the sequence (both strands, all six frames, circular wrap-around), instantly,
+     with no tool to run. window._clAaScan(seq, circular, opts) is the scanner; the edit in _clRenderSeqViz feeds its result to SeqViz as `translations` (an ORF that lies in the same frame as an
+     annotated CDS it overlaps is not drawn twice). Same ORF rules as the server's finder behind Analysis > ORFs (ATG to the first stop in frame; a stop ends it; the next ATG after a stop starts a new
+     one; coordinates are 0-based, the end includes the stop; an ORF across the origin has end < start), plus what that one lacks: the minimum is in AMINO ACIDS (default 100), GTG / TTG can count as starts,
+     and an ORF that mostly overlaps a LONGER one (a shadow in another frame or on the other strand) is hidden unless you ask to see them.
+     The small \u25be beside Aa opens the options: mode (automatic / annotated CDS only / off / all three frames), the minimum length, alternative starts, overlapping ORFs, how many were found, and a button
+     that opens the Analysis ORF list at the same length. Settings are remembered (localStorage lab_cl_aa). */
+  var KEY = 'lab_cl_aa', MINS = [30, 50, 75, 100, 150, 200, 300];
+  function ls(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function put(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* this visit only */ } }
+  (function load() { var o = null; try { o = JSON.parse(ls(KEY) || 'null'); } catch (e) { o = null; } o = o || {}; _cl.aaScan = o.scan !== false; _cl.aaMin = MINS.indexOf(o.min) >= 0 ? o.min : 100; _cl.aaAlt = !!o.alt; _cl.aaOverlap = !!o.overlap; })();
+  function save() { put(KEY, JSON.stringify({ scan: _cl.aaScan !== false, min: _cl.aaMin, alt: !!_cl.aaAlt, overlap: !!_cl.aaOverlap })); }
+
+  var COMP = { A: 'T', T: 'A', G: 'C', C: 'G' };
+  function rc(s) { var o = new Array(s.length); for (var i = 0, n = s.length; i < n; i++) o[n - 1 - i] = COMP[s.charAt(i)] || 'N'; return o.join(''); }
+  var STOP = { TAA: 1, TAG: 1, TGA: 1 }, cache = { key: '', res: null };
+  function strand(sq, n, circular, starts, minBp) {
+    var s2 = circular ? sq + sq : sq, L2 = s2.length, out = [];
+    for (var f = 0; f < 3; f++) {
+      var open = -1;
+      for (var i = f; i + 3 <= L2; i += 3) {
+        var c = s2.substr(i, 3);
+        if (open < 0) { if (starts[c]) { if (circular && i >= n) break; open = i; } }
+        else if (STOP[c]) { var len = i + 3 - open; if (len >= minBp && len <= n) out.push([open, i + 3]); open = -1; }
+      }
+    }
+    return out;
+  }
+  function pieces(o, n) { return o.start < o.end ? [[o.start, o.end]] : [[o.start, n], [0, o.end]]; }
+  function overlapBp(a, b, n) { var t = 0; pieces(a, n).forEach(function (p) { pieces(b, n).forEach(function (q) { t += Math.max(0, Math.min(p[1], q[1]) - Math.max(p[0], q[0])); }); }); return t; }
+  /* -> { orfs: [{start, end, direction, aa, frame}], found, hidden } (orfs sorted longest first, at most 60) */
+  window._clAaScan = function (seq, circular, opts) {
+    opts = opts || {}; var minAa = opts.minAa || _cl.aaMin || 100, alt = opts.alt !== undefined ? opts.alt : !!_cl.aaAlt, ovl = opts.overlap !== undefined ? opts.overlap : !!_cl.aaOverlap;
+    seq = String(seq || '').toUpperCase().replace(/[^ACGTN]/g, 'N'); var n = seq.length; circular = !!circular;
+    var key = n + '|' + seq.slice(0, 40) + seq.slice(-40) + '|' + circular + '|' + minAa + '|' + alt + '|' + ovl; if (cache.key === key) return cache.res;
+    var res = { orfs: [], found: 0, hidden: 0, n: n };
+    if (n >= 90 && n <= 600000) {
+      var starts = alt ? { ATG: 1, GTG: 1, TTG: 1 } : { ATG: 1 }, minBp = (minAa + 1) * 3, all = [];
+      strand(seq, n, circular, starts, minBp).forEach(function (r) {
+        var e = r[1], s = r[0]; all.push({ start: s % n, end: (e % n) || n, direction: 1, aa: (e - s) / 3 - 1, frame: (s % 3) + 1 });
+      });
+      strand(rc(seq), n, circular, starts, minBp).forEach(function (r) {
+        var s = r[0], e = r[1], top0 = (((n - e) % n) + n) % n, top1 = ((n - s) % n) || n; all.push({ start: top0, end: top1, direction: -1, aa: (e - s) / 3 - 1, frame: -((s % 3) + 1) });
+      });
+      all.sort(function (a, b) { return b.aa - a.aa; }); res.found = all.length;
+      var kept = [];
+      all.forEach(function (o) { if (!ovl && kept.some(function (k) { return overlapBp(o, k, n) > 0.6 * (o.aa * 3 + 3); })) { res.hidden++; return; } kept.push(o); });
+      res.orfs = kept.slice(0, 60);
+    }
+    cache = { key: key, res: res }; return res;
+  };
+  window._clAaCovered = function (t0, o) {                          // is this ORF already drawn as an annotated CDS (same strand, overlapping, same frame)?
+    if (t0.direction !== o.direction || !(t0.start < t0.end) || !(o.start < o.end)) return false;
+    if (Math.min(t0.end, o.end) <= Math.max(t0.start, o.start)) return false;
+    var d = o.direction === 1 ? (o.start - t0.start) : (o.end - t0.end); return ((d % 3) + 3) % 3 === 0;
+  };
+
+  /* ---- the little menu beside Aa ---- */
+  function mode() { if (_cl.showTranslation) return 'all'; if (_cl.aaAuto === false) return 'off'; return _cl.aaScan === false ? 'cds' : 'auto'; }
+  function apply() { save(); try { _seqVizForceRefresh(); _clRender(); } catch (e) { /* next render */ } setTimeout(fill, 60); }
+  function info() {
+    if (!_cl.parsed) return 'No sequence loaded.'; var r = window._clAaScan(_cl.parsed.seq, (_cl.parsed.topology || '').toLowerCase() === 'circular'), cds = 0;
+    ((_cl.parsed.annotations) || []).forEach(function (a) { var t = (a.type || '').toLowerCase(); if (t === 'cds') cds++; });
+    return 'Found <b>' + r.found + '</b> ORF' + (r.found === 1 ? '' : 's') + ' of at least ' + _cl.aaMin + ' aa' + (r.hidden ? ' (' + r.hidden + ' hidden as overlapping a longer one)' : '') + '; <b>' + cds + '</b> annotated CDS.';
+  }
+  function fill() {
+    var m = document.getElementById('cl-aa-menu'); if (!m) return; var md = mode(), o = function (k, t, d) { return '<label class="aa-r"><input type="radio" name="aa-mode" value="' + k + '"' + (md === k ? ' checked' : '') + ' onchange="_clAaSet(\'mode\',this.value)"><span><b>' + t + '</b><span class="aa-d">' + d + '</span></span></label>'; };
+    m.innerHTML = '<div class="aa-h">Amino acids</div>' + o('auto', 'Automatic', 'the annotated CDS, plus ORFs found by scanning') + o('cds', 'Annotated CDS only', 'what the file says is a protein') + o('off', 'Off', '') + o('all', 'All three forward frames', 'the whole sequence, frame by frame') +
+      '<div class="aa-row"><label for="aa-min">Smallest ORF</label><select id="aa-min" onchange="_clAaSet(\'min\',this.value)">' + MINS.map(function (v) { return '<option value="' + v + '"' + (v === _cl.aaMin ? ' selected' : '') + '>' + v + ' aa</option>'; }).join('') + '</select></div>' +
+      '<label class="aa-c"><input type="checkbox"' + (_cl.aaAlt ? ' checked' : '') + ' onchange="_clAaSet(\'alt\',this.checked)"> also GTG and TTG starts</label><label class="aa-c"><input type="checkbox"' + (_cl.aaOverlap ? ' checked' : '') + ' onchange="_clAaSet(\'overlap\',this.checked)"> show ORFs that overlap a longer one</label>' +
+      '<div class="aa-i" id="aa-info">' + info() + '</div><button type="button" class="aa-b" onclick="_clAaList()">Open the ORF list in Analysis\u2026</button>';
+  }
+  window._clAaSet = function (k, v) {
+    if (k === 'mode') { _cl.showTranslation = v === 'all'; _cl.aaAuto = v !== 'off'; _cl.aaScan = v !== 'cds'; if (v === 'auto' || v === 'cds') _cl.showTranslation = false; }
+    else if (k === 'min') _cl.aaMin = parseInt(v, 10) || 100; else if (k === 'alt') _cl.aaAlt = !!v; else if (k === 'overlap') _cl.aaOverlap = !!v;
+    apply();
+  };
+  window._clAaList = function () {                                   // the same length in the Analysis ORF tool (it measures in base pairs, and counts the stop)
+    if (!_cl.parsed) return; var mm = document.getElementById('cl-aa-menu'); if (mm) mm.remove();
+    _cl.sa.expanded = true; _cl.sa.mode = 'orfs'; _cl.sa.orfs.minLen = (_cl.aaMin + 1) * 3; _clRender(); setTimeout(function () { try { _saOrfRun(); } catch (e) { /* the tool's own button still works */ } }, 150);
+  };
+  window._clAaMenu = function (ev) {
+    if (ev) ev.stopPropagation(); var old = document.getElementById('cl-aa-menu'); if (old) { old.remove(); return; }
+    var b = document.getElementById('cl-aa-menu-btn'); if (!b) return; var r = b.getBoundingClientRect(), m = document.createElement('div'); m.id = 'cl-aa-menu'; document.body.appendChild(m); fill();
+    m.style.top = (r.bottom + 4) + 'px'; m.style.left = Math.max(8, Math.min(r.left - 10, window.innerWidth - 300)) + 'px';
+    setTimeout(function () { document.addEventListener('click', function close(e) { if (!m.contains(e.target)) { m.remove(); document.removeEventListener('click', close); } }); }, 0);
+  };
+  function inject() {                                                // the Aa button is redrawn with the page, so the little arrow is put back after every render
+    var aa = document.querySelector('button[onclick*="translation"]'); if (!aa || document.getElementById('cl-aa-menu-btn')) return;
+    var b = document.createElement('button'); b.type = 'button'; b.id = 'cl-aa-menu-btn'; b.className = 'cl-aa-btn'; b.setAttribute('aria-label', 'Amino acid options'); b.title = 'Amino acid options: automatic ORF scan, smallest ORF, start codons'; b.textContent = '\u25be'; b.onclick = window._clAaMenu;
+    b.style.cssText = 'padding:.25rem .35rem;font-size:.72rem;border:none;border-left:1px solid #d5cec0;cursor:pointer;background:#faf8f4;color:#5b7a5e;'; aa.insertAdjacentElement('afterend', b);
+  }
+  var oRender = _clRender;
+  _clRender = function () { var r = oRender.apply(this, arguments); try { inject(); } catch (e) { /* the Aa button works without it */ } return r; };
+  (function css() {
+    if (document.getElementById('aa-css')) return; var st = document.createElement('style'); st.id = 'aa-css';
+    st.textContent = '#cl-aa-menu{position:fixed;z-index:6900;background:#fffdf9;border:1px solid #d5cec0;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.25);padding:10px 12px;width:280px;font-size:.8rem;color:#4a4139}#cl-aa-menu .aa-h{font-size:.66rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;font-weight:700;margin-bottom:6px}' +
+      '#cl-aa-menu .aa-r{display:flex;gap:7px;align-items:flex-start;padding:3px 0;cursor:pointer}#cl-aa-menu .aa-d{display:block;color:#8a7f72;font-size:.72rem}#cl-aa-menu .aa-row{display:flex;gap:8px;align-items:center;margin:8px 0 4px}#cl-aa-menu select{padding:3px 6px;border:1px solid #d5cec0;border-radius:4px;font:inherit;background:#fff}' +
+      '#cl-aa-menu .aa-c{display:flex;gap:6px;align-items:center;padding:2px 0;cursor:pointer}#cl-aa-menu .aa-i{margin:8px 0;padding:6px 8px;background:#f3efe8;border-radius:5px;font-size:.76rem;line-height:1.45}#cl-aa-menu .aa-b{width:100%;padding:6px;border:1px solid #5b7a5e;border-radius:5px;background:#fff;color:#3d6b4f;cursor:pointer;font:inherit;font-size:.78rem}#cl-aa-menu .aa-b:hover{background:#eef5ee}' +
+      '@media (max-width:640px){#cl-aa-menu{width:min(300px,92vw)}.cl-aa-btn{min-height:34px}}';
+    document.head.appendChild(st);
+  })();
+})();
+/* END (aa-autoscan) */

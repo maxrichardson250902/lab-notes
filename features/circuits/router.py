@@ -244,7 +244,8 @@ def parse_sequence(seq_type: str, seq_id: int):
     if seq_type not in _VALID_SEQ_TYPES:
         raise HTTPException(400, f"seq_type must be one of: {', '.join(_VALID_SEQ_TYPES)}")
     fpath = os.path.join(GB_DIR, f"{seq_type}_{seq_id}.gb")
-    return parse_genbank(fpath)
+    from features.cloning.router import _db_name_if_sanitised
+    return _db_name_if_sanitised(parse_genbank(fpath), seq_type, seq_id)
 
 
 # ---------------------------------------------------------------------------

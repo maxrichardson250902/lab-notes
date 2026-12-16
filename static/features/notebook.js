@@ -372,3 +372,59 @@ async function deleteEntry(id){
   if(S.nbBook) await renderNotebookBook(document.getElementById('content'));
 }
 registerView('notebook', renderNotebook);
+
+/* BEGIN (notebook-timeline) */
+(function () {
+  if (typeof renderNotebook !== 'function' || typeof renderTimeline !== 'function' || typeof registerView !== 'function' || typeof setView !== 'function') { if (window.console) console.warn('notebook-timeline: not installed, a notebook or timeline function is missing'); return; }
+  /* Timeline is now part of the Notebook (notebook-timeline). The Notebook page gets two tabs, "Notebook" and "Timeline"; Timeline is the same project timeline as before, drawn inside the Notebook page
+     (open a book and the tabs step aside, as the book has its own header). The separate Timeline and Summaries sidebar items are gone: anything that still opens the 'timeline' or 'summaries' view (a saved
+     default view, an old link) lands on the Notebook instead, on the Timeline tab for 'timeline'. S.nbTab holds the tab; clicking Notebook in the sidebar always shows the Notebook tab. */
+  function tabs(active) {
+    var b = function (key, label) { return '<button type="button" class="nbt-tab' + (active === key ? ' on' : '') + '" role="tab" aria-selected="' + (active === key ? 'true' : 'false') + '" onclick="_nbtGo(\'' + key + '\')">' + label + '</button>'; };
+    return '<div class="nbt-tabs" role="tablist">' + b('', 'Notebook') + b('timeline', 'Timeline') + '</div>';
+  }
+  window._nbtGo = function (tab) { S.nbTab = tab; if (typeof loadView === 'function') loadView(); };
+  var o = renderNotebook;
+  var wrapped = async function (el) {
+    if (S.nbTab === 'timeline' && !S.nbBook) {
+      var t = document.getElementById('page-title'); if (t) t.textContent = 'Notebook \u2014 Timeline';
+      el.classList.add('wide');
+      el.innerHTML = tabs('timeline') + '<div id="nbt-body"></div>';
+      await renderTimeline(document.getElementById('nbt-body'));
+      return;
+    }
+    var r = await o.apply(this, arguments);
+    try { if (!S.nbBook && el.firstChild) el.insertAdjacentHTML('afterbegin', tabs('')); } catch (e) { /* the notebook without its tabs */ }
+    return r;
+  };
+  renderNotebook = wrapped; registerView('notebook', wrapped);
+
+  var oSet = setView;
+  setView = function (v) {
+    var tl = (v === 'timeline');
+    if (v === 'timeline' || v === 'summaries') v = 'notebook';
+    S.nbTab = tl ? 'timeline' : '';
+    return oSet.call(this, v);
+  };
+  function alias(tab) {                                              // a saved default view or a link that opens the old view directly
+    return async function (el) {
+      S.nbTab = tab; S.view = 'notebook'; S.nbBook = null;
+      document.querySelectorAll('.nav-item').forEach(function (n) { n.classList.toggle('active', n.id === 'nav-notebook'); });
+      var btn = document.getElementById('add-btn'); if (btn) { btn.textContent = '+ New entry'; btn.style.display = ''; }
+      var pt = document.getElementById('page-title'); if (pt) pt.textContent = 'Notebook';
+      return wrapped(el);
+    };
+  }
+  /* timeline.js and summaries.js load AFTER this file and register their own views over these, so the redirects are put back before every page render (and once more when the scripts are all in). */
+  var aTl = alias('timeline'), aSm = alias('');
+  function ensureAliases() { if (_views.timeline !== aTl) registerView('timeline', aTl, { wide: true }); if (_views.summaries !== aSm) registerView('summaries', aSm); }
+  ensureAliases(); setTimeout(ensureAliases, 0);
+  if (typeof loadView === 'function') { var oLoad = loadView; loadView = function () { try { ensureAliases(); } catch (e) { /* the views stay as registered */ } return oLoad.apply(this, arguments); }; }
+  (function css() {
+    if (document.getElementById('nbt-css')) return; var st = document.createElement('style'); st.id = 'nbt-css';
+    st.textContent = '.nbt-tabs{display:flex;gap:2px;margin:0 0 14px;border-bottom:1px solid var(--border,#e2ddd6)}.nbt-tab{background:none;border:1px solid transparent;border-bottom:none;border-radius:6px 6px 0 0;padding:6px 16px;font:inherit;font-size:13px;font-weight:600;color:var(--muted,#7a7368);cursor:pointer;margin-bottom:-1px}' +
+      '.nbt-tab:hover{background:var(--surface2,#f0ede8)}.nbt-tab.on{background:var(--surface,#fff);color:var(--accent,#3d6b4f);border-color:var(--border,#e2ddd6);padding-bottom:7px}@media (max-width:640px){.nbt-tab{min-height:38px;padding:8px 18px}}';
+    document.head.appendChild(st);
+  })();
+})();
+/* END (notebook-timeline) */

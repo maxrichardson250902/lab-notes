@@ -119,7 +119,8 @@ def get_reminders_due_today():
 
     # Tag each with 'overdue' / 'today' for the frontend to render differently
     for r in reminders:
-        r["urgency"] = "overdue" if r["due_date"] < today else "today"
+        # a repeating reminder is due today all through its range and only overdue after its last day
+        r["urgency"] = "overdue" if (r.get("repeat_until") or r["due_date"]) < today else "today"
 
     return {"reminders": reminders, "today": today}
 
@@ -231,7 +232,7 @@ def update_reminder(reminder_id: int, body: dict):
                 # is somehow missing.
                 pd = r.get("plan_date") or date.today().isoformat()
                 _append_daily_plan_completion_to_workflow(
-                    conn, r["text"], pd, r.get("group_name"))
+                    conn, r["text"], pd, r.get("group_name"), r["id"])
                 workflow_created = True
             elif r.get("group_name"):
                 _create_workflow_entry(conn, r["text"], r["group_name"])
@@ -239,6 +240,8 @@ def update_reminder(reminder_id: int, body: dict):
         elif not r["done"] and was_done:
             if r.get("pipeline_step_id"):
                 _mark_step_status(conn, r["pipeline_step_id"], "pending")
+            if r.get("kind") == "daily_plan":
+                _remove_daily_plan_completion(conn, r)
 
     r["workflow_created"] = workflow_created
     return r
@@ -368,7 +371,25 @@ def _create_workflow_entry(conn, text, group_name):
         pass
 
 
-def _append_daily_plan_completion_to_workflow(conn, item_text, plan_date, group_name):
+def _remove_daily_plan_completion(conn, r):
+    """Unticking a daily-plan item takes its done line back out of the day it was logged in (the line carries data-plan-id; a line logged before that was kept is found by its text, the last one)."""
+    import re as _re, html as _h
+    pd = r.get("plan_date")
+    row = conn.execute("SELECT content FROM day_documents WHERE date=?", (pd,)).fetchone() if pd else None
+    if not row:
+        return
+    content = row["content"] or ""
+    new, n = _re.subn(r'\s*<p class="wf-block wf-task-done"[^>]*data-plan-id="%d"[^>]*>.*?</p>' % int(r["id"]), "", content, flags=_re.S)
+    if n == 0:
+        ms = list(_re.finditer(r'\s*<p class="wf-block wf-task-done"[^>]*>(?:(?!</p>).)*\u2713 %s</p>' % _re.escape(_h.escape(r.get("text") or "")), content, flags=_re.S))
+        if ms:
+            new, n = content[:ms[-1].start()] + content[ms[-1].end():], 1
+    if n:
+        conn.execute("UPDATE day_documents SET content=?, updated=? WHERE date=?", (new, datetime.now().isoformat(), pd))
+        conn.commit()
+
+
+def _append_daily_plan_completion_to_workflow(conn, item_text, plan_date, group_name, item_id=None):
     """When a daily-plan item is ticked done, append a wf-task-done block
     to the Workflow tab (day_documents.content column) of that plan_date's
     document. Creates the day_document row if it doesn't exist yet.
@@ -383,6 +404,7 @@ def _append_daily_plan_completion_to_workflow(conn, item_text, plan_date, group_
     (once inserted, task_done blocks are audit trail). User cleans up
     manually if needed."""
     import html as html_lib
+    id_attr = (' data-plan-id="%d"' % int(item_id)) if item_id else ''
     now_iso = datetime.now().isoformat()
     time_hhmm = datetime.now().strftime("%H:%M")
     group_attr = ''
@@ -391,7 +413,7 @@ def _append_daily_plan_completion_to_workflow(conn, item_text, plan_date, group_
     # ✓ prefix so the entry reads as a completion even without the CSS
     # class being applied (e.g. read-mode without full workflow styling).
     block = (
-        f'<p class="wf-block wf-task-done"{group_attr}>'
+        f'<p class="wf-block wf-task-done"{group_attr}{id_attr}>'
         f'<span class="wf-time" contenteditable="false">{html_lib.escape(time_hhmm)}</span> '
         f'\u2713 {html_lib.escape(item_text or "")}'
         f'</p>'

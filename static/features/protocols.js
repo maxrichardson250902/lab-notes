@@ -1576,3 +1576,816 @@ window._openProtocolEdit = function(pid) {
   };
 })();
 /* END (protocol-dna-field-setup) */
+
+/* BEGIN (protocol-organise) */
+(function () {
+  if (typeof renderProtocols !== 'function' || typeof _compactCard !== 'function' || typeof _panelBody !== 'function' || typeof _buildImportUI !== 'function' || typeof _tagInputHTML !== 'function' || typeof api !== 'function' || typeof registerView !== 'function') { if (window.console) console.warn('protocol-organise: not installed, a protocols function is missing'); return; }
+  /* Protocol organisation (protocol-organise). Every protocol can now be General, Project-specific (one project) or a One-off (written up for a specific day: a copy of another
+     protocol, or a brand-new quick one that is not based on anything). Stored in four columns added by features/protocol_org (scope, project, day, parent_id); protocols made before
+     this stay "unsorted" until you set them.
+     Library: filter chips (All / General / Unsorted / One-off / one per project), grouped headings, search over title + tags + project + day. In the All view One-offs are TUCKED: a
+     write-up sits under the protocol it was copied from ("N one-off write-ups", closed), and brand-new one-offs are in a closed "One-off" group; filtering by One-off or by a project
+     (or searching) shows them all, flat. Each protocol has an Organise box (type, project, day, tags) and a "Write up for a day" button that copies EVERYTHING (steps, tables, metadata
+     form, pre-flight checks) into a new one-off. The add-protocol form has a "Where does it belong?" row and a "+ Quick one-off" button. window._protoOrg is used by the run / plan pickers. */
+  var FKEY = 'lab_proto_filter', _qEl = function () { return document.getElementById('proto-search'); };
+  var ORG = { filter: 'all', collapsed: { orph: true }, open: {} };
+  try { ORG.filter = localStorage.getItem(FKEY) || 'all'; } catch (e) { /* all */ }
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function cmp(a, b) { return typeof _dnaNaturalCmp === 'function' ? _dnaNaturalCmp(String(a), String(b)) : String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' }); }
+  function say(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  function errText(e) { var m = (e && e.message) ? e.message : String(e); try { var j = JSON.parse(m); if (j && j.detail) return typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch (x) { /* plain */ } return m; }
+  function today() { return typeof todayLocal === 'function' ? todayLocal() : new Date().toISOString().slice(0, 10); }
+  function scopeOf(p) { var s = p && p.scope; return (s === 'general' || s === 'project' || s === 'oneoff') ? s : ''; }
+  function tagsOf(p) { try { return JSON.parse(p.tags || '[]') || []; } catch (e) { return []; } }
+  function dayLabel(iso) { if (!iso) return ''; var d = new Date(iso + 'T00:00:00'); if (isNaN(d.getTime())) return iso; var o = { day: 'numeric', month: 'short' }; if (d.getFullYear() !== new Date().getFullYear()) o.year = 'numeric'; return d.toLocaleDateString('en-GB', o); }
+  function newest(a, b) { return (b.day || '').localeCompare(a.day || '') || (b.created || '').localeCompare(a.created || ''); }
+  function blob(p, byId) { var par = byId[p.parent_id]; return [p.title, tagsOf(p).join(' '), p.project, p.day, dayLabel(p.day), scopeOf(p) === 'oneoff' ? 'one-off oneoff' : scopeOf(p), par ? par.title : ''].join(' ').toLowerCase(); }
+
+  /* ---- the grouping every list (library, run picker, plan picker) uses ---- */
+  function model(list) {
+    var byId = {}, m = { general: [], unsorted: [], projects: {}, oneoffs: [], kids: {}, orphans: [], byId: byId };
+    list.forEach(function (p) { byId[p.id] = p; });
+    list.forEach(function (p) {
+      var s = scopeOf(p);
+      if (s === 'general') m.general.push(p);
+      else if (s === 'project') (m.projects[p.project || '(no project)'] = m.projects[p.project || '(no project)'] || []).push(p);
+      else if (s === 'oneoff') { m.oneoffs.push(p); var par = byId[p.parent_id]; if (par && scopeOf(par) !== 'oneoff') (m.kids[par.id] = m.kids[par.id] || []).push(p); else m.orphans.push(p); }
+      else m.unsorted.push(p);
+    });
+    var byTitle = function (a, b) { return cmp(a.title, b.title); };
+    m.general.sort(byTitle); m.unsorted.sort(byTitle); Object.keys(m.projects).forEach(function (k) { m.projects[k].sort(byTitle); });
+    m.oneoffs.sort(newest); m.orphans.sort(newest); Object.keys(m.kids).forEach(function (k) { m.kids[k].sort(newest); });
+    var pn = {}; Object.keys(m.projects).forEach(function (k) { pn[k] = 1; }); m.oneoffs.forEach(function (p) { if (p.project) pn[p.project] = 1; }); (window._protoGroupsExtra || []).forEach(function (k) { pn[k] = 1; });
+    m.projectNames = Object.keys(pn).sort(cmp);
+    return m;
+  }
+  function sections(list, scope, q) {                              // flat, ordered sections: the library's filtered views and both pickers
+    var m = model(list), out = [], s = scope || 'all';
+    var ok = function (p) { return !q || blob(p, m.byId).indexOf(q) >= 0; };
+    var add = function (key, title, arr) { arr = arr.filter(ok); if (arr.length) out.push({ key: key, title: title, items: arr }); };
+    if (s.indexOf('project:') === 0) {
+      var k = s.slice(8); add('p:' + k, 'Project: ' + k, m.projects[k] || []); add('o:' + k, 'One-off write-ups \u00b7 ' + k, m.oneoffs.filter(function (p) { return p.project === k; })); return out;
+    }
+    if (s === 'all' || s === 'general') add('general', 'General', m.general);
+    if (s === 'all') Object.keys(m.projects).sort(cmp).forEach(function (k) { add('p:' + k, 'Project: ' + k, m.projects[k]); });
+    if (s === 'all' || s === 'unsorted') add('unsorted', 'Unsorted', m.unsorted);
+    if (s === 'all' || s === 'oneoff') add('oneoff', 'One-off write-ups (newest first)', m.oneoffs);
+    return out;
+  }
+  window._protoOrg = { model: model, sections: sections, scopeOf: scopeOf, dayLabel: dayLabel, blob: blob, scopeOptions: function (list) {
+    var m = model(list), o = [['all', 'All protocols'], ['general', 'General']]; m.projectNames.forEach(function (k) { o.push(['project:' + k, 'Project: ' + k]); }); o.push(['oneoff', 'One-off write-ups']); if (m.unsorted.length) o.push(['unsorted', 'Unsorted']); return o; } };
+
+  /* ---- the library list ---- */
+  function badge(p, hideScope) {
+    var s = scopeOf(p), h = '';
+    if (s === 'general' && !hideScope) h += '<span class="po-b po-gen">General</span>';
+    if (s === 'project' && !hideScope) h += '<span class="po-b po-proj">' + E(p.project) + '</span>';
+    if (s === 'oneoff') { h += '<span class="po-b po-one">One-off' + (p.day ? ' \u00b7 ' + E(dayLabel(p.day)) : '') + '</span>'; if (p.project && !hideScope) h += '<span class="po-b po-proj">' + E(p.project) + '</span>'; }
+    return h;
+  }
+  function card(p, byId, hideScope) {
+    var h = _compactCard(p), par = byId[p.parent_id], based = (scopeOf(p) === 'oneoff' && par) ? '<div class="po-based">based on ' + E(par.title) + '</div>' : '';
+    return h.replace(/<\/div><\/div>$/, badge(p, hideScope) + '</div>' + based + '</div>');
+  }
+  function groupHead(key, title, n, collapsible) {
+    var closed = collapsible && ORG.collapsed[key];
+    return '<div class="po-gh' + (collapsible ? ' po-gh-c' : '') + '"' + (collapsible ? ' data-k="' + E(key) + '" onclick="_poToggleGroup(this.getAttribute(\'data-k\'))"' : '') + '><span>' + (collapsible ? (closed ? '\u25B8 ' : '\u25BE ') : '') + E(title) + '</span><span class="po-n">' + n + '</span></div>';
+  }
+  function itemWithKids(p, m, forceOpen) {
+    var kids = m.kids[p.id] || [], h = '<div class="po-item">' + card(p, m.byId, true);
+    if (kids.length) {
+      var open = forceOpen || ORG.open[p.id] || kids.some(function (k) { return typeof _activePanel !== 'undefined' && _activePanel === k.id; });
+      h += '<div class="po-kidsbar" onclick="_poToggleKids(' + p.id + ')">' + (open ? '\u25BE ' : '\u25B8 ') + kids.length + ' one-off write-up' + (kids.length === 1 ? '' : 's') + '</div>';
+      if (open) h += '<div class="po-kids">' + kids.map(function (k) { return card(k, m.byId, true); }).join('') + '</div>';
+    }
+    return h + '</div>';
+  }
+  function listHtml(list, q) {
+    var f = ORG.filter;
+    if (q || f !== 'all') {                                        // filtered or searched: everything that matches is shown, flat (nothing tucked)
+      var secs = sections(list, f, q), by = model(list).byId;
+      if (!secs.length) return '<div class="po-empty">' + (q ? 'No protocol matches \u201c' + E(q) + '\u201d here.' : 'Nothing in this view yet.') + '</div>';
+      return secs.map(function (sc) { return groupHead(sc.key, sc.title, sc.items.length, false) + sc.items.map(function (p) { return card(p, by, sc.key !== 'oneoff'); }).join(''); }).join('');
+    }
+    var m = model(list), h = '';
+    if (m.general.length) h += groupHead('general', 'General', m.general.length, true) + (ORG.collapsed.general ? '' : m.general.map(function (p) { return itemWithKids(p, m); }).join(''));
+    Object.keys(m.projects).sort(cmp).forEach(function (k) { var key = 'p:' + k; h += groupHead(key, 'Project: ' + k, m.projects[k].length, true) + (ORG.collapsed[key] ? '' : m.projects[k].map(function (p) { return itemWithKids(p, m); }).join('')); });
+    if (m.unsorted.length) h += groupHead('unsorted', 'Unsorted', m.unsorted.length, true) + (ORG.collapsed.unsorted ? '' : m.unsorted.map(function (p) { return itemWithKids(p, m); }).join(''));
+    if (m.orphans.length) h += groupHead('orph', 'One-off (not based on another protocol)', m.orphans.length, true) + (ORG.collapsed.orph ? '' : m.orphans.map(function (p) { return card(p, m.byId, false); }).join(''));
+    return h || '<div class="po-empty">No protocols yet</div>';
+  }
+  function chips(list) {
+    var m = model(list), f = ORG.filter, c = function (key, label, n) { return '<button type="button" class="po-chip' + (f === key ? ' on' : '') + '" data-k="' + E(key) + '" onclick="_poFilter(this.getAttribute(\'data-k\'))">' + E(label) + ' <span class="po-n">' + n + '</span></button>'; };
+    var h = c('all', 'All', list.length) + c('general', 'General', m.general.length);
+    m.projectNames.forEach(function (k) { h += c('project:' + k, k, (m.projects[k] || []).length + m.oneoffs.filter(function (p) { return p.project === k; }).length); });
+    h += c('oneoff', 'One-off', m.oneoffs.length);
+    if (m.unsorted.length || f === 'unsorted') h += c('unsorted', 'Unsorted', m.unsorted.length);
+    return h;
+  }
+  function paint() {
+    var list = document.getElementById('proto-list'), fb = document.getElementById('po-filter'); if (!list || !fb) return;
+    var all = S.protocols || [], m = model(all);
+    if (ORG.filter.indexOf('project:') === 0 && m.projectNames.indexOf(ORG.filter.slice(8)) < 0) ORG.filter = 'all';      // that project has nothing left
+    var q = ((_qEl() && _qEl().value) || '').trim().toLowerCase();
+    fb.innerHTML = chips(all); list.innerHTML = listHtml(all, q);
+  }
+  function enhance() {
+    var bar = document.querySelector('.proto-search-bar'); if (!bar) return;
+    var fb = document.getElementById('po-filter');
+    if (!fb) { fb = document.createElement('div'); fb.id = 'po-filter'; fb.className = 'po-chips'; bar.parentNode.insertBefore(fb, bar.nextSibling); }
+    var tg = document.getElementById('proto-add-toggle');
+    if (tg && !document.getElementById('po-quick-btn')) { var b = document.createElement('button'); b.id = 'po-quick-btn'; b.className = 'btn'; b.style.marginLeft = '6px'; b.textContent = '+ Quick one-off'; b.title = 'A brand-new protocol for a specific day (for example a first, quick-and-dirty try)'; b.onclick = window._poQuick; tg.parentNode.appendChild(b); }
+    paint();
+  }
+  var oRender = renderProtocols;
+  registerView('protocols', async function (el) { var r = await oRender.apply(this, arguments); try { enhance(); } catch (e) { if (window.console) console.warn('protocol-organise:', e && e.message ? e.message : e); } return r; });
+  protoFilter = function () { paint(); };
+  window._poFilter = function (k) { ORG.filter = k; try { localStorage.setItem(FKEY, k); } catch (e) { /* this visit only */ } paint(); };
+  window._poToggleGroup = function (k) { ORG.collapsed[k] = !ORG.collapsed[k]; paint(); };
+  window._poToggleKids = function (id) { ORG.open[id] = !ORG.open[id]; paint(); };
+
+  /* ---- the Organise box on a protocol ---- */
+  var SC = [['', 'Unsorted (decide later)'], ['general', 'General'], ['project', 'Project-specific'], ['oneoff', 'One-off (a specific day)']];
+  function organiseBox(p) {
+    var s = scopeOf(p), by = {}; (S.protocols || []).forEach(function (x) { by[x.id] = x; }); var par = by[p.parent_id];
+    var sum = (s === '' ? '<span class="po-b">Unsorted</span>' : badge(p, false) || '<span class="po-b">' + E(s) + '</span>') + (par ? ' <span class="po-dim">based on ' + E(par.title) + '</span>' : '');
+    var id = p.id, opts = SC.map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === s ? ' selected' : '') + '>' + E(o[1]) + '</option>'; }).join('');
+    return '<details class="po-box" id="po-box-' + id + '"><summary>Organise <span class="po-sum">' + sum + '</span></summary><div class="po-body">' +
+      '<div class="po-row"><label>Type</label><select id="po-scope-' + id + '" onchange="_poScopeChanged(' + id + ')">' + opts + '</select>' +
+      '<span id="po-pw-' + id + '"><label>Project</label><input id="po-proj-' + id + '" list="global-projects" value="' + E(p.project || '') + '" placeholder="project" spellcheck="false"></span>' +
+      '<span id="po-dw-' + id + '"><label>Day</label><input type="date" id="po-day-' + id + '" value="' + E(p.day || '') + '"></span></div>' +
+      '<div class="po-row"><label>Tags</label>' + _tagInputHTML('po-' + id, tagsOf(p)) + '</div>' +
+      '<div class="po-row"><button class="btn primary" onclick="_poSave(' + id + ')">Save</button><button class="btn" onclick="_poWriteUp(' + id + ')" title="Make a copy of this protocol for a specific day: a one-off you can edit and run without touching this one">&#9998; Write up for a day\u2026</button></div></div></details>';
+  }
+  var oPanel = _panelBody;
+  _panelBody = function (p) {
+    var h = oPanel.apply(this, arguments);
+    try {
+      var i = h.indexOf('protoDelete(' + p.id + ')'), j = i < 0 ? -1 : h.indexOf('</div></div>', i), box = organiseBox(p);
+      if (j >= 0) { j += '</div></div>'.length; setTimeout(function () { _poScopeChanged(p.id); }, 0); return h.slice(0, j) + box + h.slice(j); }
+      var k = h.indexOf('<ol class="steps-list">'); if (k >= 0) { setTimeout(function () { _poScopeChanged(p.id); }, 0); return h.slice(0, k) + box + h.slice(k); }
+    } catch (e) { if (window.console) console.warn('protocol-organise:', e && e.message ? e.message : e); }
+    return h;
+  };
+  window._poScopeChanged = function (id) {
+    var s = document.getElementById('po-scope-' + id); if (!s) return;
+    var pw = document.getElementById('po-pw-' + id), dw = document.getElementById('po-dw-' + id), d = document.getElementById('po-day-' + id);
+    if (pw) pw.style.display = (s.value === 'project' || s.value === 'oneoff') ? '' : 'none';
+    if (dw) dw.style.display = s.value === 'oneoff' ? '' : 'none';
+    if (s.value === 'oneoff' && d && !d.value) d.value = today();
+  };
+  window._poSave = async function (id) {
+    var s = document.getElementById('po-scope-' + id).value, proj = (document.getElementById('po-proj-' + id).value || '').trim(), day = document.getElementById('po-day-' + id).value || '';
+    if (s === 'project' && !proj) { say('Choose a project for a project-specific protocol', true); return; }
+    try {
+      await api('PUT', '/api/protocols/' + id + '/organise', { scope: s, project: proj, day: s === 'oneoff' ? day : '', keep_parent: true });
+      await api('PUT', '/api/protocols/' + id, { tags: _getTags('po-' + id) });
+      await loadView(); say('Saved');
+    } catch (e) { say('Could not save: ' + errText(e), true); }
+  };
+
+  /* ---- Write up for a day ---- */
+  window._poWriteUp = function (id) {
+    var p = (S.protocols || []).filter(function (x) { return x.id === id; })[0]; if (!p) return;
+    var old = document.getElementById('po-wu'); if (old) old.remove();
+    var d = today(), div = document.createElement('div'); div.className = 'prv-overlay'; div.id = 'po-wu';
+    div.innerHTML = '<div class="prv-modal" style="max-width:460px"><div class="prv-header"><h3>&#9998; Write up for a day</h3><div style="display:flex;gap:6px"><button class="btn primary" onclick="_poWriteUpGo(' + id + ')">Create</button><button class="btn" onclick="document.getElementById(\'po-wu\').remove()">Cancel</button></div></div>' +
+      '<div class="prv-body"><div style="font-size:12px;color:#8a7f72;margin-bottom:10px">A copy of <b>' + E(p.title) + '</b> (steps, tables, metadata form and checks) as a one-off for the day. Edit it freely; this protocol is not touched.</div>' +
+      '<div class="po-row" style="flex-direction:column;align-items:stretch;gap:4px"><label>Name</label><input id="po-wu-title" value="' + E(p.title + ' \u2014 ' + dayLabel(d)) + '" spellcheck="false">' +
+      '<label>Day</label><input type="date" id="po-wu-day" value="' + d + '" oninput="_poWuName(' + id + ')"><label>Project <span class="po-dim">(optional)</span></label><input id="po-wu-proj" list="global-projects" value="' + E(p.project || '') + '" spellcheck="false"></div></div></div>';
+    document.body.appendChild(div); setTimeout(function () { var t = document.getElementById('po-wu-title'); if (t) { t.focus(); t.select(); } }, 0);
+  };
+  window._poWuName = function (id) {                                // keep the suggested name in step with the day unless it was typed over
+    var p = (S.protocols || []).filter(function (x) { return x.id === id; })[0], t = document.getElementById('po-wu-title'), d = document.getElementById('po-wu-day'); if (!p || !t || !d || !d.value) return;
+    if (/\u2014 [^\u2014]*$/.test(t.value) && t.value.indexOf(p.title) === 0) t.value = p.title + ' \u2014 ' + dayLabel(d.value);
+  };
+  window._poWriteUpGo = async function (id) {
+    var t = (document.getElementById('po-wu-title').value || '').trim(), day = document.getElementById('po-wu-day').value || today(), proj = (document.getElementById('po-wu-proj').value || '').trim();
+    try {
+      var r = await api('POST', '/api/protocols/' + id + '/write-up', { title: t, day: day, project: proj });
+      var w = document.getElementById('po-wu'); if (w) w.remove();
+      if (r.parent_id) ORG.open[r.parent_id] = true; await loadView(); if (typeof protoOpenPanel === 'function') protoOpenPanel(r.id); say('Written up as a one-off: ' + r.title);
+    } catch (e) { say('Could not write it up: ' + errText(e), true); }
+  };
+
+  /* ---- adding a protocol: where does it belong? ---- */
+  var oBuild = _buildImportUI;
+  _buildImportUI = function () {
+    var h = oBuild.apply(this, arguments);
+    return h + '<div class="po-add" id="po-add"><span class="po-h">Where does it belong?</span><select id="po-add-scope" onchange="_poAddScope()">' + SC.map(function (o) { return '<option value="' + o[0] + '">' + E(o[1]) + '</option>'; }).join('') +
+      '</select><input id="po-add-project" list="global-projects" placeholder="project" spellcheck="false" style="display:none"><input type="date" id="po-add-day" style="display:none"></div>';
+  };
+  window._poAddScope = function () {
+    var s = document.getElementById('po-add-scope').value, p = document.getElementById('po-add-project'), d = document.getElementById('po-add-day');
+    p.style.display = (s === 'project' || s === 'oneoff') ? '' : 'none'; d.style.display = s === 'oneoff' ? '' : 'none'; if (s === 'oneoff' && !d.value) d.value = today();
+  };
+  window._poQuick = function () {
+    var box = document.getElementById('proto-import-box'); if (box && box.style.display === 'none' && typeof protoToggleImport === 'function') protoToggleImport();
+    var s = document.getElementById('po-add-scope'); if (s) { s.value = 'oneoff'; _poAddScope(); }
+    if (typeof protoTab === 'function') { var b = document.querySelectorAll('.proto-import-tabs .proto-tab')[1]; if (b) protoTab('manual', b); }
+    setTimeout(function () { var t = document.getElementById('proto-title-manual'); if (t) t.focus(); }, 0);
+  };
+  var oApi = api;
+  api = async function (method, path, body) {
+    var create = method === 'POST' && (path === '/api/protocols/from-manual' || path === '/api/protocols/from-claude'), sc = '', proj = '', day = '';
+    if (create) {
+      var se = document.getElementById('po-add-scope'); sc = se ? se.value : ''; proj = ((document.getElementById('po-add-project') || {}).value || '').trim(); day = (document.getElementById('po-add-day') || {}).value || '';
+      if (sc === 'project' && !proj) throw new Error('Choose a project for a project-specific protocol');          // before anything is created
+    }
+    var r = await oApi.apply(this, arguments);
+    if (create && sc && r && r.id) {
+      try { await oApi('PUT', '/api/protocols/' + r.id + '/organise', { scope: sc, project: proj, day: sc === 'oneoff' ? (day || today()) : '', keep_parent: false }); }
+      catch (e) { say('Saved, but it could not be filed: ' + errText(e), true); }
+    }
+    return r;
+  };
+
+  (function css() {
+    if (document.getElementById('po-css')) return; var st = document.createElement('style'); st.id = 'po-css';
+    st.textContent = '.po-chips{display:flex;flex-wrap:wrap;gap:4px;padding:6px 8px 4px}.po-chip{border:1px solid #d5cec0;background:#fff;color:#4a4139;border-radius:12px;padding:2px 9px;font:inherit;font-size:11.5px;cursor:pointer}.po-chip.on{background:#5b7a5e;border-color:#5b7a5e;color:#fff}.po-chip .po-n{opacity:.7;margin-left:2px}' +
+      '.po-gh{display:flex;justify-content:space-between;align-items:center;padding:6px 10px 3px;margin-top:6px;font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;color:#8a7f72;font-weight:700}.po-gh-c{cursor:pointer;user-select:none}.po-gh .po-n{font-weight:400;opacity:.8}' +
+      '.po-b{display:inline-block;font-size:10px;padding:0 6px;border-radius:8px;background:#ece7dd;color:#6f655a;margin-left:2px}.po-gen{background:#e3ecde;color:#3a5a3d}.po-proj{background:#dde8f2;color:#2e5b86}.po-one{background:#f1e6f6;color:#7a3a96}' +
+      '.po-based{font-size:10.5px;color:#8a7f72;padding:0 10px 4px}.po-item{margin-bottom:1px}.po-kidsbar{font-size:11px;color:#7a3a96;padding:2px 10px 3px 18px;cursor:pointer;user-select:none}.po-kids{margin-left:12px;border-left:2px solid #e3d3ec}.po-empty{padding:14px;color:#8a7f72;font-size:13px;text-align:center}' +
+      '.po-box{margin:8px 0 10px;border:1px solid #e2ddd6;border-radius:6px;background:#faf8f4}.po-box>summary{cursor:pointer;padding:6px 10px;font-size:12px;font-weight:600;color:#6f655a}.po-sum{font-weight:400;margin-left:6px}.po-dim{color:#8a7f72;font-weight:400}.po-body{padding:4px 10px 10px}' +
+      '.po-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}.po-row label{font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;font-weight:600}.po-row select,.po-row input{padding:4px 6px;border:1px solid #d5cec0;border-radius:4px;font:inherit;font-size:12.5px;background:#fff}' +
+      '.po-add{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:10px 0 2px;padding-top:8px;border-top:1px dashed #d5cec0}.po-add .po-h{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;font-weight:600}.po-add select,.po-add input{padding:4px 6px;border:1px solid #d5cec0;border-radius:4px;font:inherit;font-size:12.5px;background:#fff}' +
+      '@media (max-width:640px){.po-chip{padding:5px 11px;font-size:12.5px;min-height:32px}.po-row select,.po-row input,.po-add select,.po-add input{min-height:36px;font-size:16px}}';
+    document.head.appendChild(st);
+  })();
+})();
+/* END (protocol-organise) */
+
+/* BEGIN (protocol-groups) */
+(function () {
+  var need = ['_msRenderField', '_msAddField', '_msLoadPresets', '_msRefresh', '_msSlug'], missing = need.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length || typeof _editState === 'undefined' || typeof api !== 'function') { if (window.console) console.warn('protocol-groups: not installed, missing ' + (missing.join(', ') || '_editState / api')); return; }
+  /* Repeating groups of fields (protocol-groups). A metadata field of type "group" is like a Table, but each repeat is a small FORM instead of a row, so a repeat can hold a DNA manager choice, a temperature, a
+     number, some text: {id, label, type:"group", item_label:"Reaction", fields:[{id,label,type:"text"|"number"|"dna", default?, dna_types?}]}. A run (or a plan) holds one entry per repeat:
+     metadata[group.id] = [{<sub-field id>: value, __dna: {<sub-field id>: {type,id,name,seq,length}}, __tm: {...}}, ...]  (the DNA manager choice is kept as its name too, so every log and view reads it like any field).
+     This block is the shared implementation: window._grp has the row model, the DNA manager lists, the per-repeat Tm hint (POST /api/protocol-dna/tm, read-only) and the HTML for a run's side panel, the Planning form
+     and the written log. The run panel (scratch.js) and the Planning form (wf_plan.js) plug in with small adapters (G.ctx.run / G.ctx.plan). The protocol editor part (below) adds a "+ Group" button and the sub-field editor. */
+  var DNA = ['primer', 'plasmid', 'gblock', 'part', 'kitpart'];
+  var NAME = { primer: 'Primers', plasmid: 'Plasmids', gblock: 'gBlocks', part: 'Parts', kitpart: 'Kit parts' };
+  var ONE = { primer: 'primer', plasmid: 'plasmid', gblock: 'gBlock', part: 'part', kitpart: 'kit part' };
+  var SRC = { primer: '/api/primers', plasmid: '/api/plasmids', gblock: '/api/gblocks', part: '/api/parts', kitpart: '/api/kit-parts' };
+  var TABLE = { primer: 'primers', plasmid: 'plasmids', gblock: 'gblocks', part: 'parts', kitpart: 'kit_parts' };
+  var TTL = 120000, FILTER_OVER = 25;
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function fmt(n) { return Number(n).toLocaleString(); }
+  function nat(a, b) { return typeof _dnaNaturalCmp === 'function' ? _dnaNaturalCmp(String(a), String(b)) : (String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0); }
+  var G = window._grp = { ctx: {} };
+
+  /* ---- the row model ---- */
+  function subsOf(f) { return (f && Array.isArray(f.fields) ? f.fields : []).filter(function (s) { return s && s.id && (s.type === 'text' || s.type === 'number' || s.type === 'dna'); }); }
+  function typesOf(sf) { var t = Array.isArray(sf.dna_types) ? sf.dna_types.filter(function (x) { return DNA.indexOf(x) >= 0; }) : []; return t.length ? t : DNA.slice(); }
+  function itemLabel(f) { return (f && f.item_label && String(f.item_label).trim()) || 'Item'; }
+  function blank(f) { var r = {}; subsOf(f).forEach(function (sf) { r[sf.id] = (sf.type !== 'dna' && sf.default !== undefined && sf.default !== null && sf.default !== '') ? sf.default : ''; }); return r; }
+  function rowEmpty(f, row) { return !subsOf(f).some(function (sf) { var v = row[sf.id]; return v !== undefined && v !== null && String(v).trim() !== ''; }); }
+  G.subsOf = subsOf; G.blank = blank; G.itemLabel = itemLabel; G.rowEmpty = rowEmpty;
+  G.seed = function (f) { return [blank(f)]; };
+  function rowsOf(kind, f) { var c = G.ctx[kind], rows = c ? c.get(f.id) : null; if (!Array.isArray(rows) || !rows.length) { rows = [blank(f)]; if (c) c.put(f.id, rows); } return rows; }
+  function dnaOf(row) { if (!row.__dna) row.__dna = {}; return row.__dna; }
+
+  /* ---- the DNA manager lists, fetched when a field needs them and refreshed when older than two minutes ---- */
+  var CACHE = {}, STAMP = {}, BUSY = {}, FAILED = {};
+  function sig(list) { return (list || []).map(function (x) { return x.id + ':' + x.name; }).join('|'); }
+  function ensure(types) {
+    types.forEach(function (t) {
+      if (BUSY[t] || (CACHE[t] && Date.now() - (STAMP[t] || 0) < TTL)) return;
+      BUSY[t] = 1;
+      api('GET', SRC[t]).then(function (r) {
+        var list = ((r && r.items) || []).map(function (x) { x.type = t; return x; }).sort(function (a, b) { return nat(a.name || '', b.name || '') || (a.id - b.id); });
+        var changed = !CACHE[t] || sig(CACHE[t]) !== sig(list); CACHE[t] = list; STAMP[t] = Date.now(); delete BUSY[t]; delete FAILED[t]; if (changed) refreshDna();
+      }, function () { delete BUSY[t]; FAILED[t] = 1; STAMP[t] = Date.now(); if (!CACHE[t]) CACHE[t] = []; refreshDna(); });
+    });
+  }
+  function itemsFor(types) { var out = []; types.forEach(function (t) { (CACHE[t] || []).forEach(function (x) { out.push(x); }); }); return out; }
+  function keyOf(x) { return x.type + ':' + x.id; }
+  function findByKey(types, key) { var hit = null; itemsFor(types).forEach(function (x) { if (!hit && keyOf(x) === key) hit = x; }); return hit; }
+  function entryOf(it) { return { type: it.type, id: it.id, name: it.name, seq: it.type === 'primer' ? String(it.sequence || '') : '', length: it.sequence ? String(it.sequence).length : (it.length || null) }; }
+  function selectedKey(row, sf, types) {
+    var v = row[sf.id], name = v == null ? '' : String(v).trim(), e = row.__dna && row.__dna[sf.id];
+    if (e && findByKey(types, e.type + ':' + e.id)) return e.type + ':' + e.id;
+    if (name) { var hit = null; itemsFor(types).forEach(function (x) { if (!hit && String(x.name).toLowerCase() === name.toLowerCase()) hit = x; }); if (hit) return keyOf(hit); }
+    return '';
+  }
+  function optionsHtml(types, selKey, orphan, q) {
+    var items = itemsFor(types), lq = String(q || '').toLowerCase().trim(), grouped = types.length > 1, h = '<option value="">Choose from the DNA manager\u2026</option>';
+    if (orphan) h += '<option value="__keep" selected>' + E(orphan) + ' (not in the DNA manager)</option>';
+    types.forEach(function (t) {
+      var rows = items.filter(function (x) { return x.type === t && (!lq || String(x.name).toLowerCase().indexOf(lq) >= 0 || keyOf(x) === selKey); }); if (!rows.length) return;
+      var o = rows.map(function (x) { return '<option value="' + E(keyOf(x)) + '"' + (keyOf(x) === selKey ? ' selected' : '') + '>' + E(x.name) + '</option>'; }).join('');
+      h += grouped ? '<optgroup label="' + E(NAME[t]) + '">' + o + '</optgroup>' : o;
+    });
+    return h;
+  }
+  function statusHtml(types, selKey, orphan) {
+    var it = selKey ? findByKey(types, selKey) : null, loading = types.some(function (t) { return BUSY[t] && !CACHE[t]; });
+    if (it) { var bits = ['<b>' + E(it.name) + '</b>', E(ONE[it.type])], n = it.sequence ? String(it.sequence).length : it.length; if (n) bits.push(fmt(n) + (it.type === 'primer' ? ' nt' : ' bp')); if (it.project) bits.push(E(it.project)); return bits.join(' \u00b7 '); }
+    if (loading) return '<span class="grp-dim">Loading your DNA manager\u2026</span>';
+    if (types.some(function (t) { return FAILED[t]; }) && !itemsFor(types).length) return '<span style="color:#a85a0c">Could not load the DNA manager just now.</span>';
+    if (orphan) return '<span class="grp-dim">That name is not in your DNA manager any more (the name is kept).</span>';
+    if (!itemsFor(types).length) return '<span class="grp-dim">Your DNA manager has no ' + types.map(function (t) { return NAME[t].toLowerCase(); }).join(' or ') + ' yet.</span>';
+    return '';
+  }
+
+  /* ---- the Tm hint of a repeat that has a primer (the same engine as the Tm calculator, read-only) ---- */
+  function primerSubs(f) { return subsOf(f).filter(function (sf) { return sf.type === 'dna' && typesOf(sf).indexOf('primer') >= 0; }); }
+  function slots(f) {
+    var fwd = null, rev = null, rest = [];
+    primerSubs(f).forEach(function (sf) { var t = ((sf.id || '') + ' ' + (sf.label || '')).toLowerCase(); if (!rev && /\brev\b|_rev|reverse/.test(t) && !/fwd|forward/.test(t)) rev = sf; else if (!fwd && /fwd|forward/.test(t)) fwd = sf; else rest.push(sf); });
+    rest.forEach(function (sf) { if (!fwd) fwd = sf; else if (!rev) rev = sf; });
+    return { fwd: fwd, rev: rev };
+  }
+  function annealSub(f) { return subsOf(f).filter(function (sf) { return sf.type === 'number' && /anneal|\bta\b|_ta\b/.test(((sf.id || '') + ' ' + (sf.label || '')).toLowerCase()); })[0] || null; }
+  function seqOf(row, sf) { var d = sf && row.__dna && row.__dna[sf.id]; return d && d.seq ? d.seq : ''; }
+  function polyOf(kind) { var c = G.ctx[kind]; try { return (c && c.poly && c.poly()) || ''; } catch (e) { return ''; } }
+  function tmKey(kind, f, row) { var s = slots(f); return JSON.stringify([seqOf(row, s.fwd), seqOf(row, s.rev), polyOf(kind)]); }
+  var TMC = {}, TMBUSY = {};
+  function tmHtml(kind, f, row, idx) {
+    var s = slots(f), fs = seqOf(row, s.fwd), rs = seqOf(row, s.rev); if (!fs && !rs) return '';
+    var r = TMC[tmKey(kind, f, row)]; if (!r) return '<span class="grp-dim">working out Tm\u2026</span>';
+    if (r.error) return '<span style="color:#c0392b">' + E(r.error) + '</span>';
+    var bits = []; if (r.fwd && r.fwd.tm != null) bits.push('fwd <b>' + r.fwd.tm + '</b> \u00b0C'); if (r.rev && r.rev.tm != null) bits.push('rev <b>' + r.rev.tm + '</b> \u00b0C');
+    var h = 'Tm ' + bits.join(' \u00b7 ') + (r.polymerase && r.polymerase.name ? ' <span class="grp-dim">(' + E(r.polymerase.name) + ')</span>' : '');
+    if (r.ta != null) {
+      h += ' \u00b7 suggested annealing <b>' + r.ta + ' \u00b0C</b>'; var a = annealSub(f);
+      if (a && Number(row[a.id]) !== Number(r.ta)) h += ' <button type="button" class="grp-lnk" data-k="' + kind + '" data-g="' + E(f.id) + '" data-i="' + idx + '" onclick="_grpAct(this,\'tmuse\')">Use as ' + E(a.label || a.id) + '</button>';
+    }
+    (r.warnings || []).forEach(function (w) { h += '<div style="color:#8a6d3b">\u26a0\ufe0f ' + E(w) + '</div>'; });
+    return h;
+  }
+  function storeTm(kind, f, row, r) {
+    if (!r || r.error) { if (row.__tm) { delete row.__tm; return true; } return false; }
+    var tm = { poly: r.polymerase && r.polymerase.name, fwd: r.fwd && r.fwd.tm, rev: r.rev && r.rev.tm, ta: r.ta };
+    if (JSON.stringify(tm) !== JSON.stringify(row.__tm || null)) { row.__tm = tm; return true; } return false;
+  }
+  function paintTm(kind, gid, idx) {
+    var c = G.ctx[kind], f = c && c.field(gid), rows = c && c.get(gid), row = rows && rows[idx]; if (!f || !row) return;
+    Array.prototype.forEach.call(document.querySelectorAll('.grp-tm'), function (el) { var d = el.dataset; if (d.k === kind && d.g === gid && +d.i === idx) el.innerHTML = tmHtml(kind, f, row, idx); });
+  }
+  function ensureTm(kind, gid, idx) {
+    var c = G.ctx[kind], f = c && c.field(gid), rows = c && c.get(gid), row = rows && rows[idx]; if (!f || !row) return;
+    var s = slots(f), fs = seqOf(row, s.fwd), rs = seqOf(row, s.rev); if (!fs && !rs) { if (row.__tm) { delete row.__tm; c.changed(); } paintTm(kind, gid, idx); return; }
+    var key = tmKey(kind, f, row); if (TMC[key]) { if (storeTm(kind, f, row, TMC[key])) c.changed(); paintTm(kind, gid, idx); return; } if (TMBUSY[key]) return; TMBUSY[key] = 1;
+    api('POST', '/api/protocol-dna/tm', { fwd: fs, rev: rs, polymerase: polyOf(kind) }).then(function (r) { TMC[key] = r; delete TMBUSY[key]; var rr = c.get(gid); if (rr && rr[idx] === row) { if (storeTm(kind, f, row, r)) c.changed(); paintTm(kind, gid, idx); } },
+      function (e) { TMC[key] = { error: 'Tm unavailable' }; delete TMBUSY[key]; paintTm(kind, gid, idx); });
+  }
+
+  /* ---- drawing a group ---- */
+  function at(kind, f, idx, sf) { return 'data-k="' + kind + '" data-g="' + E(f.id) + '" data-i="' + idx + '"' + (sf ? ' data-s="' + E(sf.id) + '"' : ''); }
+  function dnaField(kind, f, row, idx, sf) {
+    var types = typesOf(sf); ensure(types);
+    var v = row[sf.id], name = v == null ? '' : String(v).trim(), selKey = selectedKey(row, sf, types), orphan = (!selKey && name) ? name : '', many = itemsFor(types).length > FILTER_OVER, a = at(kind, f, idx, sf);
+    return '<div class="grp-f grp-dna"><label>' + E(sf.label || sf.id) + '</label>' +
+      (many ? '<input type="text" class="grp-flt" placeholder="Type to narrow the list\u2026" aria-label="Filter the list" ' + a + ' oninput="_grpFilter(this)">' : '') +
+      '<select class="grp-dnasel" aria-label="' + E(sf.label || sf.id) + '" ' + a + ' onchange="_grpDna(this)">' + optionsHtml(types, selKey, orphan, '') + '</select>' +
+      '<div class="grp-row2">' + (selKey ? '<button type="button" class="grp-lnk" ' + a + ' onclick="_grpOpen(this)" title="Open this entry in the DNA manager">\u2197 Open in DNA manager</button>' : '') + '<div class="grp-st" ' + a + '>' + statusHtml(types, selKey, orphan) + '</div></div></div>';
+  }
+  function simpleField(kind, f, row, idx, sf) {
+    var v = row[sf.id], num = sf.type === 'number';
+    return '<div class="grp-f' + (num ? ' grp-half' : '') + '"><label>' + E(sf.label || sf.id) + '</label><input type="' + (num ? 'number' : 'text') + '"' + (num ? ' step="any"' : '') + ' value="' + E(v == null ? '' : v) + '" ' + at(kind, f, idx, sf) + ' oninput="_grpSet(this)"></div>';
+  }
+  function card(kind, f, row, idx) {
+    var a = at(kind, f, idx), h = '<div class="grp-card"><div class="grp-ch"><b>' + E(itemLabel(f)) + ' ' + (idx + 1) + '</b><span><button type="button" class="grp-ib" ' + a + ' onclick="_grpAct(this,\'dup\')" title="Duplicate (copies everything, then change what differs)" aria-label="Duplicate">\u29c9</button>' +
+      '<button type="button" class="grp-ib grp-del" ' + a + ' onclick="_grpAct(this,\'del\')" title="Remove" aria-label="Remove">\u00d7</button></span></div><div class="grp-body">';
+    subsOf(f).forEach(function (sf) { h += sf.type === 'dna' ? dnaField(kind, f, row, idx, sf) : simpleField(kind, f, row, idx, sf); });
+    if (primerSubs(f).length) { h += '<div class="grp-tm" ' + a + '>' + tmHtml(kind, f, row, idx) + '</div>'; setTimeout(function () { ensureTm(kind, f.id, idx); }, 0); }
+    return h + '</div></div>';
+  }
+  G.render = function (kind, f) {
+    var rows = rowsOf(kind, f), a = 'data-k="' + kind + '" data-g="' + E(f.id) + '"';
+    var h = '<div class="sp-meta-field grp" ' + a + '><label class="grp-title">' + E(f.label || f.id) + ' <span class="grp-dim">(' + rows.length + ')</span></label>';
+    rows.forEach(function (row, i) { h += card(kind, f, row, i); });
+    return h + '<button type="button" class="grp-add" ' + a + ' onclick="_grpAct(this,\'add\')">+ Add another ' + E(itemLabel(f).toLowerCase()) + '</button></div>';
+  };
+  function refreshDna() {
+    Array.prototype.forEach.call(document.querySelectorAll('select.grp-dnasel'), function (sel) {
+      var d = sel.dataset, c = G.ctx[d.k], f = c && c.field(d.g), rows = c && c.get(d.g), row = rows && rows[+d.i], sf = f && subsOf(f).filter(function (x) { return x.id === d.s; })[0]; if (!row || !sf) return;
+      var types = typesOf(sf), selKey = selectedKey(row, sf, types), v = row[sf.id], name = v == null ? '' : String(v).trim(), orphan = (!selKey && name) ? name : '';
+      sel.innerHTML = optionsHtml(types, selKey, orphan, '');
+      Array.prototype.forEach.call(document.querySelectorAll('.grp-st'), function (st) { var e = st.dataset; if (e.k === d.k && e.g === d.g && e.i === d.i && e.s === d.s) st.innerHTML = statusHtml(types, selKey, orphan); });
+    });
+  }
+
+  /* ---- actions (inline handlers pass the element; its data-* say which repeat) ---- */
+  function who(el) { var d = el.dataset, c = G.ctx[d.k]; if (!c) return null; var f = c.field(d.g); if (!f) return null; var rows = rowsOf(d.k, f); return { d: d, c: c, f: f, rows: rows, i: +d.i, row: rows[+d.i], kind: d.k }; }
+  window._grpAct = function (el, op) {
+    var w = who(el); if (!w) return;
+    if (op === 'add') w.rows.push(blank(w.f));
+    else if (op === 'dup') { if (!w.row) return; w.rows.splice(w.i + 1, 0, JSON.parse(JSON.stringify(w.row))); }
+    else if (op === 'del') { if (w.rows.length > 1) w.rows.splice(w.i, 1); else w.rows[0] = blank(w.f); }
+    else if (op === 'tmuse') { var a = annealSub(w.f), r = w.row && TMC[tmKey(w.kind, w.f, w.row)]; if (!a || !r || r.ta == null) return; w.row[a.id] = r.ta; }
+    else return;
+    w.c.changed(); w.c.repaint();
+  };
+  window._grpSet = function (el) {
+    var w = who(el); if (!w || !w.row) return; var s = el.dataset.s, v = el.value;
+    w.row[s] = (el.type === 'number' && v !== '' && !isNaN(Number(v))) ? Number(v) : v; w.c.changed();
+    var a = annealSub(w.f); if (a && a.id === s) paintTm(w.kind, w.d.g, w.i);                 // the "Use as" button depends on the current annealing value
+  };
+  window._grpDna = function (el) {
+    var w = who(el); if (!w || !w.row) return; var s = el.dataset.s, key = el.value, sf = subsOf(w.f).filter(function (x) { return x.id === s; })[0]; if (!sf || key === '__keep') return;
+    if (!key) { w.row[s] = ''; delete dnaOf(w.row)[s]; } else { var it = findByKey(typesOf(sf), key); if (!it) return; w.row[s] = it.name; dnaOf(w.row)[s] = entryOf(it); }
+    w.c.changed(); w.c.repaint(); setTimeout(function () { ensureTm(w.kind, w.d.g, w.i); }, 0);
+  };
+  window._grpFilter = function (el) {
+    var w = who(el); if (!w || !w.row) return; var s = el.dataset.s, sf = subsOf(w.f).filter(function (x) { return x.id === s; })[0], sel = el.parentNode.querySelector('select.grp-dnasel'); if (!sf || !sel) return;
+    var types = typesOf(sf), selKey = selectedKey(w.row, sf, types), v = w.row[s], name = v == null ? '' : String(v).trim();
+    sel.innerHTML = optionsHtml(types, selKey, (!selKey && name) ? name : '', el.value);
+  };
+  window._grpOpen = function (el) {
+    var w = who(el); if (!w || !w.row) return; var s = el.dataset.s, sf = subsOf(w.f).filter(function (x) { return x.id === s; })[0]; if (!sf) return;
+    var it = findByKey(typesOf(sf), selectedKey(w.row, sf, typesOf(sf))); if (!it) return;
+    if (typeof navigateWith !== 'function') { if (typeof toast === 'function') toast('Cannot open the DNA manager from here', true); return; }
+    navigateWith('import_data', { dnaTable: TABLE[it.type], dnaId: it.id, dnaName: it.name });
+  };
+
+  /* ---- what a group looks like in a written log (lines, not a table: gel annotation reads tables that have a Sample / Name column as gel wells) and in a plan ---- */
+  G.logHtml = function (f, rows) {
+    var subs = subsOf(f), shown = (rows || []).filter(function (r) { return r && !rowEmpty(f, r); }); if (!shown.length) return '';
+    var h = '<div style="margin-top:6px"><strong style="font-size:12px;color:#6a5f52">' + E(f.label || f.id) + '</strong>';
+    shown.forEach(function (row, i) {
+      var bits = []; subs.forEach(function (sf) { var v = row[sf.id]; if (v === undefined || v === null || String(v).trim() === '') return; bits.push('<span style="margin-right:12px"><strong style="color:#6a5f52">' + E(sf.label || sf.id) + ':</strong> ' + E(v) + '</span>'); });
+      var tm = row.__tm; if (tm && (tm.fwd != null || tm.rev != null)) bits.push('<span style="margin-right:12px;color:#8a7f72">Tm ' + [tm.fwd != null ? 'fwd ' + tm.fwd : '', tm.rev != null ? 'rev ' + tm.rev : ''].filter(Boolean).join(' \u00b7 ') + ' \u00b0C' + (tm.poly ? ' (' + E(tm.poly) + ')' : '') + '</span>');
+      h += '<div style="font-size:12px;line-height:1.7;padding-left:10px"><span style="color:#8a7f72">' + E(itemLabel(f)) + ' ' + (i + 1) + '</span> \u2014 ' + bits.join('') + '</div>';
+    });
+    return h + '</div>';
+  };
+  G.planHtml = function (f, rows) {
+    var subs = subsOf(f), shown = (rows || []).filter(function (r) { return r && !rowEmpty(f, r); }); if (!shown.length) return '';
+    var h = '<div style="margin-top:6px"><div style="font-size:12px;color:#8a7f72;font-weight:600;margin-bottom:2px">' + E(f.label || f.id) + '</div><table class="wf-plan-tbl"><thead><tr><th>' + E(itemLabel(f)) + '</th>';
+    subs.forEach(function (sf) { h += '<th>' + E(sf.label || sf.id) + '</th>'; }); h += '</tr></thead><tbody>';
+    shown.forEach(function (row, i) { h += '<tr><td>' + (i + 1) + '</td>'; subs.forEach(function (sf) { var v = row[sf.id]; h += '<td>' + E(v === undefined || v === null ? '' : v) + '</td>'; }); h += '</tr>'; });
+    return h + '</tbody></table></div>';
+  };
+  G.clean = function (rows) { return (rows || []).map(function (r) { var o = {}; Object.keys(r || {}).forEach(function (k) { o[k] = r[k]; }); return o; }); };
+
+  (function css() {
+    if (document.getElementById('grp-css')) return; var st = document.createElement('style'); st.id = 'grp-css';
+    st.textContent = '.grp-title{display:block}.grp-dim{color:#8a7f72;font-weight:400}.grp-card{border:1px solid #d5cec0;border-left:3px solid #5b7aa0;border-radius:5px;background:#fff;margin:6px 0}.grp-ch{display:flex;justify-content:space-between;align-items:center;padding:4px 8px;background:#f3f0ea;border-bottom:1px solid #e8e2d8;font-size:12px;color:#4a4139}' +
+      '.grp-ib{border:1px solid #d5cec0;background:#fff;border-radius:3px;font-size:12px;line-height:1;padding:2px 7px;margin-left:3px;cursor:pointer;color:#6a5f52}.grp-ib:hover{background:#f0ebe3}.grp-del{color:#c0392b}.grp-body{padding:6px 8px 8px;display:flex;flex-wrap:wrap;gap:6px}' +
+      '.grp-f{flex:1 1 100%;min-width:0}.grp-f.grp-half{flex:1 1 46%}.grp-f label{display:block;font-size:11px;color:#8a7f72;margin-bottom:2px}.grp-f input,.grp-f select{width:100%;box-sizing:border-box;padding:4px 7px;border:1px solid #d5cec0;border-radius:4px;font-family:inherit;font-size:13px;background:#fff}.grp-f .grp-flt{margin-bottom:3px}' +
+      '.grp-row2{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:3px}.grp-st{font-size:11px;color:#4a4139;line-height:1.5;flex:1 1 120px;min-width:0;overflow-wrap:anywhere}.grp-lnk{padding:2px 8px;font-size:11px;border:1px solid #8E44AD;color:#8E44AD;background:#fff;border-radius:4px;cursor:pointer;font-family:inherit}.grp-lnk:hover{background:#f6eefa}' +
+      '.grp-tm{flex:1 1 100%;border-top:1px dashed #d5cec0;padding-top:5px;font-size:11px;color:#4a4139;line-height:1.6;min-height:0}.grp-tm:empty{display:none}.grp-add{margin-top:4px;padding:5px 10px;font:inherit;font-size:12px;border:1px dashed #5b7aa0;color:#3d5f86;background:#fff;border-radius:5px;cursor:pointer}.grp-add:hover{background:#eef3f8}' +
+      '@media (max-width:640px){.grp-f input,.grp-f select{font-size:16px;min-height:36px}.grp-ib,.grp-add,.grp-lnk{min-height:34px}.grp-f.grp-half{flex:1 1 100%}}';
+    document.head.appendChild(st);
+  })();
+
+  /* ================= the protocol editor: "+ Group" and its sub-fields ================= */
+  var TYPES = [['primer', 'Primers'], ['plasmid', 'Plasmids'], ['gblock', 'gBlocks'], ['part', 'Parts'], ['kitpart', 'Kit parts']];
+  function fieldAt(pid, i) { var es = _editState[pid]; return es && es.metadata_schema && es.metadata_schema.fields && es.metadata_schema.fields[i]; }
+  var oRender = _msRenderField;
+  _msRenderField = function (pid, f, i) {
+    var h = oRender.apply(this, arguments); if (!f || f.type !== 'group') return h;
+    try {
+      var subs = Array.isArray(f.fields) ? f.fields : [], btn = 'style="font-size:11px;padding:2px 8px;margin-top:3px"';
+      var cfg = '<div style="margin-top:6px;padding-left:12px;border-left:2px solid #5b7aa0"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;font-size:11px;color:#8a7f72">Each repeat is called ' +
+        '<input type="text" value="' + E(f.item_label || '') + '" placeholder="e.g. Reaction" oninput="_msGrpItem(' + pid + ',' + i + ',this.value)" style="width:130px;padding:2px 6px;border:1px solid #d5cec0;border-radius:3px;font-size:12px"> a run lets you add as many as it needs, each with its own boxes.</div>' +
+        '<div style="font-size:11px;color:#8a7f72;margin-bottom:4px">Boxes in each repeat:</div>';
+      subs.forEach(function (sf, j) {
+        var t = sf.type === 'number' || sf.type === 'dna' ? sf.type : 'text';
+        cfg += '<div style="margin-bottom:5px"><div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">' +
+          '<input type="text" value="' + E(sf.label || '') + '" placeholder="Label" oninput="_msGrpSub(' + pid + ',' + i + ',' + j + ',\'label\',this.value)" style="flex:1 1 120px;min-width:90px;padding:2px 6px;border:1px solid #d5cec0;border-radius:3px;font-size:12px">' +
+          '<select onchange="_msGrpSub(' + pid + ',' + i + ',' + j + ',\'type\',this.value);_msRefresh(' + pid + ')" style="padding:2px 6px;border:1px solid #d5cec0;border-radius:3px;font-size:11px"><option value="text"' + (t === 'text' ? ' selected' : '') + '>text</option><option value="number"' + (t === 'number' ? ' selected' : '') + '>number</option><option value="dna"' + (t === 'dna' ? ' selected' : '') + '>DNA manager</option></select>' +
+          (t !== 'dna' ? '<input type="' + (t === 'number' ? 'number' : 'text') + '" step="any" value="' + E(sf.default == null ? '' : sf.default) + '" placeholder="default" oninput="_msGrpSub(' + pid + ',' + i + ',' + j + ',\'default\',this.value' + (t === 'number' ? ',\'number\'' : '') + ')" style="width:80px;padding:2px 6px;border:1px solid #d5cec0;border-radius:3px;font-size:12px">' : '') +
+          '<button class="btn" onclick="_msGrpMove(' + pid + ',' + i + ',' + j + ',-1)" title="Move up">&#9650;</button><button class="btn" onclick="_msGrpMove(' + pid + ',' + i + ',' + j + ',1)" title="Move down">&#9660;</button><button class="btn" style="color:#c0392b" onclick="_msGrpRm(' + pid + ',' + i + ',' + j + ')" title="Remove">&times;</button></div>';
+        if (t === 'dna') {
+          var sel = Array.isArray(sf.dna_types) && sf.dna_types.length ? sf.dna_types : DNA.slice();
+          cfg += '<div style="display:flex;flex-wrap:wrap;gap:2px 12px;margin:3px 0 0 6px;padding-left:8px;border-left:2px solid #8E44AD">' + TYPES.map(function (x) {
+            return '<label style="font-size:11px;display:flex;align-items:center;gap:4px;cursor:pointer;min-height:24px"><input type="checkbox" ' + (sel.indexOf(x[0]) >= 0 ? 'checked ' : '') + 'onchange="_msGrpDnaType(' + pid + ',' + i + ',' + j + ',\'' + x[0] + '\',this.checked)">' + E(x[1]) + '</label>'; }).join('') + '</div>';
+        }
+        cfg += '</div>';
+      });
+      cfg += '<button class="btn" ' + btn + ' onclick="_msGrpAdd(' + pid + ',' + i + ',\'text\')">+ Text</button> <button class="btn" ' + btn + ' onclick="_msGrpAdd(' + pid + ',' + i + ',\'number\')">+ Number</button> <button class="btn" ' + btn + ' onclick="_msGrpAdd(' + pid + ',' + i + ',\'dna\')">+ DNA manager</button></div>';
+      var k = h.lastIndexOf('</div>'); if (k >= 0) h = h.slice(0, k) + cfg + h.slice(k);
+    } catch (e) { /* the plain field row stays */ }
+    return h;
+  };
+  window._msGrpItem = function (pid, i, v) { var f = fieldAt(pid, i); if (f) f.item_label = v; };
+  window._msGrpAdd = function (pid, i, type) {
+    var f = fieldAt(pid, i); if (!f) return; if (!Array.isArray(f.fields)) f.fields = []; var ids = f.fields.map(function (s) { return s.id; });
+    var sf = { id: _msSlug('field', ids), label: '', type: type }; if (type === 'dna') sf.dna_types = DNA.slice(); f.fields.push(sf); _msRefresh(pid);
+  };
+  window._msGrpRm = function (pid, i, j) { var f = fieldAt(pid, i); if (!f || !f.fields) return; f.fields.splice(j, 1); _msRefresh(pid); };
+  window._msGrpMove = function (pid, i, j, d) { var f = fieldAt(pid, i); if (!f || !f.fields) return; var k = j + d; if (k < 0 || k >= f.fields.length) return; var t = f.fields[j]; f.fields[j] = f.fields[k]; f.fields[k] = t; _msRefresh(pid); };
+  window._msGrpSub = function (pid, i, j, key, val, coerce) {
+    var f = fieldAt(pid, i), sf = f && f.fields && f.fields[j]; if (!sf) return;
+    if (key === 'label') { sf.label = val; var others = f.fields.filter(function (_, k) { return k !== j; }).map(function (s) { return s.id; }); sf.id = _msSlug(val, others); }
+    else if (key === 'default') { if (coerce === 'number' && val !== '') { var n = parseFloat(val); sf.default = isNaN(n) ? val : n; } else sf.default = val; }
+    else if (key === 'type') { sf.type = val; if (val === 'dna') { if (!Array.isArray(sf.dna_types) || !sf.dna_types.length) sf.dna_types = DNA.slice(); delete sf.default; } else delete sf.dna_types; }
+    else sf[key] = val;
+  };
+  window._msGrpDnaType = function (pid, i, j, type, on) {
+    var f = fieldAt(pid, i), sf = f && f.fields && f.fields[j]; if (!sf) return; var cur = Array.isArray(sf.dna_types) && sf.dna_types.length ? sf.dna_types.slice() : DNA.slice(), ix = cur.indexOf(type);
+    if (on && ix < 0) cur.push(type); else if (!on && ix >= 0) cur.splice(ix, 1);
+    if (!cur.length) { if (typeof toast === 'function') toast('Keep at least one kind of DNA ticked', true); _msRefresh(pid); return; }
+    sf.dna_types = DNA.filter(function (x) { return cur.indexOf(x) >= 0; });
+  };
+  var oAdd = _msAddField;
+  _msAddField = function (pid, type) {
+    if (type !== 'group') return oAdd.apply(this, arguments);
+    var es = _editState[pid]; if (!es) return; if (!es.metadata_schema) es.metadata_schema = { fields: [] };
+    var ids = es.metadata_schema.fields.map(function (f) { return f.id; });
+    es.metadata_schema.fields.push({ id: _msSlug('group', ids), label: '', type: 'group', item_label: '', fields: [{ id: 'field', label: '', type: 'text' }] }); _msRefresh(pid);
+  };
+  var oLoad = _msLoadPresets;
+  _msLoadPresets = function (pid) {                                  // the add buttons are drawn inside the editor's big render function, and _msLoadPresets runs at the end of every render
+    var r = oLoad.apply(this, arguments);
+    try {
+      var tb = document.querySelector('button[onclick="_msAddField(' + pid + ',\'table\')"]'), dn = document.getElementById('ms-add-dna-' + pid);
+      if (tb && !document.getElementById('ms-add-group-' + pid)) (dn || tb).insertAdjacentHTML('afterend', '<button class="btn" id="ms-add-group-' + pid + '" onclick="_msAddField(' + pid + ',\'group\')" title="A set of boxes (DNA manager choices, temperatures, numbers, text) that a run can repeat, for example two PCRs with different primers">+ Group</button>');
+    } catch (e) { /* the editor works without the extra button */ }
+    return r;
+  };
+})();
+/* END (protocol-groups) */
+
+/* BEGIN (protocol-presets-ui) */
+(function () {
+  var need = ['_msLoadPresets', '_msRefresh'], missing = need.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length || typeof _editState === 'undefined' || typeof api !== 'function') { if (window.console) console.warn('protocol-presets-ui: not installed, missing ' + (missing.join(', ') || '_editState / api')); return; }
+  /* Metadata presets you can change (protocol-presets-ui). The "Load from preset" list used to be a Python dictionary; it is now a table (features/protocol_presets), so here you can
+       * "Save as preset": store the fields you have set up in this protocol as a preset (a new one, or replace one that has the same name),
+       * "Presets...": a list of every preset with Use here / Rename / Delete, Reset (a built-in you changed goes back to what shipped) and "Restore missing built-ins" (brings back built-ins you deleted).
+     Presets you made are starred in the drop-down. */
+  var BASE = '/api/protocol-metadata-presets';
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function say(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  function errText(e) { var m = (e && e.message) ? e.message : String(e); try { var j = JSON.parse(m); if (j && j.detail) return typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch (x) { /* plain text */ } return m; }
+  async function fetchPresets() { var r = await api('GET', BASE); return (r && r.presets) || {}; }
+  function nFields(p) { return ((p.schema && p.schema.fields) || []).length; }
+  function schemaOf(pid) { var es = _editState[pid]; return es && es.metadata_schema ? es.metadata_schema : null; }
+  function titleOf(pid) { var t = document.getElementById('pe-title-' + pid); return (t && t.value) || (_editState[pid] && _editState[pid].title) || ''; }
+
+  function fill(pid, presets) {
+    var sel = document.getElementById('ms-preset-' + pid); if (!sel) return;
+    while (sel.options.length > 1) sel.remove(1);
+    Object.keys(presets).forEach(function (k) { var o = document.createElement('option'); o.value = k; o.textContent = (presets[k].label || k) + (presets[k].builtin ? '' : ' \u2605'); sel.appendChild(o); });
+    sel.onchange = function () {
+      var key = this.value; if (!key || !presets[key]) { this.value = ''; return; }
+      var s = schemaOf(pid);
+      if (s && (s.fields || []).length && !confirm('Replace the current metadata fields with the \u201c' + presets[key].label + '\u201d preset?')) { this.value = ''; return; }
+      _editState[pid].metadata_schema = JSON.parse(JSON.stringify(presets[key].schema)); _msRefresh(pid); this.value = '';
+    };
+  }
+  async function refill(pid) { try { fill(pid, await fetchPresets()); } catch (e) { /* the old list stays */ } }
+
+  var oLoad = _msLoadPresets;
+  _msLoadPresets = function (pid) {
+    var r = oLoad.apply(this, arguments);
+    Promise.resolve(r).then(function () {
+      var sel = document.getElementById('ms-preset-' + pid); if (!sel) return;
+      if (sel.parentNode) sel.parentNode.style.flexWrap = 'wrap';
+      if (!document.getElementById('mp-save-' + pid)) sel.insertAdjacentHTML('afterend', '<button class="btn" id="mp-save-' + pid + '" onclick="_mpSave(' + pid + ')" title="Keep the fields below as a preset you can load into any protocol">\ud83d\udcbe Save as preset\u2026</button><button class="btn" id="mp-manage-' + pid + '" onclick="_mpManage(' + pid + ')" title="Rename, delete or reset presets">\u2699 Presets\u2026</button>');
+      return refill(pid);
+    }, function () { /* the plain list stays */ });
+    return r;
+  };
+
+  function modal(id, title, body, foot) {
+    var old = document.getElementById(id); if (old) old.remove();
+    var d = document.createElement('div'); d.className = 'prv-overlay'; d.id = id;
+    d.innerHTML = '<div class="prv-modal" style="max-width:600px"><div class="prv-header"><h3>' + title + '</h3><div style="display:flex;gap:6px;flex-wrap:wrap">' + foot + '</div></div><div class="prv-body">' + body + '</div></div>';
+    d.addEventListener('mousedown', function (e) { if (e.target === d) d.remove(); }); document.body.appendChild(d); return d;
+  }
+  (function css() {
+    if (document.getElementById('mp-css')) return; var st = document.createElement('style'); st.id = 'mp-css';
+    st.textContent = '.mp-row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 4px;border-bottom:1px solid #ece7dd;flex-wrap:wrap}.mp-main{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;flex:1 1 220px}.mp-name{font-weight:600;color:#4a4139}.mp-b{font-size:10px;padding:1px 7px;border-radius:9px;background:#ece7dd;color:#6f655a}' +
+      '.mp-b.yours{background:#f6eefa;color:#7a3a96}.mp-b.edited{background:#fdf1dd;color:#8a5a0c}.mp-act{display:flex;gap:4px;flex-wrap:wrap}.mp-act button{padding:2px 9px;font:inherit;font-size:12px;border:1px solid #d5cec0;background:#fff;border-radius:4px;cursor:pointer}.mp-act .mp-danger{color:#c0392b}.mp-in{padding:4px 8px;border:1px solid #d5cec0;border-radius:4px;font:inherit;font-size:13px;min-width:180px}' +
+      '@media (max-width:640px){.mp-act button{min-height:34px}.mp-in{font-size:16px;min-height:36px}}';
+    document.head.appendChild(st);
+  })();
+
+  /* ---- Save as preset ---- */
+  window._mpSave = async function (pid) {
+    var s = schemaOf(pid); if (!s || !(s.fields || []).length) { say('Add some metadata fields first', true); return; }
+    var presets; try { presets = await fetchPresets(); } catch (e) { say('Could not read the presets: ' + errText(e), true); return; }
+    var m = modal('mp-save-modal', 'Save as preset', '<div style="font-size:12px;color:#8a7f72;margin-bottom:8px">The ' + s.fields.length + ' field' + (s.fields.length === 1 ? '' : 's') + ' of this protocol become a preset you can load into any protocol.</div>' +
+      '<input id="mp-save-name" class="mp-in" style="width:100%;box-sizing:border-box" spellcheck="false" placeholder="Preset name" value="' + E(titleOf(pid)) + '"><div id="mp-save-note" style="font-size:12px;margin-top:6px;min-height:18px"></div>',
+      '<button class="btn primary" id="mp-save-go">Save</button><button class="btn" onclick="document.getElementById(\'mp-save-modal\').remove()">Cancel</button>');
+    var inp = document.getElementById('mp-save-name'), note = document.getElementById('mp-save-note');
+    function slugFor(name) { var hit = null; Object.keys(presets).forEach(function (k) { if (!hit && String(presets[k].label).toLowerCase() === name.trim().toLowerCase()) hit = k; }); return hit; }
+    function upd() { var hit = slugFor(inp.value); note.innerHTML = !inp.value.trim() ? '' : (hit ? '<span style="color:#8a5a0c">A preset with this name exists: saving <b>replaces its fields</b>.</span>' : '<span style="color:#3d6b4f">A new preset.</span>'); }
+    inp.addEventListener('input', upd); upd(); setTimeout(function () { inp.focus(); inp.select(); }, 0);
+    inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') document.getElementById('mp-save-go').click(); });
+    document.getElementById('mp-save-go').onclick = async function () {
+      var name = inp.value.trim(); if (!name) { note.innerHTML = '<span style="color:#c0392b">Give the preset a name.</span>'; return; }
+      var hit = slugFor(name), schema = JSON.parse(JSON.stringify(schemaOf(pid)));
+      try {
+        if (hit) await api('PUT', BASE + '/' + hit, { schema: schema }); else await api('POST', BASE, { label: name, schema: schema });
+        m.remove(); say(hit ? 'Preset \u201c' + presets[hit].label + '\u201d updated' : 'Saved as preset \u201c' + name + '\u201d'); refill(pid);
+      } catch (e) { note.innerHTML = '<span style="color:#c0392b">' + E(errText(e)) + '</span>'; }
+    };
+  };
+
+  /* ---- the presets list ---- */
+  function listHtml(presets) {
+    var keys = Object.keys(presets); if (!keys.length) return '<div style="color:#8a7f72;padding:10px 4px">No presets. \u201cRestore missing built-ins\u201d brings the standard ones back.</div>';
+    return keys.map(function (k) {
+      var p = presets[k], kind = p.builtin ? (p.modified ? 'edited' : 'built-in') : 'yours', cls = p.builtin ? (p.modified ? 'edited' : '') : 'yours';
+      return '<div class="mp-row" data-slug="' + E(k) + '"><div class="mp-main"><span class="mp-name">' + E(p.label) + '</span><span class="mp-b ' + cls + '">' + kind + '</span><span style="font-size:11px;color:#8a7f72">' + nFields(p) + ' field' + (nFields(p) === 1 ? '' : 's') + '</span></div>' +
+        '<div class="mp-act"><button type="button" onclick="_mpAct(this,\'use\')" title="Load it into the protocol you are editing">Use here</button><button type="button" onclick="_mpAct(this,\'rename\')">Rename</button>' + (p.builtin && p.modified ? '<button type="button" onclick="_mpAct(this,\'reset\')" title="Back to the version that shipped">Reset</button>' : '') + '<button type="button" class="mp-danger" onclick="_mpAct(this,\'delete\')">Delete</button></div></div>';
+    }).join('');
+  }
+  async function paintManage(pid) { var box = document.getElementById('mp-list'); if (!box) return; try { box.innerHTML = listHtml(await fetchPresets()); } catch (e) { box.innerHTML = '<div style="color:#c0392b">' + E(errText(e)) + '</div>'; } }
+  window._mpManage = function (pid) {
+    var m = modal('mp-manage-modal', 'Metadata presets', '<div style="font-size:12px;color:#8a7f72;margin-bottom:6px">To change what a preset contains: load it into a protocol (Use here), edit the fields, then Save as preset with the same name.</div><div id="mp-list"><div style="color:#8a7f72">Loading\u2026</div></div>',
+      '<button class="btn" onclick="_mpRestore()" title="Bring back standard presets you deleted">Restore missing built-ins</button><button class="btn primary" onclick="document.getElementById(\'mp-manage-modal\').remove()">Close</button>');
+    m.dataset.pid = pid; paintManage(pid);
+  };
+  window._mpRestore = async function () {
+    var m = document.getElementById('mp-manage-modal'), pid = m && +m.dataset.pid;
+    try { await api('POST', BASE + '/restore-defaults'); say('Built-in presets restored'); await paintManage(pid); refill(pid); } catch (e) { say('Could not restore: ' + errText(e), true); }
+  };
+  window._mpAct = async function (btn, op) {
+    var row = btn.closest('.mp-row'), m = document.getElementById('mp-manage-modal'), pid = m && +m.dataset.pid, slug = row && row.dataset.slug; if (!slug) return;
+    try {
+      if (op === 'use') {
+        var all = await fetchPresets(), p = all[slug], s = schemaOf(pid); if (!p) return;
+        if (s && (s.fields || []).length && !confirm('Replace the current metadata fields with the \u201c' + p.label + '\u201d preset?')) return;
+        _editState[pid].metadata_schema = JSON.parse(JSON.stringify(p.schema)); _msRefresh(pid); m.remove(); say('Loaded \u201c' + p.label + '\u201d into this protocol');
+      } else if (op === 'delete') {
+        var nm = row.querySelector('.mp-name').textContent; if (!confirm('Delete the preset \u201c' + nm + '\u201d? Protocols that already use its fields are not changed.')) return;
+        await api('DELETE', BASE + '/' + slug); say('Deleted \u201c' + nm + '\u201d'); await paintManage(pid); refill(pid);
+      } else if (op === 'reset') {
+        await api('POST', BASE + '/' + slug + '/reset'); say('Reset to the built-in version'); await paintManage(pid); refill(pid);
+      } else if (op === 'rename') {
+        var span = row.querySelector('.mp-name'), old = span.textContent, inp = document.createElement('input'); inp.className = 'mp-in'; inp.value = old; inp.spellcheck = false; span.replaceWith(inp); inp.focus(); inp.select();
+        var done = false, go = async function (save) {
+          if (done) return; done = true;
+          if (!save || !inp.value.trim() || inp.value.trim() === old) { paintManage(pid); return; }
+          try { await api('PUT', BASE + '/' + slug, { label: inp.value.trim() }); say('Renamed'); refill(pid); } catch (e) { say(errText(e), true); }
+          paintManage(pid);
+        };
+        inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') go(true); else if (e.key === 'Escape') go(false); }); inp.addEventListener('blur', function () { go(true); });
+      }
+    } catch (e) { say(errText(e), true); }
+  };
+})();
+/* END (protocol-presets-ui) */
+
+/* BEGIN (protocol-bulk) */
+(function () {
+  if (typeof registerView !== 'function' || typeof api !== 'function' || typeof window._poFilter !== 'function') { if (window.console) console.warn('protocol-bulk: not installed, the protocol library was not found'); return; }
+  /* Bulk edits and group titles for protocols (protocol-bulk), like the DNA manager's options bar.
+     * "Select" on the library turns the cards into tick boxes (click a card to tick it, Shift-click for a range). A bar appears: add the ticked protocols to a group / project, make them General, move them to
+       Unsorted, or delete them (asked first). A one-off write-up stays a one-off: adding it to a group gives it the project; General / Unsorted leave it alone (the message says how many).
+     * "Groups" opens the list of group titles: add one (it can be empty), rename one (on every protocol in it; renaming onto an existing group offers to merge), delete one. DELETING A GROUP NEVER DELETES
+       PROTOCOLS: project-specific ones move to Unsorted and one-off write-ups just lose the project.
+     * An empty group shows as a chip (window._protoGroupsExtra feeds the library's model). Server: features/protocol_bulk. */
+  var FK = 'lab_proto_filter', BK = { on: false, sel: {}, last: null, groups: [], fetched: false };
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function say(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  function errText(e) { var m = (e && e.message) ? e.message : String(e); try { var j = JSON.parse(m); if (j && j.detail) return typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch (x) { /* plain */ } return m; }
+  function ids() { return Object.keys(BK.sel).filter(function (k) { return BK.sel[k]; }).map(Number); }
+  function idOf(li) { return parseInt(String(li.id).replace('pli-', ''), 10); }
+  function titleOf(id) { var p = (S.protocols || []).filter(function (x) { return x.id === id; })[0]; return p ? p.title : ('#' + id); }
+  window._protoGroupsExtra = [];
+
+  async function loadGroups() { try { var d = await api('GET', '/api/protocol-groups'); BK.groups = d.groups || []; window._protoGroupsExtra = BK.groups.map(function (g) { return g.name; }); } catch (e) { /* the library works without it */ } }
+  function repaint() { var f = 'all'; try { f = localStorage.getItem(FK) || 'all'; } catch (e) { /* all */ } window._poFilter(f); schedule(); }
+  async function reload() { try { var d = await api('GET', '/api/protocols'); if (d && d.protocols) S.protocols = d.protocols; } catch (e) { /* keep what is there */ } await loadGroups(); repaint(); }
+
+  (function css() {
+    if (document.getElementById('pb-css')) return; var st = document.createElement('style'); st.id = 'pb-css';
+    st.textContent = '#pb-tools{display:flex;gap:6px;align-items:center;margin:4px 0 8px;flex-wrap:wrap}#pb-tools .on{background:#5b7a5e;color:#fff;border-color:#5b7a5e}' +
+      '#pb-bar{position:sticky;top:0;z-index:5;display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:#eef5ee;border:1px solid #b9d3bb;border-radius:6px;padding:7px 10px;margin:0 0 8px;font-size:12.5px;color:#3d6b4f}#pb-bar input{padding:4px 8px;border:1px solid #cfd8cf;border-radius:4px;font:inherit;font-size:12.5px;min-width:150px;flex:1 1 150px}' +
+      '#pb-bar .btn{padding:3px 9px;font-size:12px}#pb-bar .danger{color:#c0392b}#pb-bar a{color:#3d6b4f;cursor:pointer;text-decoration:underline}.pb-cb{margin:0 8px 0 0;vertical-align:middle;accent-color:#5b7a5e;width:16px;height:16px;flex:0 0 auto}.pli.pb-sel{background:#eef5ee;outline:2px solid #8fb394;outline-offset:-2px}' +
+      '#pb-gm{position:fixed;inset:0;background:rgba(40,36,30,.45);z-index:9000;display:flex;align-items:center;justify-content:center;padding:14px}#pb-gm .box{background:#fffdf9;border-radius:10px;width:min(560px,100%);max-height:90vh;overflow:auto;padding:16px 18px;box-shadow:0 12px 40px rgba(0,0,0,.35);font-size:13px;color:#4a4139}' +
+      '#pb-gm h3{margin:0 0 4px;font-size:16px}#pb-gm .row{display:flex;gap:6px;align-items:center;padding:5px 0;border-top:1px solid #f0ebe3}#pb-gm .row input{flex:1;min-width:0;padding:4px 7px;border:1px solid #d5cec0;border-radius:4px;font:inherit}#pb-gm .n{color:#8a7f72;font-size:11.5px;white-space:nowrap}' +
+      '#pb-gm .add{display:flex;gap:6px;margin:10px 0}#pb-gm .add input{flex:1;padding:6px 8px;border:1px solid #d5cec0;border-radius:5px;font:inherit}#pb-gm .note{background:#f4f9f4;border:1px solid #cfe0cf;border-radius:6px;padding:6px 9px;font-size:12px;color:#3d6b4f;margin:8px 0}@media (max-width:640px){#pb-bar{position:static}}';
+    document.head.appendChild(st);
+  })();
+
+  /* ---- the tools row, the tick boxes and the bar ---- */
+  function decorate() {
+    var chips = document.getElementById('po-filter'), list = document.getElementById('proto-list'); if (!chips || !list) return;
+    var tools = document.getElementById('pb-tools');
+    if (!tools) {
+      tools = document.createElement('div'); tools.id = 'pb-tools';
+      tools.innerHTML = '<button type="button" class="btn" id="pb-sel" title="Tick protocols to add them to a group, move them or delete them together">\u2611 Select</button><button type="button" class="btn" id="pb-grp" title="Add, rename or delete group titles">\u2699 Groups</button>';
+      chips.parentNode.insertBefore(tools, chips.nextSibling);
+      tools.querySelector('#pb-sel').onclick = function () { BK.on = !BK.on; if (!BK.on) BK.sel = {}; decorate(); };
+      tools.querySelector('#pb-grp').onclick = openGroups;
+      if (!BK.fetched) { BK.fetched = true; loadGroups().then(function () { var f = 'all'; try { f = localStorage.getItem(FK) || 'all'; } catch (e) { /* all */ } window._poFilter(f); }); }
+    }
+    var sb = tools.querySelector('#pb-sel'); if (sb.classList.contains('on') !== BK.on) sb.classList.toggle('on', BK.on); var lab = BK.on ? '\u2611 Selecting\u2026' : '\u2611 Select'; if (sb.textContent !== lab) sb.textContent = lab;
+    var bar = document.getElementById('pb-bar');
+    if (!BK.on) { if (bar) bar.remove(); Array.prototype.forEach.call(list.querySelectorAll('.pb-cb'), function (c) { c.remove(); }); Array.prototype.forEach.call(list.querySelectorAll('.pli.pb-sel'), function (l) { l.classList.remove('pb-sel'); }); return; }
+    if (!bar) {
+      bar = document.createElement('div'); bar.id = 'pb-bar';
+      bar.innerHTML = '<b id="pb-count"></b><input id="pb-proj" list="pb-dl" placeholder="Group / project name\u2026" spellcheck="false" autocomplete="off"><datalist id="pb-dl"></datalist><button type="button" class="btn primary" data-a="project">Add to group</button><button type="button" class="btn" data-a="general">General</button><button type="button" class="btn" data-a="unset" title="Back to Unsorted">Unsorted</button><button type="button" class="btn danger" data-a="delete">Delete\u2026</button><a data-a="all">Select all in view</a><a data-a="none">Clear</a><button type="button" class="btn" data-a="done">Done</button>';
+      list.parentNode.insertBefore(bar, list); bar.onclick = barClick;
+    }
+    var dl = bar.querySelector('#pb-dl'), opts = (BK.groups || []).map(function (g) { return '<option value="' + E(g.name) + '">'; }).join(''); if (dl.innerHTML !== opts) dl.innerHTML = opts;
+    var n = ids().length, ct = bar.querySelector('#pb-count'), txt = n ? n + ' selected' : 'Tick protocols below'; if (ct.textContent !== txt) ct.textContent = txt;
+    Array.prototype.forEach.call(list.querySelectorAll('.pli'), function (li) {
+      var id = idOf(li), on = !!BK.sel[id];
+      if (!li.querySelector('.pb-cb')) { var cb = document.createElement('input'); cb.type = 'checkbox'; cb.className = 'pb-cb'; cb.tabIndex = -1; li.insertBefore(cb, li.firstChild); }
+      var c = li.querySelector('.pb-cb'); if (c.checked !== on) c.checked = on; if (li.classList.contains('pb-sel') !== on) li.classList.toggle('pb-sel', on);
+    });
+  }
+  var T = null; function schedule() { clearTimeout(T); T = setTimeout(function () { try { decorate(); } catch (e) { if (window.console) console.warn('protocol-bulk:', e && e.message ? e.message : e); } }, 30); }
+  function visible() { return Array.prototype.map.call(document.querySelectorAll('#proto-list .pli'), idOf); }
+  function toggle(id, range) {
+    if (range && BK.last != null) { var v = visible(), a = v.indexOf(BK.last), b = v.indexOf(id); if (a >= 0 && b >= 0) { var on = !BK.sel[id]; v.slice(Math.min(a, b), Math.max(a, b) + 1).forEach(function (x) { BK.sel[x] = on; }); BK.last = id; decorate(); return; } }
+    BK.sel[id] = !BK.sel[id]; BK.last = id; decorate();
+  }
+  document.addEventListener('click', function (e) {                    // in Select mode a click on a card ticks it instead of opening it
+    if (!BK.on) return; var li = e.target.closest && e.target.closest('#proto-list .pli'); if (!li) return;
+    e.preventDefault(); e.stopPropagation(); toggle(idOf(li), e.shiftKey);
+  }, true);
+  new MutationObserver(function () { schedule(); }).observe(document.getElementById('content') || document.body, { childList: true, subtree: true });
+
+  async function barClick(e) {
+    var a = e.target.closest && e.target.closest('[data-a]'); if (!a) return; var act = a.getAttribute('data-a'), sel = ids();
+    if (act === 'done') { BK.on = false; BK.sel = {}; decorate(); return; }
+    if (act === 'none') { BK.sel = {}; decorate(); return; }
+    if (act === 'all') { visible().forEach(function (x) { BK.sel[x] = true; }); decorate(); return; }
+    if (!sel.length) { say('Tick some protocols first', true); return; }
+    try {
+      if (act === 'delete') {
+        var names = sel.slice(0, 6).map(titleOf).join('\n\u2022 '); if (!confirm('Delete ' + sel.length + ' protocol' + (sel.length === 1 ? '' : 's') + '? This cannot be undone.\n\n\u2022 ' + names + (sel.length > 6 ? '\n\u2022 \u2026and ' + (sel.length - 6) + ' more' : ''))) return;
+        var r = await api('POST', '/api/protocols/bulk-delete', { ids: sel }); say(r.deleted + ' protocol' + (r.deleted === 1 ? '' : 's') + ' deleted');
+      } else if (act === 'project') {
+        var nm = (document.getElementById('pb-proj').value || '').trim(); if (!nm) { say('Type or pick a group name first', true); document.getElementById('pb-proj').focus(); return; }
+        var r2 = await api('POST', '/api/protocols/bulk-organise', { ids: sel, action: 'project', project: nm }); say(r2.changed + ' protocol' + (r2.changed === 1 ? '' : 's') + ' added to \u201C' + r2.project + '\u201D');
+      } else {
+        var r3 = await api('POST', '/api/protocols/bulk-organise', { ids: sel, action: act }); say(r3.changed + ' moved to ' + (act === 'general' ? 'General' : 'Unsorted') + (r3.skipped_one_offs ? ' (' + r3.skipped_one_offs + ' one-off write-up' + (r3.skipped_one_offs === 1 ? ' was' : 's were') + ' left as ' + (r3.skipped_one_offs === 1 ? 'it is' : 'they are') + ')' : ''));
+      }
+    } catch (err) { say('Could not do that: ' + errText(err), true); return; }
+    BK.sel = {}; await reload();
+  }
+
+  /* ---- the group titles ---- */
+  async function openGroups() {
+    await loadGroups(); var old = document.getElementById('pb-gm'); if (old) old.remove();
+    var ov = document.createElement('div'); ov.id = 'pb-gm'; ov.onclick = function (e) { if (e.target === ov) ov.remove(); }; document.body.appendChild(ov); drawGroups();
+  }
+  function drawGroups() {
+    var ov = document.getElementById('pb-gm'); if (!ov) return;
+    var h = '<div class="box"><div style="display:flex;justify-content:space-between;align-items:baseline"><h3>Protocol groups</h3><button class="btn" data-g="close">Close</button></div><div class="note">Deleting a group never deletes protocols. Its protocols move to <b>Unsorted</b> (a one-off write-up just loses the project).</div>';
+    h += '<div class="add"><input id="pb-new" placeholder="New group title\u2026" spellcheck="false"><button class="btn primary" data-g="add">+ Add group</button></div>';
+    if (!BK.groups.length) h += '<div style="color:#a39a8c;padding:8px 0">No groups yet.</div>';
+    BK.groups.forEach(function (g, i) {
+      h += '<div class="row" data-i="' + i + '"><input value="' + E(g.name) + '" data-old="' + E(g.name) + '" spellcheck="false"><span class="n">' + g.count + ' protocol' + (g.count === 1 ? '' : 's') + (g.one_offs ? ' + ' + g.one_offs + ' one-off' + (g.one_offs === 1 ? '' : 's') : '') + '</span><button class="btn" data-g="rename" title="Save the new title">Rename</button><button class="btn" data-g="del" title="Delete this group (its protocols move to Unsorted)" style="color:#c0392b">\u2715</button></div>';
+    });
+    ov.innerHTML = h + '</div>'; ov.onclick = groupClick; var nw = ov.querySelector('#pb-new'); if (nw) nw.onkeydown = function (e) { if (e.key === 'Enter') { e.preventDefault(); groupAct('add', null); } };
+  }
+  function groupClick(e) {
+    if (e.target === this) { this.remove(); return; } var b = e.target.closest && e.target.closest('[data-g]'); if (!b) return; var act = b.getAttribute('data-g');
+    if (act === 'close') { this.remove(); return; } var row = b.closest('.row'); groupAct(act, row);
+  }
+  async function groupAct(act, row) {
+    try {
+      if (act === 'add') { var v = (document.getElementById('pb-new').value || '').trim(); if (!v) { say('Give the group a title', true); return; } var r = await api('POST', '/api/protocol-groups', { name: v }); say(r.created ? 'Group \u201C' + r.name + '\u201D added' : '\u201C' + r.name + '\u201D already exists'); }
+      else {
+        var inp = row.querySelector('input'), old = inp.getAttribute('data-old'), g = BK.groups.filter(function (x) { return x.name === old; })[0] || { count: 0, one_offs: 0 };
+        if (act === 'rename') {
+          var nw = (inp.value || '').trim(); if (!nw || nw === old) { say('Type the new title first'); return; }
+          try { var rr = await api('PUT', '/api/protocol-groups/rename', { old: old, new: nw }); say('Renamed to \u201C' + rr.new + '\u201D (' + rr.moved + ' protocol' + (rr.moved === 1 ? '' : 's') + ')'); }
+          catch (er) { if (/already a group/i.test(errText(er))) { if (!confirm('There is already a group with that title. Merge \u201C' + old + '\u201D into it?')) return; var m = await api('PUT', '/api/protocol-groups/rename', { old: old, new: nw, merge: true }); say('Merged into \u201C' + m.new + '\u201D'); } else throw er; }
+        } else if (act === 'del') {
+          if (!confirm('Delete the group \u201C' + old + '\u201D?\n\nNo protocol is deleted: its ' + g.count + ' protocol' + (g.count === 1 ? '' : 's') + (g.one_offs ? ' (and ' + g.one_offs + ' one-off write-up' + (g.one_offs === 1 ? '' : 's') + ')' : '') + ' move to Unsorted.')) return;
+          var d = await api('DELETE', '/api/protocol-groups?name=' + encodeURIComponent(old)); say('Group deleted: ' + d.to_unsorted + ' protocol' + (d.to_unsorted === 1 ? '' : 's') + ' moved to Unsorted, none deleted');
+        }
+      }
+    } catch (err) { say('Could not do that: ' + errText(err), true); return; }
+    await reload(); drawGroups();
+  }
+  window._pbSelectMode = function (on) { BK.on = !!on; if (!BK.on) BK.sel = {}; decorate(); };
+  schedule();
+})();
+/* END (protocol-bulk) */
+
+/* BEGIN (protocol-next) */
+(function () {
+  if (typeof api !== 'function' || typeof window._poFilter !== 'function') { if (window.console) console.warn('protocol-next: not installed, the protocol library was not found'); return; }
+  /* Next protocol, by hand (protocol-next). On a protocol's Organise box: "Then offer" and a list of the protocols to suggest when a run of THIS protocol is saved (stored as protocols.next_ids by
+     features/protocol_bulk). The finish prompt (next-protocol, in Workflow) shows them with the reason "you set this"; you still decide each time. */
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function ids(p) { try { var a = JSON.parse(p.next_ids || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; } }
+  function byId(id) { return (S.protocols || []).filter(function (x) { return x.id === id; })[0]; }
+  (function css() { if (document.getElementById('pn-css')) return; var st = document.createElement('style'); st.id = 'pn-css'; st.textContent = '.pn-row{flex-wrap:wrap;gap:6px;align-items:center}.pn-chip{display:inline-flex;gap:5px;align-items:center;background:#eef5ee;border:1px solid #b9d3bb;color:#3d6b4f;border-radius:12px;padding:1px 4px 1px 9px;font-size:12px}.pn-chip a{cursor:pointer;color:#c0392b;padding:0 4px;text-decoration:none}.pn-row select{max-width:260px;font-size:12px}.pn-hint{font-size:11px;color:#8a7f72;flex-basis:100%}'; document.head.appendChild(st); })();
+  function rowHtml(p) {
+    var cur = ids(p), chips = cur.map(function (i) { var q = byId(i); return q ? '<span class="pn-chip">' + E(q.title) + '<a data-rm="' + i + '" title="Stop offering this">\u2715</a></span>' : ''; }).join('');
+    var opts = (S.protocols || []).filter(function (q) { return q.id !== p.id && cur.indexOf(q.id) < 0; }).sort(function (a, b) { return String(a.title).localeCompare(String(b.title)); }).map(function (q) { return '<option value="' + q.id + '">' + E(q.title) + '</option>'; }).join('');
+    return '<label>Then offer</label>' + (chips || '<span style="color:#a39a8c;font-size:12px">nothing</span>') + '<select class="pn-add" aria-label="Offer a next protocol"><option value="">+ add a next protocol\u2026</option>' + opts + '</select><span class="pn-hint">When a run of this protocol is saved you are asked whether to start these (and any the last step points at). Nothing starts by itself.</span>';
+  }
+  async function save(p, list) {
+    try { var r = await api('PUT', '/api/protocols/' + p.id + '/next', { ids: list }); p.next_ids = JSON.stringify(r.next_ids); if (typeof toast === 'function') toast(r.next_ids.length ? 'Saved: ' + r.next_ids.length + ' next protocol' + (r.next_ids.length === 1 ? '' : 's') : 'No next protocol is offered now'); }
+    catch (e) { if (typeof toast === 'function') toast('Could not save: ' + (e.message || e), true); }
+  }
+  function decorate() {
+    Array.prototype.forEach.call(document.querySelectorAll('details.po-box[id^="po-box-"]'), function (box) {
+      var id = parseInt(box.id.replace('po-box-', ''), 10), p = byId(id), body = box.querySelector('.po-body'); if (!p || !body) return;
+      var row = body.querySelector('.pn-row'); if (!row) { row = document.createElement('div'); row.className = 'po-row pn-row'; body.insertBefore(row, body.lastElementChild); }
+      var h = rowHtml(p); if (row.getAttribute('data-h') !== h) { row.setAttribute('data-h', h); row.innerHTML = h; }
+    });
+  }
+  document.addEventListener('change', function (e) { var s = e.target.closest && e.target.closest('.pn-add'); if (!s || !s.value) return; var row = s.closest('.pn-row'), box = s.closest('details.po-box'), p = byId(parseInt(box.id.replace('po-box-', ''), 10)); if (!p) return; var l = ids(p); l.push(parseInt(s.value, 10)); save(p, l).then(decorate); });
+  document.addEventListener('click', function (e) { var a = e.target.closest && e.target.closest('.pn-chip a[data-rm]'); if (!a) return; var box = a.closest('details.po-box'), p = byId(parseInt(box.id.replace('po-box-', ''), 10)); if (!p) return; e.preventDefault(); save(p, ids(p).filter(function (x) { return x !== parseInt(a.getAttribute('data-rm'), 10); })).then(decorate); });
+  var T = null; new MutationObserver(function () { clearTimeout(T); T = setTimeout(function () { try { decorate(); } catch (e) { if (window.console) console.warn('protocol-next:', e && e.message ? e.message : e); } }, 40); }).observe(document.getElementById('content') || document.body, { childList: true, subtree: true });
+})();
+/* END (protocol-next) */

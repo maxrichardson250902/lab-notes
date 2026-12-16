@@ -199,7 +199,7 @@ def _parse_metadata_block(block: str) -> Optional[str]:
         fid = f.get("id"); label = f.get("label"); ftype = f.get("type", "text")
         if not isinstance(fid, str) or not fid.strip(): continue
         if not isinstance(label, str) or not label.strip(): continue
-        if ftype not in ("text", "number", "table", "dna"): continue
+        if ftype not in ("text", "number", "table", "dna", "group"): continue
         clean = {"id": fid.strip(), "label": label.strip(), "type": ftype}
         if "default" in f and f["default"] not in (None, ""):
             clean["default"] = f["default"]
@@ -220,6 +220,27 @@ def _parse_metadata_block(block: str) -> Optional[str]:
                 clean_cols.append({"id": cid.strip(), "label": clabel.strip(), "type": ctype})
             if not clean_cols: continue
             clean["columns"] = clean_cols
+        if ftype == "group":
+            # a repeating set of text / number / dna sub-fields (each repeat is one small form)
+            subs = []
+            for sf in (f.get("fields") if isinstance(f.get("fields"), list) else []):
+                if not isinstance(sf, dict): continue
+                sid = sf.get("id"); sl = sf.get("label"); st = sf.get("type", "text")
+                if not isinstance(sid, str) or not sid.strip(): continue
+                if not isinstance(sl, str) or not sl.strip(): continue
+                if st not in ("text", "number", "dna"): st = "text"
+                cs = {"id": sid.strip(), "label": sl.strip(), "type": st}
+                if "default" in sf and sf["default"] not in (None, "") and st != "dna":
+                    cs["default"] = sf["default"]
+                if st == "dna":
+                    _ok2 = ("primer", "plasmid", "gblock", "part", "kitpart")
+                    _dt2 = [x for x in sf.get("dna_types") if x in _ok2] if isinstance(sf.get("dna_types"), list) else []
+                    cs["dna_types"] = _dt2 or list(_ok2)
+                subs.append(cs)
+            if not subs: continue
+            clean["fields"] = subs
+            if isinstance(f.get("item_label"), str) and f["item_label"].strip():
+                clean["item_label"] = f["item_label"].strip()[:40]
         clean_fields.append(clean)
     if not clean_fields:
         return None
@@ -926,6 +947,8 @@ def clone_protocol(protocol_id: int):
             "INSERT INTO protocols (title,source_type,url,source_text,steps,recipe,notes,tags,auto_complete,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (p["title"] + " (copy)", p["source_type"], p["url"], p["source_text"],
              p["steps"], p["recipe"], "", p["tags"], p.get("auto_complete", "manual"), now, now))
+        # the metadata form and the pre-flight checks are part of the protocol: the copy keeps them (it used to drop both)
+        conn.execute("UPDATE protocols SET metadata_schema=?, warnings=? WHERE id=?", (p.get("metadata_schema"), p.get("warnings") or "[]", cur.lastrowid))
         conn.commit()
         return dict(conn.execute("SELECT * FROM protocols WHERE id=?", (cur.lastrowid,)).fetchone())
 
@@ -1233,7 +1256,7 @@ def _build_protocol_pdf(protocol: dict, include_metadata: bool = False) -> bytes
                 default = str(f.get("default", "") or "")
                 scalar_rows.append([
                     Paragraph("<b>" + esc(f.get("label") or f.get("id")) + "</b>", styles["body"]),
-                    Paragraph(esc(f.get("type") or "text") + (f" · default: {esc(default)}" if default else ""), styles["body"]),
+                    Paragraph(esc(f.get("type") or "text") + (f" · default: {esc(default)}" if default else "") + ((" · repeats: " + esc(", ".join(str(s.get("label") or s.get("id")) for s in (f.get("fields") or [])))) if f.get("type") == "group" else ""), styles["body"]),
                 ])
         if scalar_rows:
             t = Table(scalar_rows, colWidths=[doc.width * 0.4, doc.width * 0.6])

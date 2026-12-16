@@ -33,9 +33,7 @@
     <div class="nav-item" id="nav-protocols" onclick="setView('protocols')">
       <span>&#128196;</span><span>Protocols</span><span class="count" id="cnt-protocols">0</span>
     </div>
-    <div class="nav-item" id="nav-summaries" onclick="setView('summaries')">
-      <span>&#128202;</span><span>Summaries</span>
-    </div>
+    <!-- Summaries: removed, the Notebook page and the Workflow notes replace it -->
     <div class="nav-item" id="nav-pipeline" onclick="setView('pipeline')">
       <span>&#128200;</span><span>Pipeline</span>
     </div>
@@ -43,7 +41,7 @@
       <span>&#128736;</span><span>DNA manager</span><span class="count" id="cnt-project-flow">0</span>
     </div>
     <div class="nav-item" id="nav-scratch" onclick="setView('scratch')">
-      <span>&#9999;</span><span>Scratch Pad</span><span class="count" id="cnt-scratch">0</span>
+      <span>&#9654;</span><span>Protocol runs</span>
     </div>
     <div class="nav-item" id="nav-reminders" onclick="setView('reminders')">
       <span>&#128276;</span><span>Reminders</span><span class="count" id="cnt-reminders">0</span>
@@ -56,9 +54,7 @@
     <div class="nav-item" id="nav-gel_annotation" onclick="setView('gel_annotation')">
       <span>&#128247;</span><span>Gel Annotation</span>
     </div>
-    <div class="nav-item" id="nav-timeline" onclick="setView('timeline')">
-      <span>&#128197;</span><span>Timeline</span>
-    </div>
+    <!-- Timeline: now a tab of the Notebook page -->
     <div class="nav-item" id="nav-cloning" onclick="setView('cloning')">
       <span>&#129516;</span><span>Cloning</span>
     </div>
@@ -104,9 +100,7 @@
     <button class="toggle-sb" onclick="toggleSidebar()">&#9776;</button>
     <div class="page-title" id="page-title">Notebook</div>
     <div class="header-right">
-      <button id="enrich-btn" title="Wake 3090 — fill entries, summarise, process scratch pad, update summaries" style="background:transparent;border:1px solid var(--border2);color:var(--muted);font-family:var(--mono);font-size:11px;padding:5px 12px;cursor:pointer;border-radius:4px;transition:all .15s;display:flex;align-items:center;gap:5px" onclick="triggerEnrichment()">
-        <span id="enrich-icon" style="display:inline-block">&#9881;</span><span id="enrich-label">Enrich</span>
-      </button>
+      <!-- Enrich button removed: it only fed the retired Scratch Pad inbox and Summaries (the code stays in features/enrichment) -->
       <button class="btn primary" id="add-btn" onclick="showAddForm()">+ New entry</button>
     </div>
   </header>

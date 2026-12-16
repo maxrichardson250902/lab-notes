@@ -93,6 +93,7 @@ async function boot() {
   if (S.settings.default_view && S.settings.default_view !== S.view) {
     S.view = S.settings.default_view;
   }
+  if (window.__EMBED_VIEW) S.view = window.__EMBED_VIEW;      // a popup frame (?embed=workflow) opens on its own page
   buildSidebarNav();
   if (isMobileLayout()) {   // overlay sidebar: start with the content showing
     S.sidebarOpen = false;
@@ -116,7 +117,7 @@ async function boot() {
   /* One-time daily check-in: prompt about any active runs from previous days.
      Wrapped in setTimeout(0) so the initial view renders first — otherwise the
      popup appears before the user has any UI context. */
-  setTimeout(checkStaleRuns, 0);
+  if (!window.__EMBED) setTimeout(checkStaleRuns, 0);      // the main window asks about stale runs, not each popup frame
 }
 
 
@@ -517,7 +518,7 @@ function setView(v) {
 
   const titles = {
     notebook: 'Notebook', protocols: 'Protocol Library', summaries: 'Project Summaries',
-    workflow: 'Daily Workflow', scratch: 'Scratch Pad', reminders: 'Reminders',
+    workflow: 'Daily Workflow', scratch: 'Protocol runs', reminders: 'Reminders',
     'import': 'Import from OneNote', timeline: 'Project Timelines',
     dilution: 'Dilution Calculator',
     DNAmanager: 'DNAmanager', settings: 'Settings',
@@ -966,3 +967,13 @@ window._openSearchResult = _openSearchResult;
   function start() { var c = document.getElementById('content'); if (!c || !window.MutationObserver) return; new MutationObserver(schedule).observe(c, { childList: true, subtree: true }); schedule(); }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
 })();
+
+/* BEGIN (nav-no-duplicates) */
+(function () {
+  if (typeof buildSidebarNav !== 'function') { if (window.console) console.warn('nav-no-duplicates: not installed, buildSidebarNav was not found'); return; }
+  /* buildSidebarNav() adds the nav items that features register (today: "Project settings") with `container.innerHTML +=` and never clears the container, and it runs more than once at startup,
+     so each of those items appeared twice in the sidebar. Clear the container first, so however often it runs there is one of each. */
+  var o = buildSidebarNav;
+  buildSidebarNav = function () { var c = document.getElementById('dynamic-nav'); if (c) c.innerHTML = ''; return o.apply(this, arguments); };
+})();
+/* END (nav-no-duplicates) */

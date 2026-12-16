@@ -95,9 +95,9 @@ async function renderSettings(el) {
     { value: 'notebook', label: 'Notebook' },
     { value: 'workflow', label: 'Daily Workflow' },
     { value: 'protocols', label: 'Protocol Library' },
-    { value: 'summaries', label: 'Project Summaries' },
+    /* summaries: now part of the Notebook page */
     { value: 'pipeline', label: 'Pipeline' },
-    { value: 'timeline', label: 'Project Timelines' },
+    /* timeline: now a tab of the Notebook page */
     { value: 'reminders', label: 'Reminders' },
     { value: 'cloning', label: 'Cloning Workbench' },
     { value: 'circuits', label: 'Circuits' },
@@ -106,7 +106,7 @@ async function renderSettings(el) {
     { value: 'sanger', label: 'Sanger' },
     { value: 'dilution', label: 'Dilution Calculator' },
     { value: 'tm_calc', label: 'Tm Calculator' },
-    { value: 'scratch', label: 'Scratch Pad' },
+    { value: 'scratch', label: 'Protocol runs' },
   ];
 
   var html = '<div style="max-width:680px">';
@@ -239,6 +239,9 @@ registerView('settings', renderSettings);
   var ACTIONS = [
     { id: 'search',   label: 'Search everything',                           where: 'Everywhere',                              ctx: 'global', def: 'Mod+K',           mod: true  },
     { id: 'primers',  label: 'Primer list (in the DNA manager: options bar)', where: 'Everywhere',                            ctx: 'global', def: 'Alt+P',           mod: true  },
+    { id: 'popwf',   label: 'Workflow popup',   where: 'Everywhere: the Workflow page in a movable popup',     ctx: 'global', def: 'Alt+W',           mod: true  },
+    { id: 'popcirc', label: 'Circuits popup',   where: 'Everywhere: the Circuit designer in a movable popup',  ctx: 'global', def: 'Alt+C',           mod: true  },
+    { id: 'poprun',  label: 'Protocols popup',  where: 'Everywhere: the Protocol library in a movable popup',  ctx: 'global', def: 'Alt+R',           mod: true  },
     { id: 'help',     label: 'Show the list of shortcuts',                  where: 'Everywhere, when you are not typing in a box', ctx: 'global', def: '?',        mod: false },
     { id: 'timechip', label: 'Insert a time chip',                          where: 'Workflow day page',                       ctx: 'wf',     def: 'Alt+Shift+T',     mod: true  },
     { id: 'tagblock', label: 'Tag the block (or selected blocks) with a project', where: 'Workflow day page',                 ctx: 'wf',     def: 'Mod+G',           mod: true  },
@@ -352,6 +355,12 @@ registerView('settings', renderSettings);
     persist();
   }
   function reset(id) { if (id) delete over[id]; else over = {}; persist(); }
+  /* a binding changed in another window of this app (a popup frame, another browser tab) is picked up here too, so a key you rebind works everywhere at once */
+  window.addEventListener('storage', function (e) {
+    if (e.key !== LS) return;
+    try { over = {}; var raw2 = JSON.parse(e.newValue || '{}') || {}; Object.keys(raw2).forEach(function (k) { if (byId[k] && typeof raw2[k] === 'string') over[k] = raw2[k]; }); } catch (err) { over = {}; }
+    try { window.dispatchEvent(new CustomEvent('lab-shortcuts')); } catch (err) { /* nothing listening */ }
+  });
 
   window._sc = { ACTIONS: ACTIONS, get: get, set: set, reset: reset, match: match, label: label, pretty: pretty, validate: validate, status: status, isCustom: function (id) { return Object.prototype.hasOwnProperty.call(over, id); } };
 
@@ -545,3 +554,149 @@ registerView('settings', renderSettings);
   }
 })();
 /* END (projects-retire) */
+
+/* BEGIN (quick-popups) */
+(function () {
+  /* Popups for Workflow, Circuits and Protocols (quick-popups). Like the Primers popup (Alt+P) these float over whatever page you are on, can be moved and resized, remember where you left them, and open from a
+     shortcut or an edge tab. Each one holds the REAL page (the whole Workflow page, the Circuit designer, the Protocol library) in a frame, so everything on those pages works in the popup. The frame is this same
+     app started in "embed" mode (/?embed=workflow): no sidebar, header, floating timer, edge tabs or daily check-in of its own, and it opens on the page it was asked for.
+     Shortcuts (Settings > Keyboard shortcuts, rebindable like the rest): Alt+W Workflow, Alt+C Circuits, Alt+R Protocols. They also work while you are typing INSIDE a popup (the frame passes them up), and Alt+P
+     from inside a popup opens the Primers popup in the main window. Esc closes the popup you last clicked in (when focus is not inside its frame).
+     The Workflow page saves what you write, and two copies editing one day would overwrite each other, so the Workflow popup is PAUSED while the main window is on the Workflow page (and Alt+W says so); it
+     comes back when you leave that page. The three edge tabs sit under the Primers tab; "Hide the tabs" in a popup's footer hides them (the shortcuts still work). Positions: localStorage lab_qp_geom. */
+  var qs = new URLSearchParams(location.search), EM = qs.get('embed');
+  var IDS = ['primers', 'popwf', 'popcirc', 'poprun'];
+  if (EM) {                                                           // ---- this page IS a popup's frame ----
+    window.__EMBED = true; window.__EMBED_VIEW = EM; document.documentElement.classList.add('embed');
+    var cs = document.createElement('style'); cs.id = 'qp-embed-css';
+    cs.textContent = 'html.embed #sidebar,html.embed #sidebar-peek-zone,html.embed header,html.embed #pf-tab,html.embed #pf-panel,html.embed #pf-help,html.embed #proto-timer-float,html.embed #cldw-root,html.embed #qp-root,html.embed #cl-hdr-zone,html.embed .toggle-sb{display:none!important}' +
+      'html.embed #layout{display:block!important}html.embed #main{margin:0!important;width:100%!important;max-width:none!important}html.embed #content{padding-top:10px}';
+    (document.head || document.documentElement).appendChild(cs);
+    window.addEventListener('keydown', function (e) {                // the popup shortcuts (and Alt+P) belong to the main window: pass them up
+      if (!window._sc) return;
+      for (var i = 0; i < IDS.length; i++) { if (_sc.match(e, IDS[i])) { e.preventDefault(); e.stopImmediatePropagation(); try { parent.postMessage({ lab: 'shortcut', id: IDS[i] }, location.origin); } catch (x) { /* no parent */ } return; } }
+    }, true);
+    return;
+  }
+  if (!window._sc || typeof window.setView !== 'function') { if (window.console) console.warn('quick-popups: not installed, the shortcut registry or setView is missing'); return; }
+
+  var POPS = [
+    { id: 'popwf', key: 'workflow', title: 'Workflow', color: '#b9770e', note: 'Today\u2019s notes, timers and runs' },
+    { id: 'popcirc', key: 'circuits', title: 'Circuits', color: '#7d3c98', note: 'The circuit designer' },
+    { id: 'poprun', key: 'protocols', title: 'Protocols', color: '#1f6f8b', note: 'The protocol library' }
+  ];
+  var LSG = 'lab_qp_geom', LST = 'lab_qp_tabs', P = {}, Z = 7010, hot = null, geom = {};
+  try { geom = JSON.parse(localStorage.getItem(LSG) || '{}') || {}; } catch (e) { geom = {}; }
+  function saveGeom() { try { localStorage.setItem(LSG, JSON.stringify(geom)); } catch (e) { /* not remembered */ } }
+  function tabsHidden() { try { return localStorage.getItem(LST) === '0'; } catch (e) { return false; } }
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function clamp(n, a, b) { return Math.max(a, Math.min(b, n)); }
+  function say(m) { if (typeof toast === 'function') toast(m); }
+  function keyText(p) { try { return _sc.pretty(_sc.get(p.id)); } catch (e) { return ''; } }
+  function phone() { return window.innerWidth <= 640; }
+
+  (function css() {
+    if (document.getElementById('qp-css')) return; var st = document.createElement('style'); st.id = 'qp-css';
+    st.textContent = '#qp-tabs{position:fixed;right:0;top:60%;z-index:6900;display:flex;flex-direction:column;gap:3px}.qp-tab{writing-mode:vertical-rl;padding:.62rem .28rem;font:600 .68rem var(--sans,sans-serif);letter-spacing:.1em;text-transform:uppercase;color:#fff;background:var(--c);border:none;border-radius:6px 0 0 6px;cursor:pointer;opacity:.85;box-shadow:-1px 1px 4px rgba(0,0,0,.18)}.qp-tab:hover,.qp-tab.on{opacity:1}.qp-tab.on{padding-right:.5rem;margin-left:-5px}' +
+      '.qp{position:fixed;z-index:7010;display:none;flex-direction:column;background:#fffdf9;border:1px solid var(--c);border-top:3px solid var(--c);border-radius:8px;box-shadow:0 12px 40px rgba(0,0,0,.32);overflow:hidden;box-sizing:border-box;min-width:320px;min-height:240px}.qp.open{display:flex}' +
+      '.qp-h{display:flex;align-items:center;gap:6px;padding:6px 8px 6px 12px;background:#f3efe8;background:color-mix(in srgb,var(--c) 12%,#fff);border-bottom:1px solid #e2ddd6;cursor:move;user-select:none;touch-action:none;flex:0 0 auto}.qp-t{font:700 .86rem var(--sans,sans-serif);color:var(--c)}.qp-k{font-size:.7rem;color:#8a7f72;flex:1}' +
+      '.qp-ib{border:none;background:none;cursor:pointer;color:#8a7f72;font-size:1rem;line-height:1;padding:2px 6px;border-radius:4px}.qp-ib:hover{background:rgba(0,0,0,.07);color:#4a4139}.qp-b{flex:1;position:relative;min-height:0;background:#fff}.qp-f{position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff}' +
+      '.qp-note{position:absolute;inset:0;display:none;align-items:center;justify-content:center;text-align:center;padding:24px;background:#faf8f4;color:#4a4139;font-size:.86rem;line-height:1.55}.qp-foot{flex:0 0 auto;padding:3px 10px;border-top:1px solid #e2ddd6;font-size:.66rem;color:#8a7f72;display:flex;gap:10px;align-items:center;flex-wrap:wrap}.qp-foot a{color:var(--c);cursor:pointer;text-decoration:underline}' +
+      '.qp-r{position:absolute;right:0;bottom:0;width:18px;height:18px;cursor:nwse-resize;touch-action:none;z-index:3;background:linear-gradient(135deg,transparent 52%,var(--c) 52%,var(--c) 60%,transparent 60%,transparent 74%,var(--c) 74%,var(--c) 82%,transparent 82%)}' +
+      '@media (max-width:640px){.qp{left:0!important;right:0!important;top:auto!important;bottom:0!important;width:auto!important;height:80vh!important;border-radius:12px 12px 0 0;min-width:0}.qp-r{display:none}.qp-h{cursor:default}.qp-ib{min-width:36px;min-height:34px}.qp-tab{padding:.5rem .22rem;font-size:.62rem}}';
+    document.head.appendChild(st);
+  })();
+
+  function drag(handle, move, end) {
+    handle.addEventListener('pointerdown', function (e) {
+      if (e.button !== undefined && e.button !== 0) return; if (e.target.closest && e.target.closest('button,a')) return;
+      e.preventDefault(); try { handle.setPointerCapture(e.pointerId); } catch (x) { /* mouse events still arrive */ }
+      var sx = e.clientX, sy = e.clientY, done = false, mv = function (ev) { if (ev.pointerType === 'mouse' && ev.buttons === 0) { up(); return; } move(ev.clientX - sx, ev.clientY - sy); }, up = function () {
+        if (done) return; done = true; try { handle.releasePointerCapture(e.pointerId); } catch (x) { /* nothing held */ }
+        ['pointermove', 'pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (n) { handle.removeEventListener(n, n === 'pointermove' ? mv : up); }); if (end) end();
+      };
+      handle.addEventListener('pointermove', mv); handle.addEventListener('pointerup', up); handle.addEventListener('pointercancel', up); handle.addEventListener('lostpointercapture', up);
+    });
+  }
+  function readGeom(p) { var r = p.el.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }; }
+  function applyGeom(p) {
+    var g = geom[p.pop.key], n = Object.keys(P).filter(function (k) { return P[k].open && k !== p.pop.key; }).length;
+    if (!g || !(g.w > 0)) g = { w: 560, h: 640, x: window.innerWidth - 560 - 70 - n * 34, y: 64 + n * 34 };
+    g.w = clamp(g.w, 320, Math.max(320, window.innerWidth - 16)); g.h = clamp(g.h, 240, Math.max(240, window.innerHeight - 16)); g.x = clamp(g.x, 0, Math.max(0, window.innerWidth - 140)); g.y = clamp(g.y, 0, Math.max(0, window.innerHeight - 80));
+    p.el.style.left = g.x + 'px'; p.el.style.top = g.y + 'px'; p.el.style.width = g.w + 'px'; p.el.style.height = g.h + 'px';
+  }
+  function raise(p) { Z++; if (Z > 7090) { Z = 7010; Object.keys(P).forEach(function (k) { P[k].el.style.zIndex = 7010; }); } p.el.style.zIndex = Z; }
+  function url(p) { return location.origin + '/?embed=' + encodeURIComponent(p.pop.key); }
+
+  function ensureRoot() {
+    var root = document.getElementById('qp-root'); if (root) return root;
+    root = document.createElement('div'); root.id = 'qp-root';
+    root.innerHTML = '<div id="qp-tabs" role="toolbar" aria-label="Popups">' + POPS.map(function (p) { return '<button type="button" class="qp-tab" id="qp-tab-' + p.key + '" data-k="' + p.key + '" style="--c:' + p.color + '" onclick="_qpToggle(\'' + p.key + '\')">' + p.title + '</button>'; }).join('') + '</div>' +
+      POPS.map(function (p) {
+        return '<section class="qp" id="qp-' + p.key + '" data-k="' + p.key + '" style="--c:' + p.color + '" role="dialog" aria-label="' + p.title + ' popup"><div class="qp-h" title="Drag to move"><span class="qp-t">' + p.title + '</span><span class="qp-k" id="qp-keys-' + p.key + '"></span>' +
+          '<button type="button" class="qp-ib" data-act="reload" title="Reload this popup" aria-label="Reload">\u21bb</button><button type="button" class="qp-ib" data-act="main" title="Open this page in the main window and close the popup" aria-label="Open in the main window">\u2197</button><button type="button" class="qp-ib" data-act="close" title="Close (Esc)" aria-label="Close">\u2715</button></div>' +
+          '<div class="qp-b"><iframe class="qp-f" title="' + p.title + '" loading="lazy"></iframe><div class="qp-note"></div></div>' +
+          '<div class="qp-foot"><span>' + p.note + '</span><a data-act="tabs">Hide the edge tabs</a></div><div class="qp-r" title="Drag to resize"></div></section>';
+      }).join('');
+    document.body.appendChild(root);
+    POPS.forEach(function (pop) {
+      var el = document.getElementById('qp-' + pop.key), p = P[pop.key] = { pop: pop, el: el, frame: el.querySelector('iframe'), note: el.querySelector('.qp-note'), open: false, paused: false, loaded: false };
+      var g0 = null; el.addEventListener('pointerdown', function () { hot = pop.key; raise(p); }, true);
+      drag(el.querySelector('.qp-h'), function (dx, dy) { if (!g0) { g0 = readGeom(p); p.frame.style.pointerEvents = 'none'; } el.style.left = clamp(g0.x + dx, 0, window.innerWidth - 140) + 'px'; el.style.top = clamp(g0.y + dy, 0, window.innerHeight - 60) + 'px'; }, function () { g0 = null; p.frame.style.pointerEvents = ''; geom[pop.key] = readGeom(p); saveGeom(); });
+      drag(el.querySelector('.qp-r'), function (dx, dy) { if (!g0) { g0 = readGeom(p); p.frame.style.pointerEvents = 'none'; } el.style.width = clamp(g0.w + dx, 320, window.innerWidth - g0.x - 4) + 'px'; el.style.height = clamp(g0.h + dy, 240, window.innerHeight - g0.y - 4) + 'px'; }, function () { g0 = null; p.frame.style.pointerEvents = ''; geom[pop.key] = readGeom(p); saveGeom(); });
+      el.querySelector('.qp-h').addEventListener('dblclick', function (e) { if (e.target.closest && e.target.closest('button')) return; delete geom[pop.key]; saveGeom(); applyGeom(p); });
+      el.addEventListener('click', function (e) {
+        var a = e.target.closest && e.target.closest('[data-act]'); if (!a) return; var act = a.getAttribute('data-act');
+        if (act === 'close') close(pop.key); else if (act === 'reload') { p.loaded = false; load(p); } else if (act === 'main') { close(pop.key); setView(pop.key); }
+        else if (act === 'tabs') { var hid = tabsHidden(); try { localStorage.setItem(LST, hid ? '1' : '0'); } catch (x) { /* this visit only */ } paintTabs(); say(hid ? 'The edge tabs are showing again.' : 'The edge tabs are hidden. ' + POPS.map(function (q) { return keyText(q); }).join(', ') + ' still open the popups.'); }
+      });
+    });
+    paintKeys(); return root;
+  }
+  function paintKeys() { POPS.forEach(function (p) { var k = document.getElementById('qp-keys-' + p.key), t = document.getElementById('qp-tab-' + p.key); if (k) k.textContent = keyText(p); if (t) t.title = p.title + ' popup (' + keyText(p) + ')'; }); }
+  function paintTabs() {
+    var t = document.getElementById('qp-tabs'); if (!t) return; var hide = tabsHidden(); t.style.display = hide ? 'none' : '';
+    POPS.forEach(function (p) { var b = document.getElementById('qp-tab-' + p.key); if (b && P[p.key]) b.classList.toggle('on', !!P[p.key].open); });
+    if (!hide) { var pf = document.getElementById('pf-tab'), top = 0.6 * window.innerHeight; if (pf && pf.offsetParent !== null) top = pf.getBoundingClientRect().bottom + 8; t.style.top = Math.min(top, Math.max(0, window.innerHeight - t.offsetHeight - 104)) + 'px'; }          // clear of the Timer pill at the bottom right
+    Array.prototype.forEach.call(document.querySelectorAll('.qp-foot a[data-act="tabs"]'), function (a) { a.textContent = hide ? 'Show the edge tabs' : 'Hide the edge tabs'; });
+  }
+  function load(p) {
+    if (p.loaded && !p.paused) return; if (p.paused) return; p.loaded = true; p.frame.src = url(p);
+    p.frame.addEventListener('load', function () { try { if (p.open && !p.paused) p.frame.contentWindow.focus(); } catch (e) { /* cross-origin never happens here */ } }, { once: true });
+  }
+  function conflict(p) { return p.pop.key === 'workflow' && typeof S !== 'undefined' && S.view === 'workflow'; }
+  function syncPause() {                                                // the Workflow page must not be edited in two places at once
+    var p = P.workflow; if (!p) return; var c = conflict(p);
+    if (c && !p.paused) { p.paused = true; p.loaded = false; p.frame.src = 'about:blank'; p.note.style.display = 'flex'; p.note.innerHTML = '<div><b>The Workflow page is open in the main window.</b><br>This popup is paused so the two cannot overwrite each other\u2019s notes. It comes back when you leave that page.</div>'; }
+    else if (!c && p.paused) { p.paused = false; p.note.style.display = 'none'; if (p.open) load(p); }
+  }
+  function open(k) {
+    ensureRoot(); var p = P[k]; if (!p) return;
+    if (conflict(p)) { say('You are on the Workflow page already: it is right here.'); return; }
+    if (p.paused) syncPause();
+    if (!p.open) { p.open = true; applyGeom(p); p.el.classList.add('open'); }
+    raise(p); hot = k; if (!p.loaded && !p.paused) load(p); else { try { if (!p.paused) p.frame.contentWindow.focus(); } catch (e) { /* not focusable yet */ } }
+    paintTabs();
+  }
+  function close(k) { var p = P[k]; if (!p || !p.open) return; p.open = false; p.el.classList.remove('open'); if (hot === k) hot = null; paintTabs(); }
+  function toggle(k) { ensureRoot(); var p = P[k]; if (p && p.open) close(k); else open(k); }
+  window._qpToggle = toggle; window._qpOpen = open; window._qpClose = close;
+
+  window.addEventListener('keydown', function (e) {                    // the shortcuts (registry: Settings > Keyboard shortcuts)
+    if (e.defaultPrevented) return;
+    for (var i = 0; i < POPS.length; i++) if (_sc.match(e, POPS[i].id)) { e.preventDefault(); e.stopPropagation(); toggle(POPS[i].key); return; }
+    if (e.key === 'Escape' && hot && P[hot] && P[hot].open && !e.altKey && !e.ctrlKey && !e.metaKey && !document.querySelector('.prv-overlay, #al-ov, .modal-overlay')) { var h = hot; close(h); }
+  }, true);
+  window.addEventListener('message', function (e) {                    // a popup's frame passing a shortcut up
+    if (e.origin !== location.origin || !e.data || e.data.lab !== 'shortcut') return;
+    if (e.data.id === 'primers') { if (typeof window._pfToggle === 'function') window._pfToggle(); return; }
+    POPS.forEach(function (p) { if (p.id === e.data.id) toggle(p.key); });
+  });
+  var oSet = window.setView;
+  window.setView = function () { var r = oSet.apply(this, arguments); try { syncPause(); } catch (e) { /* the popup works without it */ } return r; };
+  window.addEventListener('lab-shortcuts', paintKeys);
+  window.addEventListener('resize', function () { Object.keys(P).forEach(function (k) { if (P[k].open && !phone()) applyGeom(P[k]); }); paintTabs(); });
+  var boot = function () { ensureRoot(); paintTabs(); setInterval(function () { try { syncPause(); paintTabs(); } catch (e) { /* later */ } }, 900); };
+  if (document.body) boot(); else document.addEventListener('DOMContentLoaded', boot);
+})();
+/* END (quick-popups) */

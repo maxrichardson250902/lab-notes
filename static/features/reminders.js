@@ -702,3 +702,173 @@ function _remDoBrowserNotify(items) {
   s.textContent = css;
   document.head.appendChild(s);
 })();
+
+/* BEGIN (reminder-series) */
+(function () {
+  var need = ['renderReminders', 'renderReminderList', 'submitReminder', 'toggleReminder', 'deleteReminder', '_remSetQuick', '_remComputeDates', '_remIso', 'showEditReminderModal', 'filterReminderGroup', 'toggleShowDone', 'load', 'registerView'];
+  var missing = need.filter(function (n) { try { return typeof eval(n) !== 'function'; } catch (e) { return true; } });
+  if (missing.length) { if (window.console) console.warn('reminder-series: not installed, missing ' + missing.join(', ')); return; }
+  /* Reminders (reminder-series). Two problems:
+     1. THE PAGE DID NOT REDRAW. Adding, ticking, deleting, editing, filtering and "show done" all ended with load(), which since an earlier change only refreshes the sidebar numbers and never redraws the page you
+        are on, so a ticked reminder stayed as it was and a new one did not appear until you left and came back. Those actions now ask for a redraw (the page keeps its scroll position and anything half typed).
+     2. "EVERY DAY THIS WEEK" POSTED SEVEN REMINDERS (one per day, and "this week" even included days already gone): the first went overdue, then the second, and they stacked up. It is now ONE reminder that
+        repeats: first day, last day. While today is inside the range it reads "Today, day 3 of 7" (never overdue); after the last day it is overdue, once; until you tick it, it stays on the list; and ticking it
+        finishes every day that is left. A "Repeat daily until" date next to the date box does the same for any range (also in the edit box). For the stacks you already have, a bar offers to merge identical daily
+        copies into one repeating reminder (a preview first; nothing is changed until you say so).
+     Server side: features/reminder_series (repeat_until on the reminders table, POST /api/reminders/series, PUT /api/reminders/{id}/repeat, GET / POST /api/reminders/merge-repeats). */
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function today() { return _remIso(new Date()); }
+  function dayDiff(a, b) { return Math.round((new Date(b + 'T00:00:00') - new Date(a + 'T00:00:00')) / 86400000); }
+  function nice(iso) { var d = new Date(iso + 'T00:00:00'); return isNaN(d.getTime()) ? iso : d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }); }
+  function isSeries(r) { return !!(r && r.repeat_until && r.due_date && r.repeat_until > r.due_date); }
+  var CACHE = {};
+  window._remWant = 0;
+
+  /* ---- one row for a repeating reminder ---- */
+  function seriesLabel(r, t) {
+    var total = dayDiff(r.due_date, r.repeat_until) + 1;
+    if (t < r.due_date) return { cls: 'future', text: 'Starts ' + nice(r.due_date) + ' \u00b7 every day until ' + nice(r.repeat_until) + ' (' + total + ' days)' };
+    if (t <= r.repeat_until) return { cls: 'today', text: 'Today \u00b7 day ' + (dayDiff(r.due_date, t) + 1) + ' of ' + total + ' \u00b7 every day until ' + nice(r.repeat_until) };
+    return { cls: 'overdue', text: 'Overdue \u00b7 it was every day ' + nice(r.due_date) + ' to ' + nice(r.repeat_until) + ' (' + total + ' days)' };
+  }
+  window.renderReminderList = renderReminderList = function (items, t) {
+    return items.map(function (r) {
+      CACHE[r.id] = r;
+      var due = r.due_date, dueClass = 'future', dueText = '', ser = isSeries(r);
+      if (ser) { var L = seriesLabel(r, t); dueClass = L.cls; dueText = L.text; }
+      else if (due) { if (due < t) { dueClass = 'overdue'; dueText = 'Overdue: ' + due; } else if (due === t) { dueClass = 'today'; dueText = 'Due today'; } else { dueClass = 'future'; dueText = 'Due: ' + due; } }
+      var isBlocked = r.blocked && !r.done, isPipeline = !!r.pipeline_step_id, badges = '';
+      if (r.group_name) badges += '<span style="font-size:10px;background:var(--surface2);color:var(--accent);padding:1px 6px;border-radius:3px;margin-left:6px;font-family:var(--sans)">' + E(r.group_name) + '</span>';
+      if (ser) badges += '<span class="rem-rep" title="One reminder that repeats every day. Tick it when it is done: the days still to come are checked off too." style="font-size:10px;background:#e6efe6;color:#3d6b4f;padding:1px 6px;border-radius:3px;margin-left:4px">\u21bb daily</span>';
+      if (isPipeline) badges += '<span style="font-size:10px;background:#e8e2d8;color:#8a7f72;padding:1px 6px;border-radius:3px;margin-left:4px" title="Linked to pipeline step">&#9741;</span>';
+      var blockedHtml = '';
+      if (isBlocked && r.blocked_by && r.blocked_by.length > 0) blockedHtml = '<div style="font-size:10px;color:#c0796a;font-family:var(--mono);margin-top:2px">&#9208; waiting on: ' + r.blocked_by.map(function (b) { return E(b); }).join(', ') + '</div>';
+      var chk = ser && !r.done ? ' title="Tick it when it is done: the days still to come are checked off too"' : '';
+      return '<div class="reminder-item' + (r.done ? ' done-reminder' : '') + '" data-rid="' + r.id + '" style="' + (isBlocked ? 'opacity:.55;' : '') + '">' +
+        '<div class="reminder-check"' + chk + ' onclick="toggleReminder(' + r.id + ',' + r.done + ',' + (isBlocked ? 'true' : 'false') + ')">' + (r.done ? '&#10003;' : (isBlocked ? '&#9208;' : '')) + '</div>' +
+        '<div style="flex:1"><div class="reminder-text">' + E(r.text) + badges + '</div>' + (dueText ? '<div class="reminder-due ' + dueClass + '">' + E(dueText) + '</div>' : '') + blockedHtml +
+        (r.source && r.source !== 'manual' && r.source !== 'pipeline' ? '<div style="font-size:11px;color:var(--dim);font-family:var(--mono);margin-top:2px">from: ' + E(r.source) + '</div>' : '') + '</div>' +
+        '<button class="btn" style="padding:2px 8px;font-size:12px" onclick="openReminderRefs(' + r.id + ',this)" title="References">&#128206;</button>' +
+        '<button class="btn" style="padding:2px 8px;font-size:12px" onclick="editReminderPrompt(' + r.id + ')" title="Edit">&#9998;</button>' +
+        '<button class="btn" style="color:var(--red);padding:2px 8px" onclick="deleteReminder(' + r.id + ')">&#215;</button></div>';
+    }).join('');
+  };
+
+  /* ---- the composer: a date range makes ONE reminder ---- */
+  function range() {                                                  // -> [start, end] for what the composer is set to, or null
+    var mode = _remBulkMode, dates = _remComputeDates(mode), t = today(), u = (document.getElementById('rem-until') || {}).value || '';
+    if (mode === 'this_week' || mode === 'next_week') dates = dates.filter(function (d) { return d >= t; });        // the days already gone are not part of it
+    if (dates.length > 1) return [dates[0], dates[dates.length - 1]];
+    if (dates.length === 1 && u && u > dates[0]) return [dates[0], u];
+    return null;
+  }
+  function hint() {
+    var h = document.getElementById('rem-bulk-hint'); if (!h) return; var r = range();
+    if (r) h.innerHTML = '<b>One</b> reminder that repeats every day from ' + E(nice(r[0])) + ' to ' + E(nice(r[1])) + ' (' + (dayDiff(r[0], r[1]) + 1) + ' days). It stays on your list until you tick it, and ticking it finishes the days still to come.';
+  }
+  var oQuick = _remSetQuick;
+  window._remSetQuick = _remSetQuick = function () { oQuick.apply(this, arguments); try { hint(); } catch (e) { /* the original hint stays */ } };
+  window.submitReminder = submitReminder = async function () {
+    var textEl = document.getElementById('rem-text'), text = textEl ? textEl.value.trim() : '', gEl = document.getElementById('rem-group'), group = (gEl && gEl.value.trim()) || null;
+    if (!text) { toast('Add some text', true); return; }
+    var r = range(), dates = _remComputeDates(_remBulkMode); if (_remBulkMode === 'this_week' || _remBulkMode === 'next_week') dates = dates.filter(function (d) { return d >= today(); });
+    var single = dates.length ? dates[0] : null;                        // a week with one day left (it is Sunday) is just that day
+    try {
+      if (r) { var n = dayDiff(r[0], r[1]) + 1; await api('POST', '/api/reminders/series', { text: text, start: r[0], until: r[1], group_name: group }); toast('One reminder that repeats every day for ' + n + ' days (' + nice(r[0]) + ' to ' + nice(r[1]) + ')'); }
+      else { await api('POST', '/api/reminders', { text: text, due_date: single, source: 'manual', group_name: group }); toast('Reminder added'); }
+    } catch (e) { toast('Add failed: ' + (e.message || e), true); return; }
+    if (textEl) { textEl.value = ''; } var u = document.getElementById('rem-until'); if (u) u.value = '';
+    window._remWant = Date.now(); await load();
+  };
+
+  /* ---- the page redraws after what you did ---- */
+  async function refresh() {
+    var el = document.getElementById('content'); if (!el || S.view !== 'reminders') return;
+    var snap = {}, ids = ['rem-text', 'rem-group', 'rem-date', 'rem-until']; ids.forEach(function (i) { var e = document.getElementById(i); if (e) snap[i] = e.value; });
+    var ae = document.activeElement, inText = !!(ae && ae.id === 'rem-text'), ss = inText ? ae.selectionStart : 0, se = inText ? ae.selectionEnd : 0, docTop = (document.scrollingElement || document.documentElement).scrollTop, elTop = el.scrollTop;
+    await renderReminders(el);
+    ids.forEach(function (i) { var e = document.getElementById(i); if (e && snap[i] !== undefined && snap[i] !== '') e.value = snap[i]; });
+    try { _remSetQuick(_remBulkMode); } catch (e) { /* the hint is cosmetic */ }
+    (document.scrollingElement || document.documentElement).scrollTop = docTop; el.scrollTop = elTop;
+    setTimeout(function () {                                            // renderReminders puts the cursor in the text box; only keep that if it was there
+      var t = document.getElementById('rem-text'); if (!t) return;
+      if (inText) { t.focus(); try { t.setSelectionRange(ss, se); } catch (e) { /* no selection to restore */ } } else if (document.activeElement === t) t.blur();
+    }, 20);
+  }
+  window._remRefresh = refresh;
+  var oLoad = load;
+  window.load = load = async function () {
+    var r = await oLoad.apply(this, arguments);
+    try { if (window._remWant && Date.now() - window._remWant < 20000 && S.view === 'reminders') { window._remWant = 0; await refresh(); } } catch (e) { /* the sidebar numbers were refreshed anyway */ }
+    return r;
+  };
+  ['toggleReminder', 'deleteReminder', 'filterReminderGroup', 'toggleShowDone'].forEach(function (n) {
+    var o = window[n]; if (typeof o !== 'function') return; var w = function () { window._remWant = Date.now(); return o.apply(this, arguments); }; window[n] = w; try { eval(n + ' = w'); } catch (e) { /* the window copy is the one the page calls */ }
+  });
+  if (typeof _remindersNotifyToggle === 'function') {                // the tick box in the scheduled "reminders due" pop-up saved silently: the page behind it and the sidebar count never changed
+    var oNT = _remindersNotifyToggle;
+    window._remindersNotifyToggle = _remindersNotifyToggle = async function () { var r = await oNT.apply(this, arguments); window._remWant = Date.now(); try { await load(); } catch (e) { /* the tick itself is saved */ } return r; };
+  }
+  var oToggle = toggleReminder;
+  window.toggleReminder = toggleReminder = async function (id, done, blocked) {
+    var r = CACHE[id], ser = isSeries(r) && !done && !blocked, t = today(), left = !ser ? 0 : (t < r.due_date ? dayDiff(r.due_date, r.repeat_until) + 1 : (t > r.repeat_until ? 0 : dayDiff(t, r.repeat_until)));      // the days after today (all of them if it has not started)
+    var out = await oToggle.apply(this, arguments);
+    if (ser && left > 0) toast('Done: the ' + left + ' day' + (left === 1 ? '' : 's') + ' still to come ' + (left === 1 ? 'is' : 'are') + ' checked off too');
+    return out;
+  };
+
+  /* ---- the page: the "until" box, and the merge bar for stacks that already exist ---- */
+  async function decorate(el) {
+    var d = document.getElementById('rem-date');
+    if (d && !document.getElementById('rem-until')) {
+      d.insertAdjacentHTML('afterend', '<label style="font-size:11px;color:var(--dim);margin-left:10px" for="rem-until">repeat daily until</label><input type="date" id="rem-until" title="Leave empty for a single day; pick a last day to make ONE reminder that repeats every day until then" oninput="_remSetQuick(_remBulkMode)" onchange="_remSetQuick(_remBulkMode)" style="margin-left:6px;background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:5px 8px;border-radius:4px;font-size:12px">');
+      try { hint(); } catch (e) { /* cosmetic */ }
+    }
+    var old = document.getElementById('rem-merge'); if (old) old.remove();
+    var data; try { data = await api('GET', '/api/reminders/merge-repeats'); } catch (e) { return; }
+    var sets = (data && data.sets) || []; if (!sets.length || !document.querySelector('.rem-composer')) return;
+    var copies = sets.reduce(function (n, s) { return n + s.days; }, 0), bar = document.createElement('div'); bar.id = 'rem-merge';
+    bar.style.cssText = 'background:#fdf5e6;border:1px solid #e8c27a;border-radius:6px;padding:9px 12px;margin-bottom:14px;font-size:12.5px;color:#6b5a2a;display:flex;gap:10px;align-items:center;flex-wrap:wrap';
+    bar.innerHTML = '<span style="flex:1 1 260px"><b>' + copies + ' reminders are daily copies of ' + sets.length + ' thing' + (sets.length === 1 ? '' : 's') + '</b> (for example \u201c' + E(sets[0].text) + '\u201d \u00d7 ' + sets[0].days + '). They can be one repeating reminder each.</span><button class="btn primary" id="rem-merge-go" style="padding:5px 12px;font-size:12px">Merge them\u2026</button>';
+    var comp = document.querySelector('.rem-composer'); comp.parentNode.insertBefore(bar, comp.nextSibling);
+    document.getElementById('rem-merge-go').onclick = function () {
+      var lines = sets.map(function (s) { return '\u2022 ' + s.text + (s.group_name ? ' [' + s.group_name + ']' : '') + ': ' + s.days + ' days, ' + s.start + ' to ' + s.until; }).join('\n');
+      if (!confirm('Fold each set into ONE repeating reminder (the others are deleted)?\n\n' + lines)) return;
+      api('POST', '/api/reminders/merge-repeats', {}).then(function (r) { toast('Merged ' + r.merged + ' set' + (r.merged === 1 ? '' : 's') + ' (' + r.removed + ' extra copies removed)'); window._remWant = Date.now(); return load(); }).catch(function (e) { toast('Merge failed: ' + (e.message || e), true); });
+    };
+  }
+  var oRender = renderReminders;
+  window.renderReminders = renderReminders = async function (el) { var r = await oRender.apply(this, arguments); try { await decorate(el); } catch (e) { /* the page works without it */ } return r; };
+  registerView('reminders', renderReminders);                           // the view table holds the function itself
+
+  /* ---- the scheduled "reminders due" pop-up sorts by the start date, so a repeating reminder in the middle of its range would be listed as overdue: tell it today is its day ---- */
+  if (typeof _remShowNotifyModal === 'function') {
+    var oNotify = _remShowNotifyModal;
+    window._remShowNotifyModal = _remShowNotifyModal = function (items) {
+      var t = today();
+      items = (items || []).map(function (r) {
+        if (!isSeries(r) || r.due_date >= t || r.repeat_until < t) return r;
+        var c = {}; for (var k in r) c[k] = r[k]; c.due_date = t; c.text = r.text + ' (day ' + (dayDiff(r.due_date, t) + 1) + ' of ' + (dayDiff(r.due_date, r.repeat_until) + 1) + ')'; return c;
+      });
+      return oNotify.call(this, items);
+    };
+  }
+
+  /* ---- the edit box: the repeat end date ---- */
+  var oEdit = showEditReminderModal;
+  window.showEditReminderModal = showEditReminderModal = function (r) {
+    oEdit.apply(this, arguments);
+    try {
+      var dateEl = document.getElementById('edit-rem-date'), box = dateEl && dateEl.closest('.field'); if (!box) return;
+      var f = document.createElement('div'); f.className = 'field';
+      f.innerHTML = '<label>Repeat daily until</label><input type="date" id="edit-rem-until" value="' + E(r.repeat_until || '') + '" title="Empty = just the one day" style="background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:7px 8px;border-radius:4px;width:100%;box-sizing:border-box">';
+      box.insertAdjacentElement('afterend', f);
+      var save = document.getElementById('edit-rem-save');
+      if (save) save.addEventListener('click', function () {
+        var u = (document.getElementById('edit-rem-until') || {}).value || '', was = r.repeat_until || ''; window._remWant = Date.now(); if (u === was) return;
+        setTimeout(function () { api('PUT', '/api/reminders/' + r.id + '/repeat', { repeat_until: u || null }).then(function () { window._remWant = Date.now(); return load(); }).catch(function (e) { toast('Could not change the repeat: ' + (e.message || e), true); }); }, 700);     // after the edit box has saved the date itself
+      });
+    } catch (e) { /* the plain edit box works */ }
+  };
+})();
+/* END (reminder-series) */

@@ -911,6 +911,12 @@ async def align_ab1(
              rotation_offset, now),
         )
         conn.commit()
+        try:                                   # which listing the reference came from (so a result can update it): table, id, circular
+            conn.execute("UPDATE sanger_batches SET ref_table=?, ref_id=?, ref_circular=? WHERE batch_id=?",
+                         (ref_source if ref_source in ("plasmids", "gblocks", "kit_parts", "parts") else "", str(ref_id or ""), 1 if is_circular else 0, batch_id))
+            conn.commit()
+        except Exception:
+            pass
 
     results = []
     errors = []

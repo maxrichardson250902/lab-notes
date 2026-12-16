@@ -35,6 +35,7 @@ function _saveRun(run) {
 }
 
 async function _saveRunToDb(run) {
+  if (run && window.__removedRuns && window.__removedRuns[run.runId]) return;
   try {
     await api('PUT', '/api/active-runs/' + encodeURIComponent(run.runId), {
       steps_json:   JSON.stringify(run.steps),
@@ -78,6 +79,7 @@ async function _saveRunToDb(run) {
 }
 
 async function _removeRun(runId) {
+  (window.__removedRuns = window.__removedRuns || {})[runId] = 1;          // a save still waiting (800 ms after your last edit) must not bring the finished run back
   _removeLocal(runId);
   try { await api('DELETE', '/api/active-runs/' + encodeURIComponent(runId)); } catch(e) {}
 }
@@ -2073,7 +2075,7 @@ registerView('scratch', renderScratch);
   function schemaOf(rs) { return _spParseSchema(rs && rs.protocol && rs.protocol.metadata_schema); }
   function fieldsOf(rs) { var s = schemaOf(rs); return (s && s.fields) || []; }
   function dnaRole(f) {
-    if (!f || f.type === 'table' || f.type === 'number') return null;
+    if (!f || f.type === 'table' || f.type === 'number' || f.type === 'group') return null;
     var s = ((f.id || '') + ' ' + (f.label || '')).toLowerCase();
     if (/polymerase|buffer|enzyme|ladder|stain|strain|medium|media|antibiotic|cycles/.test(s)) return null;
     if (/primer|fwd|forward|\brev\b|_rev|reverse|oligo/.test(s)) return 'primer';
@@ -2182,6 +2184,33 @@ registerView('scratch', renderScratch);
     } });
   };
   window._spTmPoly = function (id) { var rs = runNow(); if (!rs) return; rs.metadata.__tm_poly = id; try { localStorage.setItem('sp_tm_poly', id); } catch (e) { /* only a convenience */ } _saveRun(rs); ensureTm(rs); };
+  /* Fill a run from a plan: the DNA a pipeline stage or plan item says it uses (ER1, 84, 85 ...) goes into the run's EMPTY DNA fields. A name is looked up in the DNA library (exactly, or a bare number as the one with that number: 84 -> MR84);
+     a primer goes to the next free primer field (forward, then reverse, then any other), a plasmid / gBlock / part to the next free template field, and any "DNA manager" field takes what its kinds allow. Nothing already typed is replaced; a name that is not in the library is left for you.
+     Returns how many fields it filled. */
+  function lookupAll(token) {
+    var t = String(token || '').trim().toLowerCase(); if (!t || !libReady()) return [];
+    var ex = _cl.sequences.filter(function (x) { return String(x.name).toLowerCase() === t; });
+    if (!ex.length && /^\d+$/.test(t)) { var re = new RegExp('^[a-z]*0*' + t + '$', 'i'); ex = _cl.sequences.filter(function (x) { return re.test(String(x.name)); }); }
+    return ex;
+  }
+  window._spPrefillUses = async function (names, rsArg) {
+    var rs = rsArg || runNow(); if (!rs || !names || !names.length) return 0;
+    if (!libReady() && typeof _clLoadSequences === 'function') { try { await _clLoadSequences(); } catch (e) { /* no library: nothing to fill from */ } }
+    if (!libReady()) return 0;
+    var fields = fieldsOf(rs), meta = rs.metadata || (rs.metadata = {}), m = dnaMap(rs), slots = primerSlots(rs), used = {}, n = 0, ALL = ['primer', 'plasmid', 'gblock', 'part', 'kitpart'];
+    var empty = function (f) { var v = meta[f.id]; return v == null || String(v).trim() === ''; };
+    var pr = []; if (slots.fwd) pr.push(slots.fwd); if (slots.rev) pr.push(slots.rev); fields.forEach(function (f) { if (dnaRole(f) === 'primer' && pr.indexOf(f) < 0) pr.push(f); });
+    var tp = fields.filter(function (f) { return dnaRole(f) === 'template'; }), ex = fields.filter(function (f) { return f.type === 'dna'; });
+    names.forEach(function (name) {
+      var hits = lookupAll(name); if (!hits.length) return; var placed = false;
+      function put(f, hit) { meta[f.id] = hit.name; m[f.id] = entryFrom(hit); used[f.id] = true; n++; placed = true; }
+      for (var i = 0; i < ex.length && !placed; i++) { var f = ex[i]; if (used[f.id] || !empty(f)) continue; var allowed = Array.isArray(f.dna_types) && f.dna_types.length ? f.dna_types : ALL; var h = hits.filter(function (x) { return allowed.indexOf(x.type) >= 0; })[0]; if (h) put(f, h); }
+      if (!placed) { var ph = hits.filter(function (x) { return x.type === 'primer'; })[0]; if (ph) for (var j = 0; j < pr.length && !placed; j++) if (!used[pr[j].id] && empty(pr[j])) put(pr[j], ph); }
+      if (!placed) { var th = hits.filter(function (x) { return TEMPLATE_TYPES.indexOf(x.type) >= 0; })[0]; if (th) for (var k = 0; k < tp.length && !placed; k++) if (!used[tp[k].id] && empty(tp[k])) put(tp[k], th); }
+    });
+    if (n) { _saveRun(rs); repaintPanel(rs); try { ensureTm(rs); } catch (e) { /* the temperature panel catches up on its own */ } }
+    return n;
+  };
   window._spTmUse = function () {
     var rs = runNow(), r = rs && tmResult(rs), af = rs && annealField(rs); if (!r || r.ta == null || !af) return;
     rs.metadata[af.id] = r.ta; _saveRun(rs); repaintPanel(rs); ensureTm(rs);
@@ -2312,8 +2341,8 @@ registerView('scratch', renderScratch);
     var cur = values[f.id], name = cur == null ? '' : String(cur).trim(), selKey = selectedKey(rs, f, types), orphan = (!selKey && name) ? name : '';
     var many = itemsFor(types).length > FILTER_OVER, id = E(f.id);
     return '<div class="sp-meta-field sp-dnaf" data-dnaf="' + id + '"><label>' + E(f.label || f.id) + '</label>' +
-      (many ? '<input type="text" placeholder="Type to narrow the list\u2026" aria-label="Filter the list" oninput="_spDnaFFilter(\'' + id + '\',this.value)">' : '') +
-      '<select id="sp-dnaf-sel-' + id + '" aria-label="' + E(f.label || f.id) + '" onchange="_spDnaFSel(\'' + id + '\',this.value)">' + optionsHtml(types, selKey, orphan, '') + '</select>' +
+      '<div class="sp-dnaf-row"><button type="button" class="sp-dnaf-btn" onclick="_spDnaFPick(\'' + id + '\')">Choose from your DNA lists\u2026</button></div>' +
+      '<select id="sp-dnaf-sel-' + id + '" style="display:none" aria-label="' + E(f.label || f.id) + '" onchange="_spDnaFSel(\'' + id + '\',this.value)">' + optionsHtml(types, selKey, orphan, '') + '</select>' +
       '<div class="sp-dnaf-row">' + (selKey ? '<button type="button" class="sp-dnaf-btn" onclick="_spDnaFOpen(\'' + id + '\')" title="Open this entry in the DNA manager">\u2197 Open in DNA manager</button>' : '') +
       '<div class="sp-dnaf-st">' + statusHtml(rs, f, types, selKey, orphan) + '</div></div></div>';
   }
@@ -2328,6 +2357,11 @@ registerView('scratch', renderScratch);
   function repaintPanel(rs) { var el = document.getElementById('sp-meta-panel'); if (el && run() === rs) el.innerHTML = _spRenderMetaPanel(rs); }
   function fieldById(rs, id) { return fieldsOf(rs).filter(function (x) { return x.id === id; })[0] || null; }
 
+  window._spDnaFPick = function (fid) {
+    var rs = run(); if (!rs) return; var f = fieldById(rs, fid); if (!f) return;
+    if (typeof window._dlPick !== 'function') { if (typeof toast === 'function') toast('The DNA list is not available here', true); return; }
+    window._dlPick({ title: 'Choose ' + (f.label || f.id), types: typesOf(f), multi: false, okLabel: 'Use', onPick: function (items) { var it = items[0]; if (it) window._spDnaFSel(fid, it.type + ':' + it.id); } });
+  };
   window._spDnaFSel = function (fid, key) {
     var rs = run(); if (!rs) return; var f = fieldById(rs, fid); if (!f || f.type !== 'dna') return;
     if (key === '__keep') return;
@@ -2355,3 +2389,122 @@ registerView('scratch', renderScratch);
   };
 })();
 /* END (protocol-dna-field) */
+
+/* BEGIN (scratch-runs-only) */
+(function () {
+  if (typeof renderScratch !== 'function' || typeof registerView !== 'function') { if (window.console) console.warn('scratch-runs-only: not installed, the Scratch Pad view was not found'); return; }
+  /* The Scratch Pad is now "Protocol runs" (scratch-runs-only). Its page had two jobs: an inbox for quick notes / brain dumps / figures ("gets filed overnight", processed by the Enrich button) and the place
+     protocol runs are carried out. The inbox is redundant now (the Workflow page does that job) and is taken off the page; the run workspace is untouched, and so is everything that opens it (Run on a protocol,
+     Run a protocol on Workflow). Notes still waiting in the old inbox are NOT deleted: if there are any they stay listed, each with its x, under a short explanation. The Run-a-protocol picker is grouped
+     like the other two (General / Project / One-off) when window._protoOrg exists. */
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function trim(el) {
+    var area = el.querySelector('.scratch-area'); if (!area) return;
+    var drop = false, pendingLabel = null;
+    Array.prototype.slice.call(area.children).forEach(function (k) {
+      if (k.classList && k.classList.contains('section-label')) {
+        var t = (k.textContent || '').trim(); drop = /^(Quick note|Brain dump|Drop a figure)$/.test(t); if (/^Pending/.test(t)) pendingLabel = k;
+      }
+      if (drop) k.remove();
+    });
+    var intro = document.createElement('div'); intro.style.cssText = 'font-size:13px;color:var(--muted);margin:0 0 4px;line-height:1.5';
+    intro.textContent = 'Protocol runs are carried out here. Start one below, or from the Workflow page (Run a protocol). A run you have open appears as a tab.';
+    area.insertBefore(intro, area.firstChild);
+    if (pendingLabel) {
+      var note = document.createElement('div'); note.style.cssText = 'font-size:12px;color:#8a6d3b;background:#fdf5e6;border:1px solid #e8c27a;border-radius:5px;padding:6px 9px;margin:4px 0 6px;line-height:1.45';
+      note.textContent = 'The quick-note inbox is retired (the Workflow page replaces it). These notes were never filed; read them, copy what you need into Workflow, then delete them with \u00d7.';
+      pendingLabel.parentNode.insertBefore(note, pendingLabel.nextSibling);
+    }
+  }
+  var o = renderScratch;
+  var wrapped = async function (el) { var r = await o.apply(this, arguments); try { trim(el); } catch (e) { if (window.console) console.warn('scratch-runs-only:', e && e.message ? e.message : e); } return r; };
+  renderScratch = wrapped; registerView('scratch', wrapped);       // the view table holds the function itself, and scratch.js also calls renderScratch by name
+  if (typeof deleteScratch === 'function') {                         // deleting a note removed it but never redrew the page; on this page the note list is all that is left, so redraw
+    var oDel = deleteScratch;
+    deleteScratch = async function () { var r = await oDel.apply(this, arguments); try { if (S.view === 'scratch' && !_scratchProtoRun && typeof loadView === 'function') await loadView(); } catch (e) { /* the note is gone either way */ } return r; };
+  }
+
+  /* the picker: grouped like the Workflow one */
+  var SC = 'all';
+  function fill() {
+    var sel = document.getElementById('sp-pk-sel'), O = window._protoOrg; if (!sel || !O) return;
+    var q = ((document.getElementById('sp-pk-q') || {}).value || '').trim().toLowerCase(), list = S.protocols || [], keep = sel.value, secs = O.sections(list, SC, q);
+    sel.innerHTML = secs.map(function (sc) { return '<optgroup label="' + E(sc.title) + '">' + sc.items.map(function (p) { return '<option value="' + p.id + '">' + E(p.title) + (O.scopeOf(p) === 'oneoff' && p.day && p.title.indexOf(O.dayLabel(p.day)) < 0 ? ' \u00b7 ' + E(O.dayLabel(p.day)) : '') + '</option>'; }).join('') + '</optgroup>'; }).join('') || '<option disabled>Nothing matches</option>';
+    if (keep) sel.value = keep;
+  }
+  if (typeof spShowPicker === 'function' && typeof spPickerFilter === 'function') {
+    var oShow = spShowPicker;
+    spShowPicker = async function () {
+      var r = await oShow.apply(this, arguments);
+      try {
+        var sel = document.getElementById('sp-pk-sel'), q = document.getElementById('sp-pk-q'), O = window._protoOrg; if (!sel || !q || !O) return r;
+        sel.size = 7;
+        if (!document.getElementById('sp-pk-scope')) {
+          var s = document.createElement('select'); s.id = 'sp-pk-scope'; s.setAttribute('aria-label', 'Show protocols'); s.style.cssText = 'border:1px solid #d5cec0;border-radius:4px;background:#faf8f4;font-family:inherit;font-size:13px;padding:5px 6px;max-width:42%';
+          var opts = O.scopeOptions(S.protocols || []); if (!opts.some(function (x) { return x[0] === SC; })) SC = 'all';
+          s.innerHTML = opts.map(function (x) { return '<option value="' + E(x[0]) + '"' + (x[0] === SC ? ' selected' : '') + '>' + E(x[1]) + '</option>'; }).join('');
+          s.onchange = function () { SC = s.value; fill(); }; q.parentNode.insertBefore(s, q.nextSibling);
+        }
+        fill();
+      } catch (e) { if (window.console) console.warn('scratch-runs-only:', e && e.message ? e.message : e); }
+      return r;
+    };
+    spPickerFilter = function () { try { fill(); } catch (e) { /* the list stays as it was */ } };
+  }
+})();
+/* END (scratch-runs-only) */
+
+/* BEGIN (protocol-groups-run) */
+(function () {
+  var need = ['_spRenderMetaField', '_spSeedMetadataFromSchema', '_spRenderMetaForWorkflow', '_spRenderMetaPanel', '_saveRun', '_spParseSchema'], missing = need.filter(function (n) { return typeof window[n] !== 'function'; });
+  if (missing.length) { if (window.console) console.warn('protocol-groups-run: not installed, missing ' + missing.join(', ')); return; }
+  /* Repeating groups in a protocol run (protocol-groups-run). The shared implementation is window._grp (protocols.js); this block plugs the run into it: where the repeats are kept (run.metadata[group id],
+     saved with the run like every other field), how the panel is redrawn, which polymerase the Tm hint uses. A group is drawn in "Run details" as one card per repeat (add / duplicate / remove), a new run starts with
+     one empty repeat (plus the boxes' defaults), and the workflow log gets one line per repeat. Wraps _spRenderMetaField, _spSeedMetadataFromSchema and _spRenderMetaForWorkflow. */
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function run() { return typeof _scratchProtoRun !== 'undefined' ? _scratchProtoRun : null; }
+  function fieldsOf(rs) { var s = _spParseSchema(rs && rs.protocol && rs.protocol.metadata_schema); return (s && s.fields) || []; }
+  function register() {
+    var g = window._grp; if (!g || g.ctx.run) return;
+    g.ctx.run = {
+      get: function (gid) { var rs = run(); return rs && rs.metadata ? rs.metadata[gid] : null; },
+      put: function (gid, rows) { var rs = run(); if (!rs) return; if (!rs.metadata) rs.metadata = {}; rs.metadata[gid] = rows; },
+      field: function (gid) { var rs = run(); return rs ? (fieldsOf(rs).filter(function (f) { return f.id === gid && f.type === 'group'; })[0] || null) : null; },
+      changed: function () { var rs = run(); if (rs) _saveRun(rs); },
+      repaint: function () { var rs = run(), el = document.getElementById('sp-meta-panel'); if (rs && el) el.innerHTML = _spRenderMetaPanel(rs); },
+      poly: function () {
+        var rs = run(), m = (rs && rs.metadata) || {}; if (m.__tm_poly) return m.__tm_poly;
+        var pf = rs && fieldsOf(rs).filter(function (f) { return f.type === 'text' && /polymerase/i.test((f.id || '') + ' ' + (f.label || '')); })[0]; if (pf && m[pf.id]) return String(m[pf.id]);
+        try { return localStorage.getItem('sp_tm_poly') || ''; } catch (e) { return ''; }
+      }
+    };
+  }
+  var oField = _spRenderMetaField;
+  _spRenderMetaField = function (f, values) {
+    if (!f || f.type !== 'group' || !window._grp) return oField.apply(this, arguments);
+    try { register(); return window._grp.render('run', f); } catch (e) { if (window.console) console.warn('protocol-groups-run:', e && e.message ? e.message : e); return oField.apply(this, arguments); }
+  };
+  var oSeed = _spSeedMetadataFromSchema;
+  _spSeedMetadataFromSchema = function (raw) {
+    var out = oSeed.apply(this, arguments);
+    try { var s = _spParseSchema(raw); ((s && s.fields) || []).forEach(function (f) { if (f.type === 'group' && window._grp) out[f.id] = window._grp.seed(f); }); } catch (e) { /* the other defaults stay */ }
+    return out;
+  };
+  var oLog = _spRenderMetaForWorkflow;
+  _spRenderMetaForWorkflow = function (rs) {
+    var groups = []; try { groups = fieldsOf(rs).filter(function (f) { return f.type === 'group'; }); } catch (e) { groups = []; }
+    if (!groups.length || !window._grp) return oLog.apply(this, arguments);
+    /* the original prints anything that is not a table as "label: value", which for a group would be [object Object]: give it the schema without the groups, then add the groups' own lines */
+    var h = '';
+    try {
+      var s = _spParseSchema(rs.protocol.metadata_schema), rs2 = {}; for (var k in rs) rs2[k] = rs[k];
+      rs2.protocol = {}; for (var k2 in rs.protocol) rs2.protocol[k2] = rs.protocol[k2]; rs2.protocol.metadata_schema = JSON.stringify({ fields: s.fields.filter(function (f) { return f.type !== 'group'; }) });
+      h = oLog.call(this, rs2) || '';
+    } catch (e) { h = ''; }
+    var extra = ''; groups.forEach(function (f) { extra += window._grp.logHtml(f, (rs.metadata || {})[f.id]); });
+    if (!extra) return h;
+    if (!h) return '<div class="wf-block wf-proto-meta" style="margin:6px 0 8px;padding:8px 12px;background:#faf8f4;border-left:3px solid #5b7aa0;border-radius:0 4px 4px 0;font-family:inherit">' + extra + '</div>';
+    var i = h.lastIndexOf('</div>'); return i >= 0 ? h.slice(0, i) + extra + h.slice(i) : h + extra;
+  };
+})();
+/* END (protocol-groups-run) */

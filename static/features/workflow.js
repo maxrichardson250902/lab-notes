@@ -407,13 +407,14 @@ async function renderWorkflow(el) {
   var data    = await api('GET', '/api/workflow/' + _workflowDate);
   var entries = data.entries || [];
   var today   = todayLocal();
+  if (_workflowDate > today && _wfActiveTab !== 'planning') _wfActiveTab = 'planning';          // a day that has not happened opens on the Planning tab
   await _loadWfNotebookGroups();
   await _wfLoadKnownProjects();
 
   var html = '<div class="day-nav">' +
     '<button onclick="shiftDay(-1)">&#8592; Prev</button>' +
     '<div class="day-label"><button class="wf-date-btn" onclick="_wfOpenCalendar(this, \'write\')" title="Jump to a date">' + formatDate(_workflowDate) + ' &#9662;</button></div>' +
-    (_workflowDate < today
+    (_workflowDate < (window._dpMaxDate ? window._dpMaxDate() : today)
       ? '<button onclick="shiftDay(1)">Next &#8594;</button>'
       : '<button disabled style="opacity:.3">Next &#8594;</button>') +
     '<button class="btn" onclick="_wfSwitchMode(\'read\')" title="Switch to Read mode (scrolling book of past days)" style="margin-left:10px">&#128218; Read mode</button>' +
@@ -1003,7 +1004,7 @@ async function _wfSyncDailyPlan() {
   var extracted = _wfExtractPlanningTasks(docEl);
   if (!extracted.length) return;
 
-  var today = todayLocal();
+  var today = (typeof _workflowDate === 'string' && _workflowDate) ? _workflowDate : todayLocal();      // the day whose Planning tab this is (it was always today, so a coming day could not be planned)
   var existing;
   try {
     var res = await api('GET', '/api/daily-plan?date=' + encodeURIComponent(today));
@@ -2486,8 +2487,8 @@ async function _wfCalRender() {
     if (iso === today) cls += ' wf-cal-today';
     if (iso === selectedDate) cls += ' wf-cal-selected';
     if (populated[iso]) cls += ' wf-cal-populated';
-    if (iso > today) cls += ' wf-cal-future';
-    var clickAttr = iso > today ? '' : ' onclick="_wfCalPickDate(\'' + iso + '\')"';
+    if (iso > today && _wfCalState.mode === 'read') cls += ' wf-cal-future';
+    var clickAttr = (iso > today && _wfCalState.mode === 'read') ? '' : ' onclick="_wfCalPickDate(\'' + iso + '\')"';
     h += '<div class="' + cls + '"' + clickAttr + '>' + d + '</div>';
   }
   h += '</div>';
@@ -2770,3 +2771,662 @@ window._wfToggleRedactMode    = _wfToggleRedactMode;
   window.addEventListener('lab-shortcuts', function () { try { addTimeBtn(); } catch (e) { /* the tooltip updates next time */ } });
 })();
 /* END (wf-first-line) */
+
+/* BEGIN (wf-edit-stamps) */
+(function () {
+  if (typeof wfInsertTimeChip !== 'function' || typeof _wfRefreshCurrentBlock !== 'function' || typeof _wfLoadedBlocks === 'undefined' || typeof _wfDocDebouncedSave !== 'function' || typeof _wfLogChipEvent !== 'function') { if (window.console) console.warn('wf-edit-stamps: not installed, a workflow function is missing'); return; }
+  /* Workflow: manual stamps in the time column, edit stamps for old lines, and the edited text marked (wf-edit-stamps).
+     1. The manual time (Time button / its shortcut) no longer types a chip into the sentence: it sets the line's time in the left column (data-ts). A line that already has a time
+        gets a second one under it, marked with a pencil (data-te), meaning "edited / revisited at". The event is still logged for hours and the Work log. (The Planning tab keeps inline chips.)
+     2. Going back to an old line stamps it automatically: the first thing you type or delete in a line that was written earlier (any line of a saved page, or one from this session whose
+        time is more than the idle gap old) sets its pencil time, and the text you ADD is wrapped in <ins class="wf-ed" data-e="HH:MM">. Lines you are writing for the first time are
+        left alone, so there is no pencil while you are still authoring. Pasted text and deletions stamp the line but cannot mark text.
+     3. Hover the pencil time in the column and what was added to that line is underlined (a line with only deletions is tinted). On a narrow screen the read view shows the times as a
+        small line above each block and keeps the added text faintly underlined, since there is no hover.
+     The server keeps data-te, data-te-d and <ins> only because features/wf_edit_marks adds them to the sanitiser's allowlist. */
+  var BLOCK_RE = /^(P|DIV|UL|OL|TABLE|PRE|BLOCKQUOTE|H3|H4)$/, PENCIL = '\\270E';
+  function root() { return document.getElementById('wf-doc'); }
+  function z(n) { return String(n).padStart(2, '0'); }
+  function hhmm(d) { return z(d.getHours()) + ':' + z(d.getMinutes()); }
+  function pageIsToday() { return typeof _workflowDate === 'undefined' || !_workflowDate || (typeof todayLocal === 'function' ? _workflowDate === todayLocal() : true); }
+  function blockOf(n) { var rt = root(); while (n && n !== rt) { if (n.parentNode === rt) return (n.nodeType === 1 && BLOCK_RE.test(n.tagName)) ? n : null; n = n.parentNode; } return null; }
+  function curBlock() { var s = window.getSelection(); return (s && s.anchorNode) ? blockOf(s.anchorNode) : null; }
+  function isPlan(b) { return !!b && ((b.classList && b.classList.contains('wf-plan-block')) || b.getAttribute('contenteditable') === 'false'); }
+  function tabOk() { return typeof _wfActiveTab === 'undefined' || _wfActiveTab === 'workflow' || _wfActiveTab === 'analysis'; }      // Planning keeps its chips; the DNA log keeps only its own attributes
+  function idleMs() { var m = (typeof S !== 'undefined' && S.settings && S.settings.wf_chip_idle_minutes) || 2; return m * 60000; }
+
+  /* the pencil time of a block: HH:MM, plus the DD/MM when the edit was made on another day from the page */
+  function stampEdit(block, d) {
+    var t = hhmm(d), changed = false;
+    if (block.getAttribute('data-te') !== t) { block.setAttribute('data-te', t); changed = true; }
+    if (pageIsToday()) { if (block.hasAttribute('data-te-d')) { block.removeAttribute('data-te-d'); changed = true; } }
+    else { var dd = z(d.getDate()) + '/' + z(d.getMonth() + 1); if (block.getAttribute('data-te-d') !== dd) { block.setAttribute('data-te-d', dd); changed = true; } }
+    return changed;
+  }
+  function lastStampMs(block) {                                    // the latest time on this block today, or null (no time, or not today's page)
+    if (!pageIsToday()) return null;
+    var best = null, base = new Date(); base.setHours(0, 0, 0, 0);
+    ['data-ts', 'data-te'].forEach(function (a) { var m = /^(\d{1,2}):(\d{2})/.exec(block.getAttribute(a) || ''); if (m) { var ms = base.getTime() + (parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60) * 1000; if (best === null || ms > best) best = ms; } });
+    return best;
+  }
+  function isOld(block, now) {
+    if (_wfLoadedBlocks.has(block)) return true;                  // on the page when it was opened
+    var last = lastStampMs(block); return last !== null && now.getTime() - last >= idleMs();      // written earlier in this session, and not touched for a while
+  }
+
+  /* ---- 1. the manual time goes in the column ---- */
+  var oChip = wfInsertTimeChip;
+  wfInsertTimeChip = function (opts) {
+    try {
+      if (window._wfDocApi && tabOk()) {
+        _wfRefreshCurrentBlock(); var b = _wfCurrentBlock;
+        if (b && b.parentNode === root() && !isPlan(b)) {
+          var d = new Date(), t = hhmm(d);
+          if (!b.getAttribute('data-ts')) b.setAttribute('data-ts', t); else if (t !== b.getAttribute('data-ts') || b.hasAttribute('data-te')) stampEdit(b, d);
+          _wfLastActivityAt = d.getTime();
+          var dateIso = (typeof _workflowDate !== 'undefined' && _workflowDate) ? _workflowDate : (typeof todayLocal === 'function' ? todayLocal() : d.toISOString().slice(0, 10));
+          _wfLogChipEvent(dateIso, z(d.getHours()), z(d.getMinutes()), (b.textContent || '').trim());
+          _wfDocDebouncedSave();
+          return;
+        }
+      }
+    } catch (e) { if (window.console) console.warn('wf-edit-stamps:', e && e.message ? e.message : e); }
+    return oChip.apply(this, arguments);                          // no block to put it on (or the Planning tab): the inline chip, as before
+  };
+
+  /* ---- 2. going back to an old line ---- */
+  var ST = { block: null, edit: false }, PRE = null;
+  document.addEventListener('beforeinput', function (e) {
+    var rt = root(); PRE = null; if (!rt || !(e.target === rt || rt.contains(e.target)) || !tabOk()) return;
+    if (!/^(insert|delete)/.test(e.inputType || '') || e.inputType === 'insertParagraph' || e.inputType === 'insertLineBreak') { return; }
+    var b = curBlock(); if (!b || isPlan(b)) return;
+    var hadText = (b.textContent || '').replace(/\u200b/g, '').trim().length > 0;
+    if (b !== ST.block) { ST.block = b; ST.edit = hadText && isOld(b, new Date()); }      // arriving at a line: is this a return to something written earlier?
+    PRE = { block: b, type: e.inputType, data: e.data, composing: !!e.isComposing };
+  }, true);
+  function markInserted(b, data, t) {                              // wrap what was just typed so hovering the pencil time can underline it
+    var sel = window.getSelection(); if (!sel.rangeCount || !sel.isCollapsed || !data) return;
+    var node = sel.anchorNode, off = sel.anchorOffset;
+    if (!node || node.nodeType !== 3 || off < data.length) return;
+    if (node.parentNode && node.parentNode.closest && node.parentNode.closest('ins.wf-ed')) return;                  // typing inside a mark already
+    if (node.nodeValue.substr(off - data.length, data.length) !== data) return;
+    var r = document.createRange(); r.setStart(node, off - data.length); r.setEnd(node, off);
+    var ins = document.createElement('ins'); ins.className = 'wf-ed'; ins.setAttribute('data-e', t);
+    try { r.surroundContents(ins); } catch (x) { return; }
+    var tn = ins.firstChild, cr = document.createRange(); cr.setStart(tn, tn.nodeValue.length); cr.collapse(true); sel.removeAllRanges(); sel.addRange(cr);        // the next character goes inside it
+  }
+  document.addEventListener('input', function (e) {
+    var rt = root(); if (!rt || !(e.target === rt || rt.contains(e.target)) || !tabOk()) return;
+    try {
+      var b = curBlock(), it = e.inputType || '';
+      if (b && (it === 'insertParagraph' || it === 'insertLineBreak')) {                               // Enter copies the block's attributes onto the new line: it is a new line, not an edit
+        b.removeAttribute('data-te'); b.removeAttribute('data-te-d'); ST.block = b; ST.edit = false; PRE = null;
+        Array.prototype.forEach.call(b.querySelectorAll('ins.wf-ed'), function (x) {                    // Enter at the end of marked text copies the empty mark onto the new line: take it off (text that really was added stays marked)
+          if (x.textContent) return; var p = x.parentNode; while (x.firstChild) p.insertBefore(x.firstChild, x); p.removeChild(x);
+        });
+        return;
+      }
+      if (!PRE || !b || isPlan(b)) return;
+      var edit = PRE.block === b ? ST.edit : (/^delete/.test(PRE.type) && isOld(b, new Date()));      // a delete at the start of a line joins it to the one above: that one was edited
+      Array.prototype.forEach.call(b.querySelectorAll('ins.wf-ed'), function (x) { if (!x.textContent) x.remove(); });      // an undo can leave an empty mark
+      if (!edit) return;
+      var d = new Date(), t = hhmm(d), changed = stampEdit(b, d);
+      if (PRE.type === 'insertText' && PRE.data && !PRE.composing && !e.isComposing) markInserted(b, PRE.data, t);
+      if (changed) _wfDocDebouncedSave();
+    } catch (x) { if (window.console) console.warn('wf-edit-stamps:', x && x.message ? x.message : x); }
+    PRE = null;
+  }, true);
+
+  /* ---- 3. hovering the pencil time underlines the added text ---- */
+  var hot = null, hotHost = null, ticking = false, lastEv = null;
+  function setHot(b, host) {
+    if (hot === b) return;
+    if (hot) { hot.classList.remove('wf-ed-hot', 'wf-ed-all'); }
+    if (hotHost) hotHost.classList.remove('wf-ed-help');
+    hot = b; hotHost = host || null;
+    if (hot) { hot.classList.add('wf-ed-hot'); if (!hot.querySelector('ins.wf-ed')) hot.classList.add('wf-ed-all'); if (hotHost) hotHost.classList.add('wf-ed-help'); }
+  }
+  function over(e) {
+    var host = e.target && e.target.closest ? e.target.closest('#wf-doc, .wf-read-day-body') : null;
+    if (!host || window.innerWidth <= 640) { setHot(null); return; }
+    var blocks = host.querySelectorAll(':scope > [data-te]');
+    for (var i = 0; i < blocks.length; i++) {
+      var b = blocks[i], r = b.getBoundingClientRect();
+      if (e.clientX < r.left - 62 || e.clientX > r.left - 2 || e.clientY < r.top - 2 || e.clientY > r.bottom + 2) continue;      // the column beside this block
+      var lh = parseFloat(getComputedStyle(b, '::before').lineHeight) || 12, top = r.top + 2 + (b.hasAttribute('data-ts') ? lh : 0);
+      if (e.clientY >= top - 3 && e.clientY <= top + lh + 3) { setHot(b, host); return; }
+    }
+    setHot(null);
+  }
+  document.addEventListener('mousemove', function (e) { lastEv = e; if (ticking) return; ticking = true; requestAnimationFrame(function () { ticking = false; try { over(lastEv); } catch (x) { /* no hover this time */ } }); }, { passive: true });
+  document.addEventListener('mouseout', function (e) { if (!e.relatedTarget) setHot(null); });      // the pointer left the window
+  window.addEventListener('blur', function () { setHot(null); });
+
+  (function css() {
+    if (document.getElementById('wf-edit-css')) return; var st = document.createElement('style'); st.id = 'wf-edit-css';
+    var gut = 'position:absolute;left:-60px;top:2px;width:50px;text-align:right;color:#a89e91;font-family:"SF Mono",Monaco,Consolas,monospace;font-size:11px;line-height:12px;padding-right:6px;pointer-events:none;user-select:none;white-space:pre;';
+    st.textContent =
+      '#wf-doc [data-te], .wf-read-day-body [data-te]{position:relative}' +
+      '#wf-doc [data-te]::before, .wf-read-day-body [data-te]::before{' + gut + '}' +
+      '#wf-doc [data-ts][data-te]::before, .wf-read-day-body [data-ts][data-te]::before{content:attr(data-ts) "\\A' + PENCIL + '" attr(data-te)}' +
+      '#wf-doc [data-ts][data-te][data-te-d]::before, .wf-read-day-body [data-ts][data-te][data-te-d]::before{content:attr(data-ts) "\\A' + PENCIL + '" attr(data-te-d)}' +
+      '#wf-doc [data-te]:not([data-ts])::before, .wf-read-day-body [data-te]:not([data-ts])::before{content:"' + PENCIL + '" attr(data-te)}' +
+      '#wf-doc [data-te][data-te-d]:not([data-ts])::before, .wf-read-day-body [data-te][data-te-d]:not([data-ts])::before{content:"' + PENCIL + '" attr(data-te-d)}' +
+      'ins.wf-ed{text-decoration:none}' +
+      '.wf-ed-hot ins.wf-ed{text-decoration:underline;text-decoration-color:#5b7a5e;text-decoration-thickness:2px;text-underline-offset:3px;background:rgba(91,122,94,.18);border-radius:2px}' +
+      '.wf-ed-hot.wf-ed-all{background:rgba(91,122,94,.10)}' +
+      '#wf-doc.wf-ed-help, .wf-read-day-body.wf-ed-help{cursor:help}' +
+      /* narrow screens (reading on the phone): the column is hidden, so the times become a small line above each block and the added text stays faintly underlined */
+      '@media (max-width:640px){' +
+        'div.wf-read-day-body [data-ts]::before, div.wf-read-day-body [data-te]::before{display:block;position:static;width:auto;text-align:left;padding:0 0 2px;font-size:10.5px;line-height:12px;white-space:normal}' +
+        'div.wf-read-day-body [data-ts][data-te]::before{content:attr(data-ts) "  ' + PENCIL + '" attr(data-te)}' +
+        'div.wf-read-day-body [data-ts][data-te][data-te-d]::before{content:attr(data-ts) "  ' + PENCIL + '" attr(data-te-d)}' +
+        'div.wf-read-day-body [data-te]:not([data-ts])::before{content:"' + PENCIL + '" attr(data-te)}' +
+        'div.wf-read-day-body [data-te][data-te-d]:not([data-ts])::before{content:"' + PENCIL + '" attr(data-te-d)}' +
+        'div.wf-read-day-body ins.wf-ed{text-decoration:underline dotted #5b7a5e;text-underline-offset:3px}' +
+      '}';
+    document.head.appendChild(st);
+  })();
+})();
+/* END (wf-edit-stamps) */
+
+/* BEGIN (protocol-organise-run) */
+(function () {
+  if (typeof wfShowProtoPicker !== 'function' || typeof wfPickerFilter !== 'function') { if (window.console) console.warn('protocol-organise-run: not installed, the run picker was not found'); return; }
+  /* "Run a protocol" on the Workflow page: the protocol list is grouped (General / Project: x / Unsorted / One-off write-ups, newest first) instead of one flat list, there is a scope drop-down next to the
+     search box (All / General / a project / One-off / Unsorted), and picking a protocol that belongs to a project pre-selects that project as the run's Notebook group when none is chosen yet.
+     The grouping comes from window._protoOrg (the protocol-organise block in protocols.js); without it the original flat list stays. */
+  var SC = 'all';
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function fill() {
+    var sel = document.getElementById('wf-pk-sel'), O = window._protoOrg; if (!sel || !O) return;
+    var q = ((document.getElementById('wf-pk-q') || {}).value || '').trim().toLowerCase(), list = S.protocols || [], by = O.model(list).byId, keep = sel.value;
+    var secs = O.sections(list, SC, q);
+    sel.innerHTML = secs.map(function (sc) {
+      return '<optgroup label="' + E(sc.title) + '">' + sc.items.map(function (p) { return '<option value="' + p.id + '">' + E(p.title) + (O.scopeOf(p) === 'oneoff' && p.day && p.title.indexOf(O.dayLabel(p.day)) < 0 ? ' \u00b7 ' + E(O.dayLabel(p.day)) : '') + '</option>'; }).join('') + '</optgroup>';
+    }).join('') || '<option disabled>Nothing matches</option>';
+    if (keep) sel.value = keep;
+  }
+  function setup() {
+    var sel = document.getElementById('wf-pk-sel'), q = document.getElementById('wf-pk-q'), O = window._protoOrg; if (!sel || !q || !O) return;
+    sel.size = 7;
+    if (!document.getElementById('wf-pk-scope')) {
+      var s = document.createElement('select'); s.id = 'wf-pk-scope'; s.setAttribute('aria-label', 'Show protocols'); s.style.cssText = 'border:1px solid #d5cec0;border-radius:4px;background:#faf8f4;font-family:inherit;font-size:13px;padding:5px 6px;max-width:42%';
+      var opts = O.scopeOptions(S.protocols || []); if (!opts.some(function (o) { return o[0] === SC; })) SC = 'all';
+      s.innerHTML = opts.map(function (o) { return '<option value="' + E(o[0]) + '"' + (o[0] === SC ? ' selected' : '') + '>' + E(o[1]) + '</option>'; }).join('');
+      s.onchange = function () { SC = s.value; fill(); };
+      q.parentNode.insertBefore(s, q.nextSibling);
+    }
+    sel.addEventListener('change', function () {                               // a project protocol suggests its project as the run's group
+      var p = (S.protocols || []).filter(function (x) { return String(x.id) === sel.value; })[0], g = document.getElementById('wf-pk-group');
+      if (p && p.project && g && !g.value && Array.prototype.some.call(g.options, function (o) { return o.value === p.project; })) { g.value = p.project; if (typeof wfPickerGroupChanged === 'function') wfPickerGroupChanged(); }
+    });
+    fill();
+  }
+  var o = wfShowProtoPicker;
+  wfShowProtoPicker = async function () { var r = await o.apply(this, arguments); try { setup(); } catch (e) { if (window.console) console.warn('protocol-organise-run:', e && e.message ? e.message : e); } return r; };
+  wfPickerFilter = function () { try { fill(); } catch (e) { /* the list stays as it was */ } };
+})();
+/* END (protocol-organise-run) */
+
+/* BEGIN (pipeline-run-hooks) */
+(function () {
+  /* The Workflow side of the pipeline link (pipeline-run-hooks); the server side is features/pipeline_plus.
+     * When a protocol run is saved ("Save & complete"), it is matched to a pipeline stage: a stage the person linked by hand while it ran is completed; otherwise the stage with the same protocol, the same project (or
+       the pipeline's name) and the DNA it names among what the run used (the run's fields: primers, template ...) is ticked off. Several equally good stages: the person is asked which; none: nothing is guessed.
+     * Each active run in Workflow's side panel gets a small "link to a pipeline stage" control (manual).
+     * A saved run's block in the day document carries a link back to the stage (a plain <a class="wf-pl-link" href="#pipeline/PID/SID">: the sanitiser keeps those); clicking it opens the stage in Pipeline.
+     * "Run a protocol" lists the stages that are ready to run (planner): one click starts that protocol in that stage's project and plans the link. */
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  var CTX = {}, TIMER = null;
+
+  function flat(v, out, depth) {                                       // every short text a run's fields hold: scalars, repeat rows, the DNA names picked
+    if (v == null || depth > 5) return;
+    if (typeof v === 'string' || typeof v === 'number') { var t = String(v).trim(); if (t && t.length <= 60) out.push(t); return; }
+    if (Array.isArray(v)) { v.forEach(function (x) { flat(x, out, depth + 1); }); return; }
+    if (typeof v === 'object') Object.keys(v).forEach(function (k) {
+      if (k === '__dna') { Object.keys(v[k] || {}).forEach(function (f) { var e = v[k][f]; if (e && e.name) out.push(String(e.name)); }); return; }
+      if (k.indexOf('__') === 0) return; flat(v[k], out, depth + 1);
+    });
+  }
+  function usesOf(meta) { var out = []; flat(meta || {}, out, 0); var seen = {}; return out.filter(function (x) { if (seen[x]) return false; seen[x] = 1; return true; }); }
+
+  async function runCtx(runId) {
+    var rs = null;
+    try { if (typeof _getRunByIdLocal === 'function' && runId) { var l = _getRunByIdLocal(runId); if (l) rs = { runId: l.runId, protocol: l.protocol, group_name: l.group_name, metadata: l.metadata || {} }; } } catch (e) { /* try the others */ }
+    if (!rs && !runId && typeof _scratchProtoRun !== 'undefined' && _scratchProtoRun) rs = { runId: _scratchProtoRun.runId, protocol: _scratchProtoRun.protocol, group_name: _scratchProtoRun.group_name, metadata: _scratchProtoRun.metadata || {} };
+    if (!rs) {
+      try {
+        var d = await api('GET', '/api/active-runs'), r = (d.runs || []).find(function (x) { return x.run_id === runId; });
+        if (r) { var meta = {}, pr = {}; try { meta = JSON.parse(r.metadata_values || '{}') || {}; } catch (e) { /* none */ } try { pr = JSON.parse(r.protocol_json || '{}'); } catch (e) { /* none */ } rs = { runId: r.run_id, protocol: pr, group_name: r.group_name, metadata: meta }; }
+      } catch (e) { /* no run */ }
+    }
+    return rs;
+  }
+
+  async function afterSave(ctx) {
+    var gone = true; try { var d = await api('GET', '/api/active-runs'); gone = !(d.runs || []).some(function (r) { return r.run_id === ctx.runId; }); } catch (e) { /* assume saved */ }
+    if (!gone) return;                                                  // the save failed: nothing to link yet
+    var pid = ctx.protocol && ctx.protocol.id; if (!pid) return;
+    var r = await api('POST', '/api/pipeline-links/run-finished', { run_key: 'run_' + ctx.runId, protocol_id: pid, protocol_title: ctx.protocol.title || '', project: ctx.group_name || '', values: usesOf(ctx.metadata), run_date: (typeof todayLocal === 'function' ? todayLocal() : '') });
+    if (r.status === 'linked') { var l = r.links[0]; toast('Ticked off in Pipeline: ' + l.pipeline + ' \u203a ' + l.step + (r.how === 'auto' ? ' (matched automatically)' : '')); }
+    else if (r.status === 'ambiguous') chooser(ctx, r.candidates);
+    else if (r.status === 'none' && r.candidates && r.candidates.length) toast('Not linked to a pipeline stage (' + r.candidates.length + ' use this protocol, but not in this project with this DNA). Link it from Pipeline \u203a the stage \u203a Link a run.');
+  }
+  function chooser(ctx, cands) {
+    var ov = document.createElement('div'); ov.id = 'wf-pl-choose'; ov.style.cssText = 'position:fixed;inset:0;background:rgba(40,36,30,.45);z-index:9500;display:flex;align-items:center;justify-content:center;padding:14px';
+    ov.innerHTML = '<div style="background:#fffdf9;border-radius:10px;max-width:520px;width:100%;padding:16px 18px;box-shadow:0 12px 40px rgba(0,0,0,.35);font-size:13px;color:#4a4139"><div style="font-size:15px;font-weight:600;margin-bottom:4px">Which pipeline stage was this run?</div><div style="color:#8a7f72;font-size:12px;margin-bottom:8px">\u201C' + E(ctx.protocol.title || '') + '\u201D fits more than one stage equally well, so nothing was guessed.</div>' +
+      cands.map(function (c, i) { return '<div style="display:flex;gap:8px;align-items:center;padding:5px 0;border-top:1px solid #f0ebe3"><span style="flex:1"><b>' + E(c.pipeline) + ' \u203a ' + E(c.name) + '</b>' + (c.uses && c.uses.length ? '<div style="color:#8a7f72;font-size:11px">' + E(c.uses.join(', ')) + '</div>' : '') + '</span><button class="btn primary" data-i="' + i + '" style="padding:4px 10px;font-size:12px">Link and tick off</button></div>'; }).join('') +
+      '<div style="text-align:right;margin-top:10px"><button class="btn" id="wf-pl-skip">Leave unlinked</button></div></div>';
+    document.body.appendChild(ov); ov.querySelector('#wf-pl-skip').onclick = function () { ov.remove(); };
+    ov.querySelectorAll('button[data-i]').forEach(function (b) {
+      b.onclick = async function () {
+        var c = cands[parseInt(b.getAttribute('data-i'), 10)];
+        try { var r = await api('POST', '/api/pipeline-links/link', { step_id: c.step_id, run_key: 'run_' + ctx.runId, state: 'done', mode: 'manual', protocol_id: ctx.protocol.id, protocol_title: ctx.protocol.title || '', project: ctx.group_name || '', uses: usesOf(ctx.metadata), run_date: (typeof todayLocal === 'function' ? todayLocal() : '') }); toast('Ticked off in Pipeline: ' + r.pipeline + ' \u203a ' + r.step); ov.remove(); } catch (e) { toast('Could not link it', true); }
+      };
+    });
+  }
+
+  /* ---- the control on an active run's card ---- */
+  async function populate() {
+    var els = document.querySelectorAll('.wf-run-pl:not([data-done])');
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i], id = el.getAttribute('data-run'), c = CTX[id]; if (!c) continue; el.setAttribute('data-done', '1');
+      try {
+        var links = (await api('GET', '/api/pipeline-links?run_key=' + encodeURIComponent('run_' + id))).links || [];
+        if (links.length) { var l = links[0]; el.innerHTML = '<span style="color:#3d6b4f">\u26D3 ' + E(l.pipeline_name || 'Pipeline') + ' \u203a ' + E(l.step_name || '') + ' <span style="color:#8a7f72">(planned)</span></span> <a style="color:#c0392b;cursor:pointer;margin-left:6px" title="Remove the link" data-un="' + l.id + '">\u2715</a>'; el.querySelector('[data-un]').onclick = async function () { await api('DELETE', '/api/pipeline-links/' + this.getAttribute('data-un')); el.removeAttribute('data-done'); populate(); }; continue; }
+        var cs = (await api('GET', '/api/pipeline-links/candidates?protocol_id=' + c.protocol_id + '&project=' + encodeURIComponent(c.project) + '&uses=' + encodeURIComponent(c.uses.join(',')))).candidates || [];
+        if (!cs.length) { el.style.display = 'none'; continue; }
+        el.innerHTML = '<select style="width:100%;font-size:11px;padding:3px 4px;border:1px solid #d5cec0;border-radius:3px;background:#faf8f4"><option value="">\u26D3 Link to a pipeline stage\u2026</option>' + cs.map(function (x) { return '<option value="' + x.step_id + '">' + E(x.pipeline) + ' \u203a ' + E(x.name) + (x.auto ? '  \u2713 fits' : '') + '</option>'; }).join('') + '</select>';
+        el.querySelector('select').onchange = async function () {
+          if (!this.value) return;
+          try { await api('POST', '/api/pipeline-links/link', { step_id: parseInt(this.value, 10), run_key: 'run_' + id, state: 'planned', mode: 'manual', protocol_id: c.protocol_id, protocol_title: c.title, project: c.project, uses: c.uses }); toast('Linked: the stage is ticked off when you save this run'); } catch (e) { toast('Could not link it', true); }
+          el.removeAttribute('data-done'); populate();
+        };
+      } catch (e) { el.style.display = 'none'; }
+    }
+  }
+
+  /* ---- the planner in "Run a protocol" ---- */
+  async function plannerInto() {
+    var wrap = document.getElementById('wf-proto-picker-wrap'), box = wrap && wrap.firstElementChild; if (!box || document.getElementById('wf-pl-plan')) return;
+    var grp = (document.getElementById('wf-group') || {}).value || '', data = await api('GET', '/api/pipeline-links/ready?project=' + encodeURIComponent(grp)), items = (data.steps || []).slice(0, 8); if (!items.length || document.getElementById('wf-pl-plan')) return;
+    window._plPlan = items;
+    box.insertAdjacentHTML('afterbegin', '<div id="wf-pl-plan" style="border:1px solid #cfe0cf;background:#f4f9f4;border-radius:6px;padding:8px 10px;margin-bottom:10px"><div style="font-size:.72rem;letter-spacing:.12em;text-transform:uppercase;color:#3d6b4f;margin-bottom:4px">Planned in your pipelines (ready to run)</div>' +
+      items.map(function (it, i) { return '<div style="display:flex;gap:8px;align-items:center;padding:3px 0"><span style="flex:1;font-size:12.5px"><b>' + E(it.protocol_title) + '</b>' + (it.uses.length ? ' \u00B7 ' + E(it.uses.join(', ')) : '') + '<span style="color:#8a7f72;font-size:11px;display:block">' + E(it.pipeline) + ' \u203a ' + E(it.name) + ' \u00B7 ' + E(it.project) + '</span></span><button class="btn" style="padding:3px 9px;font-size:12px;color:#3d6b4f" onclick="_plRunPlanned(' + i + ')">\u25B6 Run this</button></div>'; }).join('') + '</div>');
+  }
+  window._plRunPlanned = async function (i) {
+    var it = (window._plPlan || [])[i], sel = document.getElementById('wf-pk-sel'), g = document.getElementById('wf-pk-group'); if (!it || !sel || !g) return;
+    sel.value = String(it.protocol_id); if (sel.value !== String(it.protocol_id)) { toast('That protocol is not in the list', true); return; }
+    if (!Array.prototype.some.call(g.options, function (o) { return o.value === it.project; })) { var op = document.createElement('option'); op.value = it.project; op.textContent = it.project; g.appendChild(op); }
+    g.value = it.project; wfLaunchProtoRun();                           // the usual start (notes the start in today's document and opens the run)
+    var rs = (typeof _scratchProtoRun !== 'undefined') ? _scratchProtoRun : null;
+    if (rs && rs.runId) { try { await api('POST', '/api/pipeline-links/link', { step_id: it.step_id, run_key: 'run_' + rs.runId, state: 'planned', mode: 'manual', protocol_id: it.protocol_id, protocol_title: it.protocol_title, project: it.project, uses: it.uses }); } catch (e) { /* the run still started */ } }
+    toast('Run started for \u201C' + it.name + '\u201D' + (it.uses.length ? '. Use: ' + it.uses.join(', ') : '') + '. It ticks the stage off when you save it.');
+  };
+
+  /* ---- the link back from a run's block ---- */
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest && e.target.closest('a.wf-pl-link'); if (!a) return; var m = /#pipeline\/(\d+)\/(\d+)/.exec(a.getAttribute('href') || ''); if (!m || typeof window.plOpenStep !== 'function') return;
+    e.preventDefault(); e.stopPropagation(); window.plOpenStep(parseInt(m[1], 10), parseInt(m[2], 10));
+  }, true);
+  (function css() { if (document.getElementById('wf-pl-css')) return; var st = document.createElement('style'); st.id = 'wf-pl-css'; st.textContent = 'a.wf-pl-link{color:#3d6b4f;text-decoration:underline;cursor:pointer;font-size:12px}'; document.head.appendChild(st); })();
+
+  /* ---- in the run itself: which pipeline stage it is planned for, and the DNA to use ---- */
+  var BN = {};
+  async function bannerFor(runId) {
+    if (BN[runId] && BN[runId].h && Date.now() - BN[runId].t < 4000) return BN[runId].h;          // only a banner is remembered, and only briefly: a link made a moment later must still show
+    var h = ''; try {
+      var l = ((await api('GET', '/api/pipeline-links?run_key=' + encodeURIComponent('run_' + runId))).links || []).filter(function (x) { return x.state === 'planned'; })[0];
+      if (l) { var uses = []; try { uses = JSON.parse(l.uses || '[]'); } catch (e) { /* none */ }
+        h = '<div class="pl-run-banner" style="background:#f4f9f4;border:1px solid #cfe0cf;border-radius:6px;padding:7px 11px;margin-bottom:10px;font-size:12.5px;color:#3d6b4f">\u26D3 Planned in your pipeline: <b>' + E(l.pipeline_name || '') + ' \u203a ' + E(l.step_name || '') + '</b>' + (uses.length ? ' \u00B7 use ' + uses.map(function (u) { return '<code class="pl-use" title="Click to copy" style="background:#e6efe6;padding:1px 6px;border-radius:3px;cursor:pointer">' + E(u) + '</code>'; }).join(' ') : '') + '<span style="color:#8a7f72"> \u00B7 saving this run ticks the stage off</span></div>'; }
+    } catch (e) { /* no banner */ }
+    if (h) BN[runId] = { t: Date.now(), h: h }; return h;
+  }
+  document.addEventListener('click', function (e) { var c = e.target.closest && e.target.closest('.pl-run-banner .pl-use'); if (!c) return; try { navigator.clipboard.writeText(c.textContent); toast('Copied ' + c.textContent); } catch (x) { /* copy by hand */ } });
+  function install() {                                                  // after every script has run (the finish function lives in another file)
+    if (typeof spSaveRunToEntry === 'function' && !spSaveRunToEntry.__pl) {
+      var o = spSaveRunToEntry;
+      spSaveRunToEntry = window.spSaveRunToEntry = async function (runId) {
+        var ctx = null; try { ctx = await runCtx(runId); } catch (e) { /* no context: no link */ }
+        var res = await o.apply(this, arguments); try { if (ctx) await afterSave(ctx); } catch (e) { /* the run itself is saved */ }
+        return res;
+      }; spSaveRunToEntry.__pl = true;
+    }
+    if (typeof _wfRenderRunCard === 'function' && !_wfRenderRunCard.__pl) {
+      var oc = _wfRenderRunCard;
+      _wfRenderRunCard = window._wfRenderRunCard = function (run) {
+        var h = oc.apply(this, arguments); if (!h || !run || !run.runId || !run.protocol || !run.protocol.id) return h;
+        CTX[run.runId] = { protocol_id: run.protocol.id, title: run.protocol.title || '', project: run.group_name || '', uses: usesOf(run.metadata || {}) };
+        var i = h.lastIndexOf('</div>'); h = h.slice(0, i) + '<div class="wf-run-pl" data-run="' + E(run.runId) + '" style="margin-top:6px;font-size:11px"></div>' + h.slice(i);
+        clearTimeout(TIMER); TIMER = setTimeout(populate, 40); return h;
+      }; _wfRenderRunCard.__pl = true;
+    }
+    if (typeof _renderProtoRunInScratch === 'function' && !_renderProtoRunInScratch.__pl) {
+      var orr = _renderProtoRunInScratch;
+      _renderProtoRunInScratch = window._renderProtoRunInScratch = function (el) {
+        var r = orr.apply(this, arguments); try { var id = (typeof _scratchProtoRun !== 'undefined' && _scratchProtoRun) ? _scratchProtoRun.runId : null; if (id && el) { var put = function (h) { if (h && el.isConnected && !el.querySelector('.pl-run-banner')) el.insertAdjacentHTML('afterbegin', h); return h; }; bannerFor(id).then(function (h) { if (!put(h)) setTimeout(function () { bannerFor(id).then(put); }, 1500); }); } /* once more a moment later: the link can be saved just after the run opens */ } catch (e) { /* no banner */ } return r;
+      }; _renderProtoRunInScratch.__pl = true;
+    }
+    if (typeof wfShowProtoPicker === 'function' && !wfShowProtoPicker.__pl) {
+      var op2 = wfShowProtoPicker;
+      wfShowProtoPicker = window.wfShowProtoPicker = async function () { var r = await op2.apply(this, arguments); try { await plannerInto(); } catch (e) { /* the picker works without it */ } return r; }; wfShowProtoPicker.__pl = true;
+    }
+  }
+  setTimeout(install, 0);
+})();
+/* END (pipeline-run-hooks) */
+
+/* BEGIN (next-protocol) */
+(function () {
+  /* What next? (next-protocol). When a run is saved ("Save & complete") the app looks at the FINAL STEP: if it points at another protocol of yours ("Run transformation", "Run a gel to check the band",
+     "Then colony PCR") it offers to start that protocol, in the same notebook group and subgroup, and if the run was ticked off a pipeline stage it also offers the pipeline stages that now follow.
+     Nothing starts unless you choose it; "Not now" starts nothing. How a step is read (window._npDetect): the words of a protocol's title are looked for in the step (a close spelling counts: "transform"
+     for "Transformation"); a step that names the whole title, or has a pointing word (run, start, then, next, proceed, check, verify, analyse ...) with a word of the title, counts; several protocols can fit
+     ("run a PCR" fits Q5 PCR and Colony PCR): the best fit and those of the same project come first and you pick. */
+  var STOP = {}; ('the and for with from into onto that this these those protocol protocols standard kit buffer method using use new old test one two') .split(' ').forEach(function (w) { STOP[w] = 1; });
+  var CUE = /\b(run|start|begin|proceed|continue|move on|go on|then|next|perform|carry out|set up|follow(?:ed)? (?:by|with)|check|verify|confirm|analy[sz]e|assess|image|transform|screen)\b/i;
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function norm(s) { return String(s || '').toLowerCase().replace(/\([^)]*\)/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim(); }
+  function words(s) { return norm(s).split(' ').filter(function (w) { return w.length >= 3 && !STOP[w]; }); }
+  function wmatch(a, b) { if (a === b) return true; return Math.min(a.length, b.length) >= 5 && (a.indexOf(b) === 0 || b.indexOf(a) === 0); }
+
+  window._npDetect = function (stepText, protocols, currentId, group) {
+    var txt = norm(stepText); if (!txt) return []; var tw = txt.split(' '), cue = CUE.test(String(stepText)), out = [];
+    (protocols || []).forEach(function (p) {
+      if (p.id === currentId) return; var title = norm(p.title), pw = words(p.title); if (!title || !pw.length) return;
+      var phrase = (' ' + txt + ' ').indexOf(' ' + title + ' ') >= 0, hit = pw.filter(function (w) { return tw.some(function (x) { return wmatch(x, w); }); }).length;
+      if (!phrase && !hit) return; if (!(phrase || (cue && hit >= 1) || (hit === pw.length && pw.length >= 2))) return;
+      var score = (phrase ? 5 : 0) + hit * 2 + (hit === pw.length ? 1 : 0) + (group && (p.project || '').toLowerCase() === String(group).toLowerCase() ? 0.5 : 0);
+      out.push({ p: p, score: score });
+    });
+    out.sort(function (a, b) { return b.score - a.score || String(a.p.title).localeCompare(String(b.p.title)); }); return out.slice(0, 3);
+  };
+
+  async function runCtx(runId) {
+    var rs = null;
+    try { if (typeof _getRunByIdLocal === 'function' && runId) { var l = _getRunByIdLocal(runId); if (l) rs = { runId: l.runId, protocol: l.protocol, group_name: l.group_name, subgroup: l.subgroup || '', steps: l.steps || [] }; } } catch (e) { /* try the others */ }
+    if (!rs && !runId && typeof _scratchProtoRun !== 'undefined' && _scratchProtoRun) rs = { runId: _scratchProtoRun.runId, protocol: _scratchProtoRun.protocol, group_name: _scratchProtoRun.group_name, subgroup: _scratchProtoRun.subgroup || '', steps: _scratchProtoRun.steps || [] };
+    if (!rs) { try { var d = await api('GET', '/api/active-runs'), r = (d.runs || []).find(function (x) { return x.run_id === runId; }); if (r) { var pr = {}, st = []; try { pr = JSON.parse(r.protocol_json || '{}'); } catch (e) { /* none */ } try { st = JSON.parse(r.steps_json || '[]'); } catch (e) { /* none */ } rs = { runId: r.run_id, protocol: pr, group_name: r.group_name, subgroup: r.subgroup || '', steps: st }; } } catch (e) { /* no run */ } }
+    return rs;
+  }
+  function lastStep(steps) { for (var i = (steps || []).length - 1; i >= 0; i--) { var t = steps[i] && steps[i].text; if (t && String(t).trim()) return String(t); } return ''; }
+
+  async function offer(ctx) {
+    var gone = true; try { var d = await api('GET', '/api/active-runs'); gone = !(d.runs || []).some(function (r) { return r.run_id === ctx.runId; }); } catch (e) { /* assume saved */ }
+    if (!gone || !ctx.protocol || !ctx.protocol.id) return;
+    var all = (typeof S !== 'undefined' && S.protocols && S.protocols.length) ? S.protocols : ((await api('GET', '/api/protocols')).protocols || []), sugg = {}, order = [];
+    var add = function (p, why, extra) { var k = String(p.id); if (!sugg[k]) { sugg[k] = { p: p, why: [], extra: null }; order.push(k); } sugg[k].why.push(why); if (extra) sugg[k].extra = extra; };
+    var last = lastStep(ctx.steps);
+    window._npDetect(last, all, ctx.protocol.id, ctx.group_name).forEach(function (m) { add(m.p, 'the last step says \u201C' + (last.length > 90 ? last.slice(0, 88) + '\u2026' : last) + '\u201D'); });
+    try {                                                              // protocols the person set by hand as "next" for this one
+      var me = all.filter(function (x) { return x.id === ctx.protocol.id; })[0], mine = me ? JSON.parse(me.next_ids || '[]') : [];
+      mine.forEach(function (id) { var p = all.filter(function (x) { return x.id === id; })[0]; if (p) add(p, 'you set this as next after \u201C' + (me.title || '') + '\u201D'); });
+    } catch (e) { /* no manual list */ }
+    try {                                                              // the stages that follow the one this run was ticked off
+      var links = ((await api('GET', '/api/pipeline-links?run_key=' + encodeURIComponent('run_' + ctx.runId))).links || []).filter(function (l) { return l.state === 'done'; });
+      for (var i = 0; i < links.length; i++) {
+        var rd = (await api('GET', '/api/pipeline-links/ready?after_step=' + links[i].step_id)).steps || [];
+        rd.forEach(function (it) { var p = all.filter(function (x) { return x.id === it.protocol_id; })[0]; if (p) add(p, 'next in your pipeline: ' + it.pipeline + ' \u203a ' + it.name, it); });
+      }
+    } catch (e) { /* no pipeline: the text suggestions stand */ }
+    if (!order.length) return;
+    for (var w = 0; w < 200 && document.getElementById('wf-pl-choose'); w++) await new Promise(function (r) { setTimeout(r, 400); });      // the pipeline question first, if there is one
+    show(ctx, order.map(function (k) { return sugg[k]; }));
+  }
+  function show(ctx, list) {
+    var old = document.getElementById('wf-next-proto'); if (old) old.remove();
+    var ov = document.createElement('div'); ov.id = 'wf-next-proto'; ov.style.cssText = 'position:fixed;inset:0;background:rgba(40,36,30,.45);z-index:9400;display:flex;align-items:center;justify-content:center;padding:14px';
+    ov.innerHTML = '<div style="background:#fffdf9;border-radius:10px;max-width:540px;width:100%;padding:16px 18px;box-shadow:0 12px 40px rgba(0,0,0,.35);font-size:13px;color:#4a4139"><div style="font-size:15px;font-weight:600;margin-bottom:2px">\u2713 Saved. What next?</div><div style="color:#8a7f72;font-size:12px;margin-bottom:8px">Nothing starts unless you choose it. A new run opens in <b>' + E(ctx.group_name || 'Protocols') + '</b>' + (ctx.subgroup ? ' / ' + E(ctx.subgroup) : '') + '.</div>' +
+      list.map(function (s, i) { return '<div style="display:flex;gap:8px;align-items:center;padding:7px 0;border-top:1px solid #f0ebe3"><span style="flex:1"><b>' + E(s.p.title) + '</b><span style="display:block;color:#8a7f72;font-size:11.5px">' + s.why.map(E).join(' \u00B7 ') + '</span></span><button class="btn primary" data-i="' + i + '" style="padding:4px 11px;font-size:12px">\u25B6 Start</button></div>'; }).join('') +
+      '<div style="text-align:right;margin-top:10px"><button class="btn" id="wf-np-no">Not now</button></div></div>';
+    document.body.appendChild(ov); ov.querySelector('#wf-np-no').onclick = function () { ov.remove(); }; ov.onclick = function (e) { if (e.target === ov) ov.remove(); };
+    ov.querySelectorAll('button[data-i]').forEach(function (b) { b.onclick = function () { start(ctx, list[parseInt(b.getAttribute('data-i'), 10)]); ov.remove(); }; });
+  }
+  async function start(ctx, s) {
+    if (typeof spLaunchRunDirect !== 'function') { toast('That protocol could not be started from here', true); return; }
+    var group = (s.extra && s.extra.project) || ctx.group_name || 'Protocols'; spLaunchRunDirect(s.p, group, ctx.subgroup || '');
+    if (window._spPrefillUses && (s.extra && s.extra.uses) && s.extra.uses.length) window._spPrefillUses(s.extra.uses).then(function (n) { if (n) toast('Filled ' + n + ' DNA field' + (n === 1 ? '' : 's') + ' from the pipeline stage'); }, function () { /* the run is open anyway */ });
+    var rs = (typeof _scratchProtoRun !== 'undefined') ? _scratchProtoRun : null;
+    try { var n = new Date(), hh = String(n.getHours()).padStart(2, '0'), mm = String(n.getMinutes()).padStart(2, '0'); await api('POST', '/api/workflow/document/append', { html: '<p class="wf-block wf-protocol"><span class="wf-time" contenteditable="false">' + hh + ':' + mm + '</span> <strong>\u25B6 Started protocol:</strong> ' + E(s.p.title) + '</p>', groups: [group] }); } catch (e) { /* the run still starts */ }
+    if (s.extra && rs && rs.runId) { try { await api('POST', '/api/pipeline-links/link', { step_id: s.extra.step_id, run_key: 'run_' + rs.runId, state: 'planned', mode: 'manual', protocol_id: s.p.id, protocol_title: s.p.title, project: s.extra.project, uses: s.extra.uses || [] }); } catch (e) { /* the run still starts */ } }
+    toast('Started \u201C' + s.p.title + '\u201D in ' + group + (s.extra && s.extra.uses && s.extra.uses.length ? '. Use: ' + s.extra.uses.join(', ') : '')); if (typeof setView === 'function') setView('scratch');
+  }
+
+  function install() {                                                  // after the pipeline hooks, so this runs once the run is saved and matched
+    if (typeof spSaveRunToEntry === 'function' && !spSaveRunToEntry.__np) {
+      var o = spSaveRunToEntry;
+      spSaveRunToEntry = window.spSaveRunToEntry = async function (runId) {
+        var ctx = null; try { ctx = await runCtx(runId); } catch (e) { /* no context: no offer */ }
+        var res = await o.apply(this, arguments); try { if (ctx) await offer(ctx); } catch (e) { /* the run itself is saved */ }
+        return res;
+      }; spSaveRunToEntry.__np = true;
+    }
+  }
+  setTimeout(install, 0);
+})();
+/* END (next-protocol) */
+
+/* BEGIN (day-plan) */
+(function () {
+  if (typeof renderWorkflow !== 'function' || typeof api !== 'function' || typeof todayLocal !== 'function') { if (window.console) console.warn('day-plan: not installed, the Workflow page was not found'); return; }
+  /* Planning ahead (day-plan). A panel at the top of the Workflow and Planning tabs shows the plan for the day you are looking at.
+     * You can now open FUTURE days (Next \u2192 and the calendar work beyond today); a future day opens on the Planning tab, and the Planning tab's [] lines are planned for THAT day (they used to be pinned to today).
+     * "+ Protocol" plans a protocol for the day (project, the DNA it uses, a note; or pick a ready pipeline stage), "+ task" plans anything else; "Plan another day" jumps to any day.
+     * When the day arrives the same panel is the work list: a protocol has a \u25B6 Run button (it starts the run in its project, notes the start in the day, and, for a pipeline stage, plans the stage's link);
+       everything else has a tick box (ticking logs a done line in the day, as on the Reminders page). Saving the run ticks the protocol off; a run started some other way is matched to the ONE open plan item for that
+       protocol and project that day. Items still open from earlier days come forward to today (the existing rollover) with "from <day>". This is the same plan as the Reminders page's "Today's plan".
+     Server: features/day_plan (plan_type / protocol_id / plan_uses / run_key on the reminders rows with kind 'daily_plan'). */
+  var DP = { date: null, items: [], upcoming: [], loaded: false, busy: false };
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function say(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  function iso(d) { return d.toISOString().slice(0, 10); }
+  function addDays(s, n) { var d = new Date(s + 'T12:00:00'); d.setDate(d.getDate() + n); return iso(d); }
+  function nice(s) { var d = new Date(s + 'T12:00:00'); return isNaN(d.getTime()) ? s : d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }); }
+  function short(s) { var d = new Date(s + 'T12:00:00'); return isNaN(d.getTime()) ? s : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }); }
+  window._dpMaxDate = function () { return addDays(todayLocal(), 120); };
+  function usesOf(it) { try { var a = JSON.parse(it.plan_uses || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; } }
+  function isProto(it) { return it.plan_type === 'protocol'; }
+  function onWorkflow() { return typeof S !== 'undefined' && S.view === 'workflow' && (typeof _workflowMode === 'undefined' || _workflowMode !== 'read') && !!document.querySelector('.wf-doc-main'); }
+  function showHere() { return onWorkflow() && (typeof _wfActiveTab === 'undefined' || _wfActiveTab === 'workflow' || _wfActiveTab === 'planning'); }
+
+  (function css() {
+    if (document.getElementById('dp-css')) return; var st = document.createElement('style'); st.id = 'dp-css';
+    st.textContent = '#wf-dayplan{background:#fffdf9;border:1px solid #d9d2c4;border-left:4px solid #5b7aa0;border-radius:8px;padding:10px 14px;margin-bottom:12px;font-size:13px;color:#4a4139}#wf-dayplan.future{border-left-color:#b9770e;background:#fffaf0}' +
+      '.dp-h{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;margin-bottom:6px}.dp-t{font-weight:700;font-size:13.5px}.dp-n{color:#8a7f72;font-size:12px}.dp-tools{margin-left:auto;display:flex;gap:6px;align-items:center;flex-wrap:wrap}' +
+      '.dp-b{padding:3px 10px;border:1px solid #d5cec0;border-radius:4px;background:#faf8f4;cursor:pointer;font:inherit;font-size:12px;color:#4a4139}.dp-b:hover{background:#f0ebe3}.dp-date{padding:2px 6px;border:1px solid #d5cec0;border-radius:4px;font:inherit;font-size:12px;background:#fff}' +
+      '.dp-note{background:#fdf3e1;border:1px solid #ecc983;color:#7a5a1a;border-radius:6px;padding:5px 10px;font-size:12px;margin-bottom:6px}.dp-up{font-size:12px;color:#8a7f72;margin-bottom:6px}.dp-up a{cursor:pointer;color:#3d6b4f;margin-right:10px;text-decoration:underline}' +
+      '.dp-r{display:flex;gap:9px;align-items:flex-start;padding:5px 0;border-top:1px solid #f0ebe3}.dp-r.done .dp-tx{text-decoration:line-through;color:#a39a8c}.dp-x{flex:1;min-width:0;line-height:1.45}.dp-cb{width:17px;height:17px;margin-top:2px;accent-color:#5b7a5e;cursor:pointer}' +
+      '.dp-run{padding:3px 11px;border:1px solid #5b7a5e;border-radius:4px;background:#5b7a5e;color:#fff;cursor:pointer;font:inherit;font-size:12px;white-space:nowrap}.dp-run:hover{background:#4a6a4d}.dp-ck{display:inline-flex;width:17px;height:17px;border:1.5px solid #b5aca0;border-radius:4px;align-items:center;justify-content:center;font-size:11px;color:#fff;margin-top:2px;flex:0 0 auto}.dp-ck.on{background:#5b7a5e;border-color:#5b7a5e}' +
+      '.dp-chip{display:inline-block;background:#eef2f7;color:#456;border-radius:10px;padding:0 7px;font-size:11px;margin-left:6px}.dp-chip.p{background:#e6efe6;color:#3d6b4f}.dp-chip.c{background:#fdf0dc;color:#8a5a12}.dp-use{background:#e6efe6;padding:0 5px;border-radius:3px;font-size:11px;margin-left:4px}.dp-sub{display:block;color:#8a7f72;font-size:11.5px}' +
+      '.dp-a{display:flex;gap:2px}.dp-a button{border:none;background:none;cursor:pointer;color:#a39a8c;font-size:13px;padding:1px 5px;border-radius:3px}.dp-a button:hover{background:rgba(0,0,0,.07);color:#4a4139}.dp-add{display:flex;gap:6px;margin-top:6px}.dp-add input{flex:1;padding:5px 8px;border:1px solid #d5cec0;border-radius:5px;font:inherit;font-size:12.5px;background:#fff}' +
+      '#dp-modal{position:fixed;inset:0;background:rgba(40,36,30,.45);z-index:9000;display:flex;align-items:center;justify-content:center;padding:14px}#dp-modal .box{background:#fffdf9;border-radius:10px;width:min(520px,100%);max-height:92vh;overflow:auto;padding:16px 18px;box-shadow:0 12px 40px rgba(0,0,0,.35);font-size:13px;color:#4a4139}' +
+      '#dp-modal h3{margin:0 0 8px;font-size:16px}#dp-modal label{display:block;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#8a7f72;margin:9px 0 3px}#dp-modal input,#dp-modal select{width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #d5cec0;border-radius:5px;font:inherit;background:#fff}#dp-modal .row{display:flex;gap:8px;justify-content:flex-end;margin-top:14px}' +
+      '#dp-modal .rd{display:flex;gap:8px;align-items:center;padding:5px 0;border-top:1px solid #f0ebe3;font-size:12.5px}#dp-modal .rd span{flex:1}@media (max-width:640px){.dp-tools{margin-left:0}.dp-run{padding:6px 12px}}';
+    document.head.appendChild(st);
+  })();
+
+  /* ---- data ---- */
+  async function load() {
+    var d = _workflowDate; if (d === todayLocal()) { try { await api('POST', '/api/daily-plan/rollover'); } catch (e) { /* the list still loads */ } }
+    var r = await api('GET', '/api/daily-plan?date=' + encodeURIComponent(d)); DP.items = (r && r.items) || []; DP.date = d;
+    try { DP.upcoming = ((await api('GET', '/api/day-plan/upcoming?days=30')).days || []).filter(function (x) { return x.date !== d; }); } catch (e) { DP.upcoming = []; }
+    DP.loaded = true;
+  }
+  async function refresh() { try { await load(); } catch (e) { /* keep what is shown */ } draw(true); }
+
+  /* ---- the panel ---- */
+  function row(it) {
+    var t = todayLocal(), future = DP.date > t, proto = isProto(it), u = usesOf(it), running = proto && it.run_key && !it.done, h = '<div class="dp-r' + (it.done ? ' done' : '') + '" data-id="' + it.id + '">';
+    if (proto) h += it.done ? '<span class="dp-ck on" title="Done">\u2713</span>' : (future ? '<span class="dp-ck" title="Not yet: this day has not arrived"></span>' : (running ? '<button type="button" class="dp-run" data-dp="open" title="Go to the run">\u25B6 Open run</button>' : '<button type="button" class="dp-run" data-dp="run" title="Start this protocol now">\u25B6 Run</button>'));
+    else h += '<input type="checkbox" class="dp-cb" data-dp="tick"' + (it.done ? ' checked' : '') + (future ? ' disabled title="Not yet: this day has not arrived"' : '') + ' aria-label="Done">';
+    h += '<span class="dp-x"><span class="dp-tx">' + (proto ? '<b>' + E(it.text) + '</b>' : E(it.text)) + '</span>';
+    if (it.group_name) h += '<span class="dp-chip p">' + E(it.group_name) + '</span>';
+    u.forEach(function (x) { h += '<code class="dp-use">' + E(x) + '</code>'; });
+    if (it.pipeline_step_id) h += '<span class="dp-chip" title="Part of a pipeline: saving the run ticks the stage off">\u26D3 pipeline</span>';
+    if (it.carried_over_from && it.carried_over_from !== DP.date) h += '<span class="dp-chip c">from ' + E(short(it.carried_over_from)) + '</span>';
+    if (running) h += '<span class="dp-sub">running now: saving the run ticks this off</span>';
+    if (it.notes) h += '<span class="dp-sub">' + E(it.notes) + '</span>';
+    h += '</span><span class="dp-a">' + (proto && !it.done && !future && !running ? '<button type="button" data-dp="pdone" title="Mark done without a run">\u2713</button>' : '') + (it.done ? '' : '<button type="button" data-dp="move" title="Move to another day">\uD83D\uDCC5</button>') + '<button type="button" data-dp="del" title="Remove from the plan">\u2715</button></span></div>';
+    return h;
+  }
+  function html() {
+    var t = todayLocal(), d = DP.date, future = d > t, items = DP.items, open = items.filter(function (i) { return !i.done; }).length, done = items.length - open;
+    var h = '<div class="dp-h"><span class="dp-t">' + (d === t ? 'Planned for today' : (future ? 'Planning ahead' : 'Planned for this day')) + ' \u00B7 ' + E(nice(d)) + '</span><span class="dp-n">' + (items.length ? open + ' to do' + (done ? ', ' + done + ' done' : '') : 'nothing planned yet') + '</span>' +
+      '<span class="dp-tools"><button type="button" class="dp-b" data-dp="proto">+ Protocol</button><button type="button" class="dp-b" data-dp="linkrun" title="Link a run you did on this day to a pipeline stage">\u26D3 Link a run</button><label style="font-size:12px;color:#8a7f72">Plan another day <input type="date" id="dp-goto" class="dp-date" min="' + t + '" max="' + window._dpMaxDate() + '"></label></span></div>';
+    if (future) h += '<div class="dp-note">This day has not happened yet. When it arrives, protocols planned here get a \u25B6 Run button and everything else a tick box.</div>';
+    if (DP.upcoming.length) h += '<div class="dp-up">Coming up: ' + DP.upcoming.slice(0, 8).map(function (x) { return '<a data-go="' + x.date + '">' + E(nice(x.date)) + ' \u00B7 ' + x.items + '</a>'; }).join('') + '</div>';
+    h += items.map(row).join('');
+    return h + '<div class="dp-add"><input id="dp-new" placeholder="+ add a task for this day and press Enter (or use + Protocol)" aria-label="Add a task"></div>';
+  }
+  function draw(force) {
+    if (!showHere()) return; var main = document.querySelector('.wf-doc-main'), tabs = main && main.querySelector('.wf-doc-tabs'); if (!main || !tabs) return;
+    var h = html(), panel = document.getElementById('wf-dayplan');
+    if (!panel) { panel = document.createElement('div'); panel.id = 'wf-dayplan'; main.insertBefore(panel, tabs); }
+    var cls = DP.date > todayLocal() ? 'future' : ''; if (panel.className !== cls) panel.className = cls;
+    if (force || panel.getAttribute('data-h') !== h) { var keep = (document.getElementById('dp-new') || {}).value || '', hadFocus = document.activeElement && document.activeElement.id === 'dp-new'; panel.setAttribute('data-h', h); panel.innerHTML = h; var n = document.getElementById('dp-new'); if (n && keep) { n.value = keep; if (hadFocus) n.focus(); } }
+  }
+  var T = null; function schedule() { clearTimeout(T); T = setTimeout(ensure, 40); }
+  async function ensure() {
+    var panel = document.getElementById('wf-dayplan'); if (!showHere()) { if (panel) panel.remove(); return; }
+    var fresh = !panel;                                                  // the page was drawn again (or opened): the plan may have changed elsewhere (Pipeline, Reminders), so read it again
+    if (fresh || !DP.loaded || DP.date !== _workflowDate) { if (DP.busy) return; DP.busy = true; try { await load(); } catch (e) { DP.items = []; DP.date = _workflowDate; DP.loaded = true; } DP.busy = false; }
+    draw(false);
+  }
+  new MutationObserver(function () { schedule(); }).observe(document.getElementById('content') || document.body, { childList: true, subtree: true });
+
+  /* ---- doing things ---- */
+  async function flushDoc() { try { if (window._wfDocApi && typeof _wfSaveDoc === 'function') await _wfSaveDoc(window._wfDocApi.getHtml(), _wfActiveTab); } catch (e) { /* nothing to flush */ } }
+  function reloadDoc() { try { return typeof _wfLoadDoc === 'function' ? _wfLoadDoc() : null; } catch (e) { return null; } }
+  function find(id) { return DP.items.filter(function (x) { return x.id === id; })[0]; }
+  async function addTask() {
+    var inp = document.getElementById('dp-new'), v = inp ? inp.value.trim() : ''; if (!v) return;
+    try { await api('POST', '/api/daily-plan', { text: v, plan_date: DP.date, source: 'workflow:' + DP.date }); } catch (e) { say('Could not add it: ' + (e.message || e), true); return; }
+    if (inp) inp.value = ''; await refresh(); var n = document.getElementById('dp-new'); if (n) n.focus();
+  }
+  async function tick(id, on) {
+    var it = find(id); if (!it) return;
+    try { await flushDoc(); if (isProto(it)) await api('POST', '/api/day-plan/' + id + '/tick', { done: on }); else await api('PUT', '/api/reminders/' + id, { done: on ? 1 : 0 }); } catch (e) { say('Could not update it: ' + (e.message || e), true); }
+    if (!isProto(it)) await reloadDoc();                                      // ticking a task logs a done line in the day, unticking takes it out again: show the editor what the day now says
+    refresh();
+  }
+  async function del(id) { var it = find(id); if (!it || !confirm('Remove \u201C' + it.text + '\u201D from the plan?')) return; try { await api('DELETE', '/api/reminders/' + id); } catch (e) { say('Could not remove it', true); } refresh(); }
+  async function moveTo(id, day) {
+    if (!day) return; try { await api('PUT', '/api/day-plan/' + id + '/move', { plan_date: day }); say('Moved to ' + nice(day)); } catch (e) { say('Could not move it: ' + (e.message || e), true); } refresh();
+  }
+  async function run(id) {
+    var it = find(id); if (!it) return; if (DP.date !== todayLocal()) { say('A run can be started on the day itself', true); return; }
+    var p = ((typeof S !== 'undefined' && S.protocols) || []).filter(function (x) { return x.id === it.protocol_id; })[0];
+    if (!p) { try { p = ((await api('GET', '/api/protocols')).protocols || []).filter(function (x) { return x.id === it.protocol_id; })[0]; } catch (e) { /* reported below */ } }          // the list in memory can be out of date
+    if (!p || typeof spLaunchRunDirect !== 'function') { say('That protocol could not be started from here', true); return; }
+    var group = (it.group_name || '').trim(); if (!group) { group = (prompt('Which notebook group is this run for?', '') || '').trim(); if (!group) return; }
+    await flushDoc(); var n = new Date(), hh = String(n.getHours()).padStart(2, '0'), mm = String(n.getMinutes()).padStart(2, '0');
+    try { await api('POST', '/api/workflow/document/append', { html: '<p class="wf-block wf-protocol"><span class="wf-time" contenteditable="false">' + hh + ':' + mm + '</span> <strong>\u25B6 Started protocol:</strong> ' + E(p.title) + '</p>', groups: [group] }); } catch (e) { /* the run still starts */ }
+    spLaunchRunDirect(p, group, ''); var rs = (typeof _scratchProtoRun !== 'undefined') ? _scratchProtoRun : null;
+    if (window._spPrefillUses && usesOf(it).length && usesOf(it).length) window._spPrefillUses(usesOf(it)).then(function (n) { if (n) toast('Filled ' + n + ' DNA field' + (n === 1 ? '' : 's') + ' from the plan'); }, function () { /* the run is open anyway */ });
+    if (rs && rs.runId) {
+      try { await api('PUT', '/api/day-plan/' + id + '/run', { run_key: 'run_' + rs.runId }); } catch (e) { /* the run still starts */ }
+      if (it.pipeline_step_id) { try { await api('POST', '/api/pipeline-links/link', { step_id: it.pipeline_step_id, run_key: 'run_' + rs.runId, state: 'planned', mode: 'manual', protocol_id: p.id, protocol_title: p.title, project: group, uses: usesOf(it) }); } catch (e) { /* the run still starts */ } }
+    }
+    setTimeout(function () { try { _wfRefreshActiveRuns(); } catch (e) { /* the card appears on the next refresh */ } }, 100); await reloadDoc();
+    say('Run started: ' + p.title + ' in ' + group + (usesOf(it).length ? '. Use: ' + usesOf(it).join(', ') : '') + '. Saving it ticks this off.'); refresh();
+  }
+
+  /* ---- + Protocol ---- */
+  async function openProto() {
+    var old = document.getElementById('dp-modal'); if (old) old.remove();
+    var all = (typeof S !== 'undefined' && S.protocols && S.protocols.length) ? S.protocols : ((await api('GET', '/api/protocols')).protocols || []); all = all.slice().sort(function (a, b) { return String(a.title).localeCompare(String(b.title)); });
+    var projects = []; try { var g = await api('GET', '/api/protocol-groups'); projects = (g.groups || []).map(function (x) { return x.name; }); } catch (e) { /* free text */ }
+    var ready = []; try { ready = ((await api('GET', '/api/pipeline-links/ready')).steps || []).slice(0, 6); } catch (e) { /* no pipelines */ }
+    var ov = document.createElement('div'); ov.id = 'dp-modal'; ov.onclick = function (e) { if (e.target === ov) ov.remove(); };
+    ov.innerHTML = '<div class="box"><h3>Plan a protocol for ' + E(nice(DP.date)) + '</h3>' +
+      (ready.length ? '<div style="font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#8a7f72;margin-bottom:2px">From your pipelines (ready to run)</div>' + ready.map(function (r, i) { return '<div class="rd"><span><b>' + E(r.protocol_title) + '</b>' + (r.uses.length ? ' \u00B7 ' + E(r.uses.join(', ')) : '') + '<br><small style="color:#8a7f72">' + E(r.pipeline) + ' \u203a ' + E(r.name) + '</small></span><button type="button" class="dp-b" data-rd="' + i + '">Use</button></div>'; }).join('') : '') +
+      '<label>Protocol</label><select id="dp-p"><option value="">Choose\u2026</option>' + all.map(function (p) { return '<option value="' + p.id + '">' + E(p.title) + '</option>'; }).join('') + '</select>' +
+      '<label>Project (the notebook group the run is saved under)</label><input id="dp-pj" list="dp-pjl" placeholder="e.g. SmaA peptides" autocomplete="off"><datalist id="dp-pjl">' + projects.map(function (x) { return '<option value="' + E(x) + '">'; }).join('') + '</datalist>' +
+      '<label>DNA it uses (optional)</label><div style="display:flex;gap:6px"><input id="dp-u" placeholder="e.g. ER1, MR84, MR85"><button type="button" class="dp-b" id="dp-upick" style="white-space:nowrap">Choose\u2026</button></div>' + '<label>Note (optional)</label><input id="dp-nt" placeholder="e.g. Q5, 65 C anneal">' + '<label>Day</label><input type="date" id="dp-d" value="' + DP.date + '" min="' + todayLocal() + '">' +
+      '<div class="row"><button type="button" class="dp-b" data-m="cancel">Cancel</button><button type="button" class="dp-run" data-m="save">Add to the plan</button></div></div>';
+    document.body.appendChild(ov); var step = null;
+    ov.onclick = async function (e) {
+      if (e.target === ov) { ov.remove(); return; } var b = e.target.closest && e.target.closest('button'); if (!b) return;
+      if (b.getAttribute('data-m') === 'cancel') { ov.remove(); return; }
+      if (b.id === 'dp-upick') { if (window._dnaPickInto) window._dnaPickInto(document.getElementById('dp-u'), { title: 'DNA this protocol uses' }); return; }
+      if (b.getAttribute('data-rd') != null) { var r = ready[parseInt(b.getAttribute('data-rd'), 10)]; document.getElementById('dp-p').value = String(r.protocol_id); document.getElementById('dp-pj').value = r.project || ''; document.getElementById('dp-u').value = (r.uses || []).join(', '); step = r.step_id; return; }
+      if (b.getAttribute('data-m') === 'save') {
+        var pid = parseInt(document.getElementById('dp-p').value, 10); if (!pid) { say('Choose a protocol', true); return; }
+        try { var out = await api('POST', '/api/day-plan/protocol', { plan_date: document.getElementById('dp-d').value || DP.date, protocol_id: pid, project: document.getElementById('dp-pj').value, uses: document.getElementById('dp-u').value, note: document.getElementById('dp-nt').value, pipeline_step_id: step }); ov.remove(); say('Planned for ' + nice(out.plan_date)); }
+        catch (er) { say('Could not plan it: ' + (er.message || er), true); return; } refresh();
+      }
+    };
+  }
+
+  /* ---- \u26D3 Link a run: a run done on this day (saved, or still running) to a pipeline stage, from Workflow ---- */
+  async function openLinkRun() {
+    var old = document.getElementById('dp-modal'); if (old) old.remove(); var day = DP.date, saved = [], live = [];
+    try { saved = ((await api('GET', '/api/pipeline-links/recent-runs?days=730')).runs || []).filter(function (r) { return r.date === day; }); } catch (e) { /* none */ }
+    if (day === todayLocal()) { try { live = ((await api('GET', '/api/active-runs')).runs || []); } catch (e) { /* none */ } }
+    var rows = saved.map(function (r) { return { key: 'pr_' + r.id, state: 'done', title: r.title || 'protocol', pid: r.protocol_id, project: r.group_name || '', note: 'saved' }; }).concat(live.map(function (r) { var t = 'run'; try { t = JSON.parse(r.protocol_json || '{}').title || t; } catch (e) { /* keep */ } return { key: 'run_' + r.run_id, state: 'planned', title: t, pid: r.protocol_id, project: r.group_name || '', note: 'running now' }; }));
+    for (var i = 0; i < rows.length; i++) { try { rows[i].c = (await api('GET', '/api/pipeline-links/candidates?protocol_id=' + rows[i].pid + '&project=' + encodeURIComponent(rows[i].project) + '&include_done=true')).candidates || []; } catch (e) { rows[i].c = []; } }
+    var ov = document.createElement('div'); ov.id = 'dp-modal'; ov.onclick = function (e) { if (e.target === ov) ov.remove(); };
+    ov.innerHTML = '<div class="box"><h3>Link a run to a pipeline stage</h3><div style="color:#8a7f72;font-size:12px">Runs done on ' + E(nice(day)) + '. Linking ticks the stage off and leaves a link back in the day.</div>' +
+      (rows.length ? rows.map(function (r, i) { return '<div class="rd" style="flex-wrap:wrap"><span><b>' + E(r.title) + '</b>' + (r.project ? ' \u00B7 ' + E(r.project) : '') + ' <small style="color:#8a7f72">(' + r.note + ')</small></span>' + (r.c.length ? '<select data-s="' + i + '" style="flex:1 1 200px">' + r.c.map(function (c) { return '<option value="' + c.step_id + '">' + E(c.pipeline + ' \u203a ' + c.name) + (c.done ? ' (already done)' : '') + (c.auto ? ' \u2713 fits' : '') + '</option>'; }).join('') + '</select><button type="button" class="dp-run" data-lk="' + i + '">Link</button>' : '<small style="color:#8a7f72">no pipeline stage uses this protocol</small>') + '</div>'; }).join('') : '<div style="padding:12px 0;color:#8a7f72">No run was saved or is running on this day.</div>') +
+      '<div class="row"><button type="button" class="dp-b" data-m="cancel">Close</button></div></div>';
+    document.body.appendChild(ov);
+    ov.onclick = async function (e) {
+      if (e.target === ov) { ov.remove(); return; } var b = e.target.closest && e.target.closest('button'); if (!b) return; if (b.getAttribute('data-m') === 'cancel') { ov.remove(); return; }
+      var k = b.getAttribute('data-lk'); if (k == null) return; var r = rows[parseInt(k, 10)], sel = ov.querySelector('select[data-s="' + k + '"]'), c = r.c.filter(function (x) { return String(x.step_id) === sel.value; })[0]; if (!c) return;
+      try { await flushDoc(); await api('POST', '/api/pipeline-links/link', { step_id: c.step_id, run_key: r.key, state: r.state, mode: 'manual', protocol_id: r.pid, protocol_title: r.title, project: r.project, uses: c.uses || [], run_date: day }); ov.remove(); await reloadDoc(); say(r.state === 'done' ? 'Linked: ' + c.pipeline + ' \u203a ' + c.name + ' is ticked off' : 'Linked: ' + c.name + ' is ticked off when that run is saved'); }
+      catch (er) { say('Could not link it: ' + (er.message || er), true); }
+    };
+  }
+
+  /* ---- a protocol planned with the Planning tab's "Plan a protocol" card joins the plan (the card stays as the reference) ---- */
+  async function adoptCards(had) {
+    var now = Array.prototype.slice.call(document.querySelectorAll('#wf-doc .wf-plan-block')).filter(function (c) { return had.indexOf(c) < 0 && !c.getAttribute('data-plan-id'); }), any = false;
+    for (var i = 0; i < now.length; i++) {
+      var h = now[i].querySelector('.wf-plan-head strong'), title = h ? h.textContent.trim() : '', p = ((typeof S !== 'undefined' && S.protocols) || []).filter(function (x) { return x.title === title; })[0]; if (!p) continue;
+      try { var out = await api('POST', '/api/day-plan/protocol', { plan_date: _workflowDate, protocol_id: p.id, project: (typeof _wfActiveProject === 'string' ? _wfActiveProject : '') || '' }); now[i].setAttribute('data-plan-id', String(out.id)); any = true; } catch (e) { /* the card is still there */ }
+    }
+    if (any) { try { if (typeof _wfDocDebouncedSave === 'function') _wfDocDebouncedSave(); } catch (e) { /* saved on the next edit */ } refresh(); }
+  }
+
+  /* ---- clicks ---- */
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest && e.target.closest('#wf-dayplan [data-go]'); if (a) { _workflowDate = a.getAttribute('data-go'); if (_workflowDate > todayLocal()) _wfActiveTab = 'planning'; loadView(); return; }
+    var b = e.target.closest && e.target.closest('#wf-dayplan [data-dp]'); if (!b) return; var act = b.getAttribute('data-dp'), rowEl = b.closest('.dp-r'), id = rowEl ? parseInt(rowEl.getAttribute('data-id'), 10) : 0;
+    if (act === 'proto') openProto(); else if (act === 'linkrun') openLinkRun(); else if (act === 'run') run(id); else if (act === 'open') { if (typeof setView === 'function') setView('scratch'); } else if (act === 'del') del(id); else if (act === 'pdone') tick(id, true);
+    else if (act === 'move') { var inp = document.createElement('input'); inp.type = 'date'; inp.className = 'dp-date'; inp.min = todayLocal(); inp.setAttribute('aria-label', 'Move to'); rowEl.querySelector('.dp-a').appendChild(inp); inp.onchange = function () { moveTo(id, inp.value); }; try { inp.showPicker(); } catch (x) { inp.focus(); } }
+  });
+  document.addEventListener('change', function (e) {
+    var t = e.target; if (!t || !t.closest) return;
+    if (t.matches && t.matches('#wf-dayplan .dp-cb')) { tick(parseInt(t.closest('.dp-r').getAttribute('data-id'), 10), t.checked); return; }
+    if (t.id === 'dp-goto' && t.value) { _workflowDate = t.value; if (t.value > todayLocal()) _wfActiveTab = 'planning'; loadView(); }
+  });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Enter' && e.target && e.target.id === 'dp-new') { e.preventDefault(); addTask(); } });
+
+  /* ---- the run is saved: tick off its plan item; the planning sync and tab switches refresh the panel ---- */
+  async function runInfo(runId) {
+    var rs = null;
+    try { if (typeof _getRunByIdLocal === 'function' && runId) { var l = _getRunByIdLocal(runId); if (l) rs = { runId: l.runId, protocol: l.protocol, group: l.group_name }; } } catch (e) { /* try the others */ }
+    if (!rs && !runId && typeof _scratchProtoRun !== 'undefined' && _scratchProtoRun) rs = { runId: _scratchProtoRun.runId, protocol: _scratchProtoRun.protocol, group: _scratchProtoRun.group_name };
+    if (!rs) { try { var d = await api('GET', '/api/active-runs'), r = (d.runs || []).find(function (x) { return x.run_id === runId; }); if (r) { var pr = {}; try { pr = JSON.parse(r.protocol_json || '{}'); } catch (e) { /* none */ } rs = { runId: r.run_id, protocol: pr, group: r.group_name }; } } catch (e) { /* no run */ } }
+    return rs;
+  }
+  async function finished(ctx) {
+    var gone = true; try { var d = await api('GET', '/api/active-runs'); gone = !(d.runs || []).some(function (r) { return r.run_id === ctx.runId; }); } catch (e) { /* assume saved */ } if (!gone) return;
+    var r = await api('POST', '/api/day-plan/run-finished', { run_key: 'run_' + ctx.runId, protocol_id: ctx.protocol && ctx.protocol.id, project: ctx.group || '', run_date: todayLocal() });
+    if (r.status === 'ticked') { say('Ticked off in today\u2019s plan: ' + r.item.text); schedule(); if (DP.date === todayLocal()) { DP.loaded = false; } }
+  }
+  function install() {
+    if (typeof spSaveRunToEntry === 'function' && !spSaveRunToEntry.__dp) {
+      var o = spSaveRunToEntry; spSaveRunToEntry = window.spSaveRunToEntry = async function (runId) { var ctx = null; try { ctx = await runInfo(runId); } catch (e) { /* no context */ } var res = await o.apply(this, arguments); try { if (ctx) await finished(ctx); } catch (e) { /* the run itself is saved */ } return res; }; spSaveRunToEntry.__dp = true;
+    }
+    if (typeof _wfSwitchTab === 'function' && !_wfSwitchTab.__dp) { var os = _wfSwitchTab; _wfSwitchTab = window._wfSwitchTab = async function () { var r = await os.apply(this, arguments); schedule(); return r; }; _wfSwitchTab.__dp = true; }
+    if (typeof window._wfPlanInsert === 'function' && !window._wfPlanInsert.__dp) {
+      var op = window._wfPlanInsert; window._wfPlanInsert = function () { var had = Array.prototype.slice.call(document.querySelectorAll('#wf-doc .wf-plan-block')); var r = op.apply(this, arguments); setTimeout(function () { adoptCards(had); }, 80); return r; }; window._wfPlanInsert.__dp = true;
+    }
+    if (typeof _wfSyncDailyPlan === 'function' && !_wfSyncDailyPlan.__dp) { var oy = _wfSyncDailyPlan; _wfSyncDailyPlan = window._wfSyncDailyPlan = async function () { var r = await oy.apply(this, arguments); try { if (document.getElementById('wf-dayplan')) refresh(); } catch (e) { /* later */ } return r; }; _wfSyncDailyPlan.__dp = true; }
+  }
+  setTimeout(install, 0);
+  window._dpRefresh = refresh;
+})();
+/* END (day-plan) */

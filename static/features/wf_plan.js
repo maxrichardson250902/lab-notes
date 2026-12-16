@@ -26,6 +26,23 @@
 var _planPickerOpenFor = null;   // 'planning' (only Planning tab uses this)
 var _planFormState = null;       // { protocol, values } while modal open
 
+/* repeating groups (protocol-groups): the shared implementation is window._grp (protocols.js); this tells it where a plan's values live and how to redraw the form */
+function _wfPlanGroupReg() {
+  var g = window._grp; if (!g || g.ctx.plan) return;
+  g.ctx.plan = {
+    get: function(gid) { return _planFormState && _planFormState.values ? _planFormState.values[gid] : null; },
+    put: function(gid, rows) { if (_planFormState) _planFormState.values[gid] = rows; },
+    field: function(gid) { var st = _planFormState; return st ? (st.fields.filter(function(f) { return f.id === gid && f.type === 'group'; })[0] || null) : null; },
+    changed: function() {},
+    repaint: function() { var b = document.getElementById('wf-plan-modal-body'); if (b) b.innerHTML = _wfPlanRenderForm(); },
+    poly: function() {
+      var st = _planFormState, pf = st && st.fields.filter(function(f) { return f.type === 'text' && /polymerase/i.test((f.id || '') + ' ' + (f.label || '')); })[0];
+      if (pf && st.values[pf.id]) return String(st.values[pf.id]);
+      try { return localStorage.getItem('sp_tm_poly') || ''; } catch (e) { return ''; }
+    }
+  };
+}
+
 /* ── Picker: list protocols, click to open the metadata form ─────────── */
 
 window.wfShowPlanPicker = async function() {
@@ -141,6 +158,7 @@ function _wfPlanRenderForm() {
   }
   st.fields.forEach(function(f, i) {
     html += '<div class="wf-plan-fld">';
+    if (f.type === 'group' && window._grp) { _wfPlanGroupReg(); html += window._grp.render('plan', f) + '</div>'; return; }      // a repeating group draws its own title and cards
     html += '<label class="wf-plan-fld-lbl">' + _wfPlanEsc(f.label || f.id) + '</label>';
     if (f.type === 'table') {
       html += _wfPlanRenderTable(f, i);
@@ -263,8 +281,10 @@ function _wfPlanBuildBlockHtml(st) {
   // Scalar fields → simple two-column table
   var scalarRows = [];
   var tableFields = [];
+  var groupFields = [];
   st.fields.forEach(function(f) {
     if (f.type === 'table') tableFields.push(f);
+    else if (f.type === 'group') groupFields.push(f);
     else {
       var v = st.values[f.id];
       if (v && String(v).trim()) {
@@ -303,6 +323,7 @@ function _wfPlanBuildBlockHtml(st) {
     h += '</tbody></table></div>';
   });
 
+  groupFields.forEach(function(f) { if (window._grp) h += window._grp.planHtml(f, st.values[f.id]); });      // one table per repeating group, a row per repeat that has something in it
   h += '</div><p><br></p>';   // trailing empty paragraph → caret lands after the block
   return h;
 }
@@ -345,3 +366,40 @@ function _wfPlanInjectStyles() {
 }
 
 })();
+
+/* BEGIN (protocol-organise-plan) */
+(function () {
+  if (typeof window.wfShowPlanPicker !== 'function') { if (window.console) console.warn('protocol-organise-plan: not installed, the plan picker was not found'); return; }
+  /* "Plan a protocol" on the Planning tab: the list is grouped like the run picker (General / Project: x / Unsorted / One-off write-ups, newest first) with a search box and a scope drop-down.
+     Clicking a protocol still opens its metadata form exactly as before. Uses window._protoOrg from the protocol-organise block in protocols.js. */
+  var SC = 'all';
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function hasSchema(p) { try { return !!(JSON.parse(p.metadata_schema || '{}').fields || []).length; } catch (e) { return false; } }
+  function paint(list) {
+    var el = document.getElementById('wf-plan-list'), O = window._protoOrg; if (!el || !O) return;
+    var q = ((document.getElementById('wf-plan-q') || {}).value || '').trim().toLowerCase(), secs = O.sections(list, SC, q);
+    el.innerHTML = secs.map(function (sc) {
+      return '<div style="font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;color:#8a7f72;font-weight:700;margin:10px 2px 3px">' + E(sc.title) + '</div>' + sc.items.map(function (p) {
+        var one = O.scopeOf(p) === 'oneoff';
+        return '<div class="wf-plan-pick" onclick="_wfPlanPick(' + p.id + ')"><div style="font-weight:600;color:#4a4139">' + E(p.title) + (one && p.day && p.title.indexOf(O.dayLabel(p.day)) < 0 ? ' <span style="font-weight:400;font-size:11px;color:#7a3a96">\u00b7 one-off ' + E(O.dayLabel(p.day)) + '</span>' : '') + '</div>' +
+          '<div style="font-size:11px;color:#8a7f72">' + (hasSchema(p) ? 'has metadata form' : 'no metadata schema \u2014 will insert title only') + '</div></div>';
+      }).join('');
+    }).join('') || '<div style="color:#8a7f72;padding:12px">Nothing matches.</div>';
+  }
+  var o = window.wfShowPlanPicker;
+  window.wfShowPlanPicker = async function () {
+    var r = await o.apply(this, arguments);
+    try {
+      var body = document.getElementById('wf-plan-modal-body'), O = window._protoOrg; if (!body || !O || !body.querySelector('.wf-plan-pick')) return r;     // nothing listed (no protocols / failed): leave it
+      var data = await api('GET', '/api/protocols'), list = data.protocols || []; if (!document.getElementById('wf-plan-modal-body')) return r;
+      var opts = O.scopeOptions(list); if (!opts.some(function (x) { return x[0] === SC; })) SC = 'all';
+      body.innerHTML = '<div style="display:flex;gap:6px;margin-bottom:4px"><input id="wf-plan-q" type="text" placeholder="Search protocols\u2026" spellcheck="false" style="flex:1;min-width:0;border:1px solid #d5cec0;border-radius:4px;padding:6px 8px;font:inherit;font-size:13px">' +
+        '<select id="wf-plan-scope" aria-label="Show protocols" style="border:1px solid #d5cec0;border-radius:4px;background:#faf8f4;font:inherit;font-size:13px;padding:5px 6px;max-width:44%">' + opts.map(function (x) { return '<option value="' + E(x[0]) + '"' + (x[0] === SC ? ' selected' : '') + '>' + E(x[1]) + '</option>'; }).join('') + '</select></div><div id="wf-plan-list"></div>';
+      document.getElementById('wf-plan-q').addEventListener('input', function () { paint(list); });
+      document.getElementById('wf-plan-scope').addEventListener('change', function (e) { SC = e.target.value; paint(list); });
+      paint(list);
+    } catch (e) { if (window.console) console.warn('protocol-organise-plan:', e && e.message ? e.message : e); }
+    return r;
+  };
+})();
+/* END (protocol-organise-plan) */
