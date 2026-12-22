@@ -14,6 +14,7 @@
   window.__boltzCloneHook = true;
 
   var BAR_ID = 'boltz-clone-bar';
+  var _lastSig = null;
 
   function _currentSelection() {
     if (typeof _cl === 'undefined' || !_cl || !_cl.parsed || !_cl.parsed.seq) return null;
@@ -39,14 +40,18 @@
     if (!content) return;
     var inCloning = (typeof S !== 'undefined' && S && S.view === 'cloning');
     var bar = document.getElementById(BAR_ID);
-    if (!inCloning) { if (bar) bar.remove(); return; }
+    if (!inCloning) { if (bar) bar.remove(); _lastSig = null; return; }
     if (!bar) {
       bar = document.createElement('div');
       bar.id = BAR_ID;
       content.insertBefore(bar, content.firstChild);
+      _lastSig = null;
     }
     var sel = _currentSelection();
     var name = (typeof _cl !== 'undefined' && _cl && _cl.parsed && _cl.parsed.name) || 'sequence';
+    var sig = name + '|' + (sel ? sel.start + '-' + sel.end + '|' + sel.how : 'none');
+    if (sig === _lastSig) return;  // selection unchanged — leave result text alone
+    _lastSig = sig;
     if (!sel) {
       bar.style.cssText = 'padding:.6rem .8rem;margin-bottom:.8rem;background:#f5f1eb;border-radius:6px;font-size:.85rem;color:#8a7f72';
       bar.textContent = 'Boltz: no highlighted region yet in ' + name + ' — drag on the map to select DNA, or annotate a CDS.';
