@@ -22,7 +22,14 @@ Exit codes: 0 = tool call obtained, 1 = no tool call, 2 = model
 unreachable/off (wake/start it first and re-run).
 """
 import json
+import os
 import sys
+
+# Python puts the script's directory (scripts/) on sys.path, not the
+# repo root, so `import core` fails under
+# `docker compose exec lab-notes python3 scripts/tool_probe.py`.
+# Add the repo root first.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import httpx
 
