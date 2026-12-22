@@ -1,9 +1,17 @@
 // ── LLM status ───────────────────────────────────────────────────────────────
-// Header chip (polls GET /api/llm/status) + full view with wake/start
-// buttons (POST /api/llm/wake, POST /api/llm/llm-start, proxied by
-// features/llm_status/router.py). The wake service starts each action
-// in the background, so button clicks return immediately and the UI
-// keeps polling — a wake or model start can take minutes.
+// Header chip (polls GET /api/llm/status) with a popover holding the
+// Wake workstation / Start model buttons, plus a full view with the
+// same buttons and more detail. Buttons live in the popover first:
+// the model has to be woken before Enrichment / Workflow / Plan
+// Converter can use it, so the action must be one click away from
+// every view, not buried in a view nobody opens. The full view is
+// for diagnostics (host/SSH/wake-reachable facts, wake-service
+// detail, reasons).
+//
+// Wake/start go to POST /api/llm/wake and POST /api/llm/llm-start,
+// proxied by features/llm_status/router.py. The wake service starts
+// each action in the background, so button clicks return immediately
+// and the UI keeps polling — a wake or model start can take minutes.
 
 var _llmStatusCache = null;
 var _llmStatusPollStarted = false;
@@ -23,6 +31,7 @@ function _injectLlmStatusStyles() {
   var st = document.createElement('style');
   st.id = 'llm-status-css';
   st.textContent =
+    '.llm-chip-wrap{position:relative;display:flex;align-items:center}' +
     '.llm-chip{display:flex;align-items:center;gap:6px;padding:6px 10px;' +
     'background:transparent;border:1px solid var(--border2);border-radius:4px;' +
     'color:var(--muted);font-family:var(--sans);font-size:12px;cursor:pointer;' +
@@ -33,6 +42,17 @@ function _injectLlmStatusStyles() {
     '.llm-chip[data-state="waking"] .llm-dot,.llm-chip[data-state="starting"] .llm-dot{background:var(--amber)}' +
     '.llm-chip[data-state="busy"] .llm-dot{background:var(--blue)}' +
     '.llm-chip[data-state="refused"] .llm-dot{background:var(--red)}' +
+    '.llm-popover{position:absolute;right:0;top:calc(100% + 8px);width:300px;' +
+    'max-width:calc(100vw - 24px);background:var(--surface);border:1px solid var(--border);' +
+    'border-radius:6px;box-shadow:0 8px 28px rgba(0,0,0,.14);padding:14px 16px;' +
+    'z-index:100;display:none}' +
+    '.llm-popover.open{display:block}' +
+    '.llm-popover .llm-state-line{font-size:16px}' +
+    '.llm-popover[data-state="ready"] .llm-state-line .llm-dot{background:var(--accent)}' +
+    '.llm-popover[data-state="waking"] .llm-state-line .llm-dot,' +
+    '.llm-popover[data-state="starting"] .llm-state-line .llm-dot{background:var(--amber)}' +
+    '.llm-popover[data-state="busy"] .llm-state-line .llm-dot{background:var(--blue)}' +
+    '.llm-popover[data-state="refused"] .llm-state-line .llm-dot{background:var(--red)}' +
     '.llm-status-card{background:var(--surface);border:1px solid var(--border);' +
     'border-radius:6px;padding:16px 18px;margin-bottom:16px;max-width:680px}' +
     '.llm-state-line{display:flex;align-items:center;gap:10px;font-family:var(--serif);' +
@@ -47,6 +67,7 @@ function _injectLlmStatusStyles() {
     '.llm-hint{margin-top:8px;color:var(--muted);font-size:13px;line-height:1.5}' +
     '.llm-actions{display:flex;gap:10px;margin:16px 0;flex-wrap:wrap}' +
     '.llm-actions .btn:disabled{opacity:.45;cursor:default}' +
+    '.llm-popover .llm-actions{margin:12px 0}' +
     '.llm-facts{display:flex;flex-direction:column;gap:4px;font-size:13px}' +
     '.llm-fact{display:flex;gap:12px}' +
     '.llm-fact-name{color:var(--muted);font-family:var(--mono);font-size:11px;' +
@@ -61,51 +82,49 @@ function _llmYesNo(v) {
   return 'Unknown';
 }
 
-function _paintLlmChip(status) {
-  var chip = document.getElementById('llm-chip');
-  if (!chip) return;
-  var state = (status && status.state) || 'off';
-  chip.dataset.state = state;
-  var label = chip.querySelector('.llm-chip-label');
-  if (label) label.textContent = _LLM_STATE_LABELS[state] || 'Model off';
+function _llmHintFor(status, state) {
+  if (state === 'off' && status && status.host_up === false) {
+    return 'Workstation is off. Wake it, then start the model once the host is up.';
+  }
+  if (state === 'off' && status && status.host_up === true) {
+    return 'Workstation is up but the model is not running. Start the model.';
+  }
+  if (state === 'waking' || state === 'starting') {
+    return 'This can take minutes. Leave this open — the status keeps polling.';
+  }
+  if (state === 'refused') {
+    return 'Check the Cloudflare Access service token and that the wake app accepts it.';
+  }
+  if (state === 'busy') {
+    return 'A request is running on the model. Other requests queue.';
+  }
+  if (state === 'ready') {
+    return 'The model is ready to use.';
+  }
+  return '';
 }
 
-function _paintLlmStatusBody(status) {
-  var body = document.getElementById('llm-status-body');
-  if (!body) return;
-  var state = (status && status.state) || 'off';
+// Shared by the popover and the full view so both gate buttons the same way.
+// `prefix` makes the button ids unique per surface ('pop' / 'llm').
+function _llmActionsHtml(status, state, prefix) {
   var canWake = state === 'off' && !_llmActionInFlight;
   var canStart = state === 'off' && status && status.host_up === true && !_llmActionInFlight;
-
-  var hint = '';
-  if (state === 'off' && status && status.host_up === false) {
-    hint = 'Workstation is off. Use Wake workstation, then Start model once the host is up.';
-  } else if (state === 'off' && status && status.host_up === true) {
-    hint = 'Workstation is up but the model is not running. Use Start model.';
-  } else if (state === 'waking' || state === 'starting') {
-    hint = 'This can take minutes. Leave this page — the status keeps polling.';
-  } else if (state === 'refused') {
-    hint = 'Check the Cloudflare Access service token and that the wake app accepts it.';
-  } else if (state === 'busy') {
-    hint = 'A request is running on the model. Other requests queue.';
-  } else if (state === 'ready') {
-    hint = 'The model is ready to use.';
-  }
-
-  var html = '<div class="llm-status-card" data-state="' + esc(state) + '">';
-  html += '<div class="llm-state-line"><span class="llm-dot"></span>' +
-    esc(_LLM_STATE_LABELS[state] || 'Model off') + '</div>';
-  if (status && status.reason) {
-    html += '<div class="llm-reason">' + esc(status.reason) + '</div>';
-  }
-  if (hint) {
-    html += '<div class="llm-hint">' + esc(hint) + '</div>';
-  }
-  html += '<div class="llm-actions">';
-  html += '<button class="btn" id="llm-wake-btn"' + (canWake ? '' : ' disabled') + '>Wake workstation</button>';
-  html += '<button class="btn primary" id="llm-start-btn"' + (canStart ? '' : ' disabled') + '>Start model</button>';
+  var html = '<div class="llm-actions">';
+  html += '<button class="btn" id="' + prefix + '-wake-btn"' + (canWake ? '' : ' disabled') + '>Wake workstation</button>';
+  html += '<button class="btn primary" id="' + prefix + '-start-btn"' + (canStart ? '' : ' disabled') + '>Start model</button>';
   html += '</div>';
-  html += '<div class="llm-facts">';
+  return html;
+}
+
+function _llmBindActionButtons(prefix) {
+  var wakeBtn = document.getElementById(prefix + '-wake-btn');
+  if (wakeBtn) wakeBtn.addEventListener('click', function() { _llmAction('wake', wakeBtn); });
+  var startBtn = document.getElementById(prefix + '-start-btn');
+  if (startBtn) startBtn.addEventListener('click', function() { _llmAction('llm-start', startBtn); });
+}
+
+function _llmFactsHtml(status) {
+  var html = '<div class="llm-facts">';
   html += '<div class="llm-fact"><span class="llm-fact-name">Model ready</span><span class="llm-fact-value">' +
     esc(_llmYesNo(status ? status.llm_ready : null)) + '</span></div>';
   html += '<div class="llm-fact"><span class="llm-fact-name">Busy</span><span class="llm-fact-value">' +
@@ -128,13 +147,62 @@ function _paintLlmStatusBody(status) {
     });
     html += '</div>';
   }
+  return html;
+}
+
+function _paintLlmChip(status) {
+  var chip = document.getElementById('llm-chip');
+  if (!chip) return;
+  var state = (status && status.state) || 'off';
+  chip.dataset.state = state;
+  var label = chip.querySelector('.llm-chip-label');
+  if (label) label.textContent = _LLM_STATE_LABELS[state] || 'Model off';
+}
+
+function _paintLlmPopover(status) {
+  var pop = document.getElementById('llm-popover');
+  if (!pop) return;
+  var state = (status && status.state) || 'off';
+  pop.dataset.state = state;
+  var html = '<div class="llm-state-line"><span class="llm-dot"></span>' +
+    esc(_LLM_STATE_LABELS[state] || 'Model off') + '</div>';
+  if (status && status.reason) {
+    html += '<div class="llm-reason">' + esc(status.reason) + '</div>';
+  }
+  var hint = _llmHintFor(status, state);
+  if (hint) {
+    html += '<div class="llm-hint">' + esc(hint) + '</div>';
+  }
+  html += _llmActionsHtml(status, state, 'pop');
+  html += '<button class="btn" id="pop-details-btn">Details…</button>';
+  pop.innerHTML = html;
+  _llmBindActionButtons('pop');
+  var detailsBtn = document.getElementById('pop-details-btn');
+  if (detailsBtn) detailsBtn.addEventListener('click', function() {
+    _closeLlmPopover();
+    setView('llm_status');
+  });
+}
+
+function _paintLlmStatusBody(status) {
+  var body = document.getElementById('llm-status-body');
+  if (!body) return;
+  var state = (status && status.state) || 'off';
+  var html = '<div class="llm-status-card" data-state="' + esc(state) + '">';
+  html += '<div class="llm-state-line"><span class="llm-dot"></span>' +
+    esc(_LLM_STATE_LABELS[state] || 'Model off') + '</div>';
+  if (status && status.reason) {
+    html += '<div class="llm-reason">' + esc(status.reason) + '</div>';
+  }
+  var hint = _llmHintFor(status, state);
+  if (hint) {
+    html += '<div class="llm-hint">' + esc(hint) + '</div>';
+  }
+  html += _llmActionsHtml(status, state, 'llm');
+  html += _llmFactsHtml(status);
   html += '</div>';
   body.innerHTML = html;
-
-  var wakeBtn = document.getElementById('llm-wake-btn');
-  if (wakeBtn) wakeBtn.addEventListener('click', function() { _llmAction('wake', wakeBtn); });
-  var startBtn = document.getElementById('llm-start-btn');
-  if (startBtn) startBtn.addEventListener('click', function() { _llmAction('llm-start', startBtn); });
+  _llmBindActionButtons('llm');
 }
 
 async function _refreshLlmStatus() {
@@ -149,6 +217,7 @@ async function _refreshLlmStatus() {
     };
   }
   _paintLlmChip(_llmStatusCache);
+  _paintLlmPopover(_llmStatusCache);
   _paintLlmStatusBody(_llmStatusCache);
 }
 
@@ -179,8 +248,16 @@ async function _llmAction(action, btn) {
     toast('Request failed: ' + e.message, true);
   } finally {
     _llmActionInFlight = false;
+    _paintLlmPopover(_llmStatusCache);
     _paintLlmStatusBody(_llmStatusCache);
   }
+}
+
+function _closeLlmPopover() {
+  var pop = document.getElementById('llm-popover');
+  if (pop) pop.classList.remove('open');
+  var chip = document.getElementById('llm-chip');
+  if (chip) chip.setAttribute('aria-expanded', 'false');
 }
 
 function _injectLlmChip() {
@@ -194,15 +271,46 @@ function _injectLlmChip() {
     }
     return;
   }
+  var wrap = document.createElement('div');
+  wrap.className = 'llm-chip-wrap';
+  wrap.id = 'llm-chip-wrap';
+
   var chip = document.createElement('button');
   chip.type = 'button';
   chip.id = 'llm-chip';
   chip.className = 'llm-chip';
   chip.dataset.state = 'off';
+  chip.setAttribute('aria-expanded', 'false');
   chip.innerHTML = '<span class="llm-dot"></span><span class="llm-chip-label">Model off</span>';
-  chip.title = 'LLM status — click for details';
-  chip.addEventListener('click', function() { setView('llm_status'); });
-  host.insertBefore(chip, host.firstChild);
+  chip.title = 'LLM status — click for wake / start';
+  chip.addEventListener('click', function() {
+    var pop = document.getElementById('llm-popover');
+    if (!pop) return;
+    var open = pop.classList.toggle('open');
+    chip.setAttribute('aria-expanded', open ? 'true' : 'false');
+  });
+  wrap.appendChild(chip);
+
+  var pop = document.createElement('div');
+  pop.id = 'llm-popover';
+  pop.className = 'llm-popover';
+  pop.dataset.state = 'off';
+  pop.innerHTML = '<div class="llm-state-line"><span class="llm-dot"></span>Checking…</div>';
+  wrap.appendChild(pop);
+
+  host.insertBefore(wrap, host.firstChild);
+
+  if (!window._llmPopOutsideBound) {
+    window._llmPopOutsideBound = true;
+    document.addEventListener('click', function(e) {
+      var w = document.getElementById('llm-chip-wrap');
+      if (w && !w.contains(e.target)) _closeLlmPopover();
+    });
+    document.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape') _closeLlmPopover();
+    });
+  }
+  _paintLlmPopover(_llmStatusCache);
 }
 
 function _startLlmStatusPoll() {
