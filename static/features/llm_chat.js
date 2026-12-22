@@ -9,33 +9,48 @@ function _lcInjectStyles() {
   var style = document.createElement('style');
   style.id = 'llm-chat-css';
   style.textContent =
-    '.lc-wrap{display:flex;gap:16px;max-width:1100px;align-items:flex-start}' +
-    '.lc-side{width:240px;flex:0 0 auto}' +
-    '.lc-chat-item{display:flex;justify-content:space-between;align-items:center;gap:6px;' +
-    'width:100%;box-sizing:border-box;padding:8px 10px;margin-bottom:6px;border:1px solid #d5cec0;' +
-    'border-radius:6px;background:#fff;cursor:pointer;font-size:.85rem;color:#4a4139;text-align:left}' +
-    '.lc-chat-item.active{border-color:#5b7a5e;background:#eef3ee}' +
-    '.lc-chat-item .lc-del{border:none;background:none;cursor:pointer;color:#a39a8c;padding:2px 4px}' +
-    '.lc-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:10px}' +
-    '.lc-projects{border:1px solid #d5cec0;border-radius:6px;background:#fff;padding:10px}' +
-    '.lc-projects-list{max-height:130px;overflow-y:auto;margin:6px 0}' +
-    '.lc-projects-list label{display:flex;gap:6px;align-items:center;font-size:.85rem;color:#4a4139;padding:2px 0;cursor:pointer}' +
-    '.lc-messages{overflow-y:auto;max-height:60vh;border:1px solid #d5cec0;border-radius:6px;' +
-    'background:#fff;padding:12px;display:flex;flex-direction:column;gap:10px}' +
-    '.lc-msg{padding:8px 10px;border-radius:8px;max-width:85%;white-space:pre-wrap;font-size:.88rem;line-height:1.55;color:#4a4139}' +
-    '.lc-msg.user{align-self:flex-end;background:#eef3ee}' +
-    '.lc-msg.assistant{align-self:flex-start;background:#f5f2ec}' +
-    '.lc-msg .lc-role{display:block;font-size:.68rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;margin-bottom:4px}' +
-    '.lc-context{align-self:center;background:#fff8e6;border:1px dashed #d9b84a;border-radius:6px;' +
-    'padding:6px 10px;font-size:.8rem;color:#6b5a1e}' +
-    '.lc-error{color:#c0796a;font-size:.85rem}' +
-    '.lc-model-actions{display:none;gap:8px}' +
+    /* Two-pane, full-height layout like .nb-layout: the chat list rail on
+       the left, the conversation filling the rest. The view is registered
+       wide, so .content uses --wide-cap (Settings) instead of the 1100px
+       default. */
+    '.lc-wrap{display:flex;gap:20px;height:calc(100vh - 120px);min-height:520px;align-items:stretch}' +
+    '.lc-side{width:260px;min-width:260px;display:flex;flex-direction:column;gap:12px;overflow:hidden}' +
+    '.lc-chat-list{flex:1;min-height:0;overflow-y:auto}' +
+    '.lc-chat-item{display:flex;justify-content:space-between;align-items:center;gap:8px;' +
+    'width:100%;box-sizing:border-box;padding:10px 12px;margin-bottom:2px;border:none;border-left:3px solid transparent;' +
+    'background:transparent;cursor:pointer;font-size:13px;color:var(--muted);text-align:left;transition:background .1s}' +
+    '.lc-chat-item:hover{background:var(--surface2)}' +
+    '.lc-chat-item.active{background:var(--tag-bg);border-left-color:var(--accent);color:var(--text);font-weight:500}' +
+    '.lc-chat-item .lc-del{border:none;background:none;cursor:pointer;color:var(--dim);padding:2px 4px;line-height:1}' +
+    '.lc-chat-item .lc-del:hover{color:var(--red)}' +
+    '.lc-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:12px}' +
+    '.lc-projects{background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:14px 16px}' +
+    '.lc-section-label{font-size:11px;letter-spacing:2px;text-transform:uppercase;color:var(--muted);' +
+    'font-family:var(--mono);display:flex;align-items:center;gap:8px;margin-bottom:8px}' +
+    '.lc-section-label::after{content:\'\'\';flex:1;height:1px;background:var(--border)}' +
+    '.lc-projects-list{max-height:130px;overflow-y:auto;margin-bottom:10px;border:1px solid var(--border);border-radius:4px;padding:6px 10px}' +
+    '.lc-projects-list label{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--text);padding:3px 0;cursor:pointer}' +
+    '.lc-messages{flex:1;min-height:0;overflow-y:auto;background:var(--surface);border:1px solid var(--border);' +
+    'border-radius:6px;padding:16px;display:flex;flex-direction:column;gap:12px}' +
+    '.lc-msg{padding:10px 14px;border-radius:6px;max-width:85%;white-space:pre-wrap;font-size:14px;line-height:1.55;color:var(--text)}' +
+    '.lc-msg.user{align-self:flex-end;background:var(--tag-bg);border-left:3px solid var(--accent)}' +
+    '.lc-msg.assistant{align-self:flex-start;background:var(--surface);border:1px solid var(--border)}' +
+    '.lc-msg .lc-role{display:block;font-family:var(--mono);font-size:10.5px;letter-spacing:1px;' +
+    'text-transform:uppercase;color:var(--dim);margin-bottom:4px}' +
+    '.lc-context{align-self:center;background:var(--surface2);border:1px dashed var(--amber);border-radius:6px;' +
+    'padding:6px 12px;font-size:12.5px;color:var(--amber);font-family:var(--mono)}' +
+    '.lc-error{color:var(--red);font-size:13px}' +
+    '.lc-model-actions{display:none;gap:10px}' +
     '.lc-model-actions.show{display:flex}' +
-    '.lc-composer{display:flex;gap:8px;align-items:flex-start}' +
-    '.lc-composer textarea{flex:1;width:auto;box-sizing:border-box;font-family:inherit;font-size:.88rem;' +
-    'color:#4a4139;background:#fff;border:1px solid #d5cec0;border-radius:6px;padding:8px 10px;resize:vertical}' +
-    '.lc-empty{color:#8a7f72;font-size:.9rem}' +
-    '@media (max-width:640px){.lc-wrap{flex-direction:column}.lc-side{width:100%}.lc-messages{max-height:55vh}}';
+    '.lc-model-actions .btn:disabled{opacity:.45;cursor:default}' +
+    '.lc-composer{display:flex;gap:10px;align-items:flex-end;background:var(--surface);' +
+    'border:1px solid var(--border);border-radius:6px;padding:10px}' +
+    '.lc-composer textarea{flex:1;width:auto;box-sizing:border-box;font-family:inherit;font-size:14px;' +
+    'color:var(--text);background:var(--surface);border:1px solid var(--border2);border-radius:4px;padding:8px 10px;resize:vertical}' +
+    '.lc-composer textarea:focus{outline:none;border-color:var(--accent)}' +
+    '.lc-composer .btn:disabled{opacity:.45;cursor:default}' +
+    '.lc-empty{color:var(--muted);font-size:13px;line-height:1.5}' +
+    '@media (max-width:640px){.lc-wrap{flex-direction:column;height:auto;min-height:0}.lc-side{width:100%;min-width:0}.lc-chat-list{max-height:200px}.lc-messages{max-height:55vh}}';
   document.head.appendChild(style);
 }
 
@@ -262,16 +277,18 @@ async function _lcNewChat() {
 }
 
 async function renderLLMChat(el) {
+  var title = document.getElementById('page-title');
+  if (title) title.textContent = 'LLM Chat';
   _lcInjectStyles();
   el.innerHTML =
     '<div class="lc-wrap">' +
     '  <div class="lc-side">' +
     '    <button class="btn primary" id="lc-new" style="width:100%">+ New chat</button>' +
-    '    <div id="lc-chat-list" style="margin-top:12px"></div>' +
+    '    <div class="lc-chat-list" id="lc-chat-list"></div>' +
     '  </div>' +
     '  <div class="lc-main">' +
     '    <div class="lc-projects">' +
-    '      <div style="font-size:.72rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72">Projects (whole lab history)</div>' +
+    '      <div class="lc-section-label">Projects (whole lab history)</div>' +
     '      <div class="lc-projects-list" id="lc-projects-list"></div>' +
     '      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
     '        <button class="btn" id="lc-pull-btn">Pull into context</button>' +
@@ -313,4 +330,4 @@ async function renderLLMChat(el) {
   }
 }
 
-registerView('llm_chat', renderLLMChat);
+registerView('llm_chat', renderLLMChat, { wide: true });
