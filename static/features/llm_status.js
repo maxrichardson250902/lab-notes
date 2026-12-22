@@ -215,6 +215,8 @@ function _startLlmStatusPoll() {
 }
 
 async function renderLlmStatus(el) {
+  var title = document.getElementById('page-title');
+  if (title) title.textContent = 'LLM Status';
   el.innerHTML =
     '<div style="max-width:680px">' +
     '<h2 style="font-family:var(--serif);font-size:24px;font-weight:600;margin-bottom:6px">LLM Status</h2>' +
