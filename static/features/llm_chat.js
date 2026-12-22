@@ -224,16 +224,28 @@ async function _lcSend() {
   if (err) { err.textContent = ''; err.style.display = 'none'; }
   if (modelActions) modelActions.classList.remove('show');
   try {
-    await api('POST', '/api/llm-chat/chats/' + _lcState.chatId + '/messages', { content: content });
+    var resp = await fetch('/api/llm-chat/chats/' + _lcState.chatId + '/messages', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: content })
+    });
+    var data = null;
+    try { data = await resp.json(); } catch (e) { data = null; }
+    if (!resp.ok) {
+      if (err) {
+        err.textContent = (data && typeof data.detail === 'string' && data.detail) || ('Request failed (HTTP ' + resp.status + ')');
+        err.style.display = 'block';
+      }
+      if (resp.status === 503 && modelActions) {
+        modelActions.classList.add('show');
+        _lcRefreshModelGating();
+      }
+      return;
+    }
     if (input) input.value = '';
     _lcLoadMessages();
     _lcLoadChats();
   } catch (e) {
-    if (err) { err.textContent = e.message || 'Request failed'; err.style.display = 'block'; }
-    if (modelActions && e.status === 503) {
-      modelActions.classList.add('show');
-      _lcRefreshModelGating();
-    }
+    if (err) { err.textContent = 'Request failed: ' + e.message; err.style.display = 'block'; }
   } finally {
     _lcState.inFlight = false;
     if (sendBtn) { sendBtn.disabled = false; sendBtn.textContent = 'Send'; }
