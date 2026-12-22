@@ -7,7 +7,11 @@ services:
     volumes:
       - lab-data:/data
       - /home/max/.config/rclone:/root/.config/rclone:ro
-      - ~/.ssh:/root/.ssh:ro # SSH keys for the Boltz runner to reach the 3090
+      # Root-owned copy of the Boltz SSH key + config (see .env.example).
+      # The container runs as root, and ssh refuses config/keys owned by
+      # another user — a bind mount of ~/.ssh keeps the host's uid, so
+      # the key must live in a root-owned directory on the host.
+      - /srv/boltz-ssh:/root/.ssh:ro
       - ./static:/app/static
     environment:
       # Glimmer / llama-server via Cloudflare. Defaults match core/llm.py;
