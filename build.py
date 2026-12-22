@@ -19,8 +19,8 @@ OUT_HTML = STATIC / "index.html"
 # the buttons it wires up will silently no-op.
 FEATURE_ORDER = [
     "notebook", "wf_editor", "workflow", "wf_plan", "protocols", "summaries","pipeline" ,"addform",
-     "scratch", "reminders", "hours", "gel_annotation", "timeline",
-    "plan_converter","circuits","cloning","codon","sanger", "papers", "dilution","import_data","backup","tm_calc",  "import", "enrichment",
+     "scratch", "reminders", "hours", "gel_annotation", "gel_plan", "timeline",
+    "plan_converter","circuits","cloning","codon","sanger", "papers", "dilution","import_data", "datalab_core", "datalab", "datalab_plate_core", "datalab_plate", "sanger_link","backup","tm_calc",  "import", "enrichment",
     "settings",
     "projects",
 ]
