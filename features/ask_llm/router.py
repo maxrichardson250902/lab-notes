@@ -44,7 +44,7 @@ def ask_llm(body: AskRequest):
     if context:
         prompt = f"Text from the lab notes:\n---\n{context}\n---\n\nQuestion: {question}"
     try:
-        answer = call_llm_3090(SYSTEM, prompt, max_tokens=120000)
+        answer = call_llm_3090(SYSTEM, prompt, max_tokens=120000, timeout=3600)
     except LLMUnavailable as e:
         raise HTTPException(503, str(e))
     return {"answer": answer}

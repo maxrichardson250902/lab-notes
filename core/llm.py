@@ -10,14 +10,14 @@ live in the repo.
 Entry points
 ------------
 * call_llm_3090(system, prompt, max_tokens) — synchronous, the signature
-  every existing feature already uses. Raises LLMUnavailable when the
-  model is off, loading, refused, or unreachable, so callers can treat
-  "off" as a normal state.
+every existing feature already uses. Raises LLMUnavailable when the
+model is off, loading, refused, or unreachable, so callers can treat
+"off" as a normal state.
 * llm(prompt, system, max_tokens) — async version, returns "" on any
-  failure (callers treat that as 'LLM unavailable').
+failure (callers treat that as 'LLM unavailable').
 * get_llm_status() — combines GET $LLM_BASE_URL/health with the wake
-  service's GET $WAKE_BASE_URL/api/status and reports one of:
-  off | waking | starting | ready | busy | refused.
+service's GET $WAKE_BASE_URL/api/status and reports one of:
+off | waking | starting | ready | busy | refused.
 * fetch_url_text(url) — unchanged helper.
 
 The old Claude (Anthropic) backend and the SSH/Ollama layer are gone
@@ -94,8 +94,8 @@ def _messages(system: str, prompt: str) -> list:
 
 def _chat_body(system: str, prompt: str, max_tokens: int) -> dict:
     # The model thinks before it answers, hence the recommended sampling
-    # and generous token budget. Keep the sampling defaults here so
-    # every caller gets the thinking behaviour.
+    # and generous token budget. Keep the sampling defaults here so every
+    # caller gets the thinking behaviour.
     return {
         "model": _model(),
         "messages": _messages(system, prompt),
@@ -132,10 +132,12 @@ def _extract_content(data) -> str:
     return content.strip()
 
 
-def _chat_sync(system: str, prompt: str, max_tokens: int) -> str:
+def _chat_sync(system: str, prompt: str, max_tokens: int,
+               timeout: float | None = None) -> str:
     """One chat call. Raises LLMUnavailable on any failure."""
+    effective_timeout = timeout if timeout is not None else _timeout_seconds()
     try:
-        with httpx.Client(timeout=_timeout_seconds()) as client:
+        with httpx.Client(timeout=effective_timeout) as client:
             resp = client.post(
                 f"{_base_url()}/v1/chat/completions",
                 json=_chat_body(system, prompt, max_tokens),
@@ -143,7 +145,7 @@ def _chat_sync(system: str, prompt: str, max_tokens: int) -> str:
             )
     except httpx.TimeoutException:
         raise LLMUnavailable(
-            f"Model timed out after {_timeout_seconds():g}s — "
+            f"Model timed out after {effective_timeout:g}s — "
             "it may be waking or loading"
         )
     except httpx.HTTPError as e:
@@ -156,17 +158,20 @@ def _chat_sync(system: str, prompt: str, max_tokens: int) -> str:
     return _extract_content(data)
 
 
-def call_llm_3090(system: str, prompt: str, max_tokens: int = 2000) -> str:
+def call_llm_3090(system: str, prompt: str, max_tokens: int = 2000,
+                  timeout: float | None = None) -> str:
     """Synchronous chat call to Glimmer via llama-server.
 
     Same signature as before, so existing callers pick up the new backend
     with no change. Raises LLMUnavailable when the model is off, loading,
     refused, or unreachable. If the answer comes back empty, retry once
-    with double the token budget.
+    with double the token budget. `timeout` overrides LLM_TIMEOUT_SECONDS
+    for this call only (e.g. long Ask LLM answers); default is the env
+    value / 300s.
     """
-    content = _chat_sync(system, prompt, max_tokens)
+    content = _chat_sync(system, prompt, max_tokens, timeout=timeout)
     if not content:
-        content = _chat_sync(system, prompt, max_tokens * 2)
+        content = _chat_sync(system, prompt, max_tokens * 2, timeout=timeout)
     return content
 
 
@@ -290,8 +295,8 @@ async def fetch_url_text(url: str) -> str:
             resp = await client.get(url)
             if resp.status_code == 200:
                 text = resp.text
-                text = re.sub(r"<script[^>]*>.*?</script>", "", text, flags=re.DOTALL)
-                text = re.sub(r"<style[^>]*>.*?</style>", "", text, flags=re.DOTALL)
+                text = re.sub(r"<script.*?>.*?</script>", "", text, flags=re.DOTALL)
+                text = re.sub(r"<style.*?>.*?</style>", "", text, flags=re.DOTALL)
                 text = re.sub(r"<[^>]+>", " ", text)
                 text = re.sub(r"\s+", " ", text).strip()
                 return text[:6000]
