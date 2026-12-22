@@ -6,11 +6,15 @@ Run inside the container against a TEMPORARY database (never /data/lab.db):
 
 It monkeypatches core.database.DB_PATH before importing main, so
 init_all_tables() creates the protein/boltz tables in a temp file.
-Exits 0 when every check passes, 1 otherwise.
+The runner tests patch features.boltz.router's WoL/SSH/scp helpers,
+so no network or 3090 is involved. Exits 0 when every check passes,
+1 otherwise.
 """
 import os
 import sys
 import tempfile
+from pathlib import Path
+from types import SimpleNamespace
 
 tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
 tmp.close()
@@ -90,6 +94,109 @@ def main():
         check("structure rejects bad extension", r.status_code == 400, str(r.text[:200]))
         r = client.delete("/api/protein/structures/%d" % sid)
         check("structure delete", r.status_code == 200)
+
+        # ── Runner: no config → unconfigured ────────────────────────────────
+        r = client.get("/api/boltz/runner")
+        check("runner reports unconfigured without env", r.status_code == 200
+              and r.json().get("configured") is False, str(r.text[:200]))
+
+        # ── Runner: configured, with WoL/SSH/scp patched out ────────────────
+        import features.boltz.router as _br
+
+        results_dir = tempfile.mkdtemp(prefix="boltz-results-")
+        env_keys = ["BOLTZ_PC_MAC", "BOLTZ_PC_IP", "BOLTZ_PC_USER",
+                    "BOLTZ_PC_SSH_PORT", "BOLTZ_WORKDIR",
+                    "BOLTZ_BOOT_TIMEOUT", "BOLTZ_JOB_TIMEOUT", "BOLTZ_RESULTS_DIR"]
+        saved_env = {k: os.environ.get(k) for k in env_keys}
+        os.environ.update({
+            "BOLTZ_PC_MAC": "AA:BB:CC:DD:EE:FF",
+            "BOLTZ_PC_IP": "192.0.2.10",
+            "BOLTZ_PC_USER": "your_username",
+            "BOLTZ_PC_SSH_PORT": "22",
+            "BOLTZ_WORKDIR": "/home/your_username/boltz-jobs",
+            "BOLTZ_BOOT_TIMEOUT": "30",
+            "BOLTZ_JOB_TIMEOUT": "60",
+            "BOLTZ_RESULTS_DIR": results_dir,
+        })
+
+        def fake_ssh_run(cfg, cmd, timeout=60):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def fake_ssh_run_fail(cfg, cmd, timeout=60):
+            if "boltz predict" in cmd:
+                return SimpleNamespace(returncode=1, stdout="", stderr="boom")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def fake_scp_from(cfg, remote_dir, local_dir):
+            Path(local_dir).mkdir(parents=True, exist_ok=True)
+            Path(local_dir, "model_0.cif").write_text("FAKE CIF")
+
+        saved_fns = {n: getattr(_br, n) for n in (
+            "_wake_pc", "_wait_for_ssh", "_ssh_run", "_scp_to",
+            "_scp_from", "_start_runner_thread")}
+        started = []
+        _br._wake_pc = lambda mac: True
+        _br._wait_for_ssh = lambda ip, port, timeout: True
+        _br._ssh_run = fake_ssh_run
+        _br._scp_to = lambda cfg, local, remote: None
+        _br._scp_from = fake_scp_from
+        _br._start_runner_thread = lambda job_id: started.append(job_id)
+        try:
+            r = client.get("/api/boltz/runner")
+            check("runner reports configured with env", r.status_code == 200
+                  and r.json().get("configured") is True, str(r.text[:200]))
+
+            r = client.post("/api/boltz/submit", json={
+                "name": "runner-test", "protein_sequence": "MKTA", "source": "boltz"})
+            check("configured submit dispatches", r.status_code == 200
+                  and r.json().get("dispatched") is True
+                  and r.json().get("status") == "waking", str(r.text[:300]))
+            rid = r.json()["id"]
+            check("runner thread started once", started == [rid], str(started))
+            check("second claim rejected", _br._begin_run(rid) is False)
+
+            _br._run_job(rid)  # synchronous: thread was patched out above
+            r = client.get("/api/boltz/jobs/%d" % rid)
+            check("run_job completes to done", r.status_code == 200
+                  and r.json().get("status") == "done", str(r.text[:300]))
+            r = client.get("/api/boltz/jobs/%d/log" % rid)
+            check("job log has events", r.status_code == 200
+                  and len(r.json().get("items", [])) >= 3, str(r.text[:300]))
+            r = client.get("/api/boltz/jobs/%d/results" % rid)
+            paths = [i["path"] for i in r.json().get("items", [])]
+            check("results lists output + DONE", r.status_code == 200
+                  and "model_0.cif" in paths and "DONE.txt" in paths, str(r.text[:300]))
+            r = client.get("/api/boltz/jobs/%d/results/model_0.cif" % rid)
+            check("result download serves file", r.status_code == 200
+                  and r.text == "FAKE CIF", str(r.text[:200]))
+            check("missing result is 404", client.get(
+                "/api/boltz/jobs/%d/results/nope.cif" % rid).status_code == 404)
+
+            # Failure path → error, then rerun recovers.
+            _br._ssh_run = fake_ssh_run_fail
+            r = client.post("/api/boltz/submit", json={
+                "name": "fail-test", "protein_sequence": "MKTA", "source": "boltz"})
+            fid = r.json()["id"]
+            _br._run_job(fid)
+            r = client.get("/api/boltz/jobs/%d" % fid)
+            check("failed run lands in error", r.status_code == 200
+                  and r.json().get("status") == "error"
+                  and "boom" in (r.json().get("error") or ""), str(r.text[:300]))
+            _br._ssh_run = fake_ssh_run
+            r = client.post("/api/boltz/jobs/%d/rerun" % fid)
+            check("rerun re-dispatches errored job", r.status_code == 200
+                  and r.json().get("dispatched") is True, str(r.text[:300]))
+            check("rerun of waking job is 409", client.post(
+                "/api/boltz/jobs/%d/rerun" % fid).status_code == 409)
+        finally:
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            for n, fn in saved_fns.items():
+                setattr(_br, n, fn)
+
     print("\n%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0
 
