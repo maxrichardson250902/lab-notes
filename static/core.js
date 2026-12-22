@@ -523,7 +523,7 @@ function setView(v) {
     dilution: 'Dilution Calculator',
     DNAmanager: 'DNAmanager', settings: 'Settings',
     pipeline: 'Pipeline', import_data: 'DNA Manager', hours: 'Work Log', gel_annotation: 'Gel Annotation',
-    cloning: 'Cloning', sanger: 'Sanger', papers: 'Papers', circuits: 'Circuits', tm_calc: 'Tm Calculator', backup: 'Backup',
+    cloning: 'Cloning', sanger: 'Sanger', papers: 'Papers', circuits: 'Circuits', tm_calc: 'Tm Calculator', backup: 'Backup', datalab: 'Data Lab',
   };
   document.getElementById('page-title').textContent = titles[v] || v;
 
