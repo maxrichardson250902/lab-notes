@@ -1071,10 +1071,10 @@ registerView('pipeline', renderPipeline, {wide:true});
   window.plImpTarget = function (t) { PL.imp.target = t; };
   window.plImpName = function (v) { PL.imp.name = v; };
   window.plImpGo = async function () {
-    var p = PL.imp && PL.imp.parsed; if (!p || !p.steps.length) return; var body = { steps: p.steps.map(function (s) { return { name: s.name, protocol_id: s.protocol_id, project: s.project, uses: s.uses, depends: s.depends, output: s.output, notes: s.notes }; }), edges: p.edges, columns: 4 };
+    var p = PL.imp && PL.imp.parsed; if (!p || !p.steps.length) return; var body = { steps: p.steps.map(function (s) { return { name: s.name, protocol_id: s.protocol_id, project: s.project, uses: s.uses, depends: s.depends, output: s.output, notes: s.notes, strand: s.strand || '' }; }), edges: p.edges, columns: 4 };
     if (PL.imp.target === 'this' && PL.current) body.pipeline_id = PL.current.pipeline.id; else { body.name = (PL.imp.name || '').trim() || 'Imported pipeline'; body.description = p.goal || ''; }
     var r; try { r = await api('POST', '/api/pipeline-tools/import', body); } catch (e) { toast('Import failed: ' + (e.message || e), true); return; }
-    var n = p.steps.length; plImpClose(); PL.pipelines = (await api('GET', '/api/pipelines')).items || PL.pipelines; await plOpen(r.pipeline_id); toast(n + ' stage' + (n === 1 ? '' : 's') + ' added. Use Fit to page to tidy them.');
+    var n = p.steps.length; plImpClose(); PL.pipelines = (await api('GET', '/api/pipelines')).items || PL.pipelines; await plOpen(r.pipeline_id); toast(n + ' stage' + (n === 1 ? '' : 's') + ' added' + (p.strands && p.strands.length > 1 ? ' in ' + p.strands.length + ' lanes. Fit to page shows them all.' : '. Use Fit to page to tidy them.'));
   };
   function plImpDraw(first) {
     var im = PL.imp; if (!im) return; var o = document.getElementById('pl-imp'), keepDesc = (document.getElementById('pl-imp-desc') || {}).value || '', keepPaste = (document.getElementById('pl-imp-paste') || {}).value || im.text || '';
@@ -1102,6 +1102,75 @@ registerView('pipeline', renderPipeline, {wide:true});
     o.innerHTML = h + '</div>';
   }
 
+
+/* BEGIN (pipeline-strands) */
+  /* Pipeline strands (pipeline-strands). Steps can carry a strand (pipeline_steps.strand: "A", "Cloning" ...). This block, inside the page closure like pipeline-plus:
+     * draws every strand as a soft band with a vertical label behind its steps (#pl-lanes, from the node positions, so the bands follow when you drag); toolbar toggle "Lanes".
+     * Fit to page, for a pipeline that has strands, lays it out as lanes (the same layout the importer uses: a step is always to the right of what it needs, one row per strand) and zooms to fit.
+     * The import preview says how many strands it found instead of listing them. */
+  PL.lanes = true;
+  var PLN = { fill: ['#eef4ee', '#ebf1f8', '#f9f0e1', '#f2ebf7', '#f9ebeb', '#e8f4f2', '#f5f3df', '#efefef'], ink: ['#5b7a5e', '#4f7099', '#a9792d', '#7d5a99', '#a85a5a', '#3f8a82', '#8a8530', '#777777'] };
+  function plHasStrands() { return !!(PL.current && PL.current.steps.some(function (s) { return s.strand; })); }
+  function plLaneHtml() {
+    if (!PL.current || PL.lanes === false) return '';
+    var by = {}, order = []; PL.current.steps.forEach(function (s) { if (!s.strand) return; if (!by[s.strand]) { by[s.strand] = []; order.push(s.strand); } by[s.strand].push(s); });
+    if (!order.length) return '';
+    var minId = function (k) { return Math.min.apply(null, by[k].map(function (s) { return s.id; })); };
+    order.sort(function (a, b) { return minId(a) - minId(b); });
+    var xs = PL.current.steps.map(function (s) { return s.pos_x; }), x0 = Math.min.apply(null, xs) - 52, x1 = Math.max.apply(null, xs) + NW + 36, h = '';
+    order.forEach(function (k, i) {
+      var ss = by[k], y0 = Math.min.apply(null, ss.map(function (s) { return s.pos_y; })) - 16, y1 = Math.max.apply(null, ss.map(function (s) { return s.pos_y; })) + NH + 16, c = i % PLN.fill.length, lab = k.length > 18 ? k.slice(0, 17) + '\u2026' : k;
+      h += '<g class="pl-lane" data-strand="' + esc(k) + '" style="pointer-events:none"><rect x="' + x0 + '" y="' + y0 + '" width="' + (x1 - x0) + '" height="' + (y1 - y0) + '" rx="10" fill="' + PLN.fill[c] + '"/>' +
+        '<text transform="rotate(-90)" x="' + (-(y0 + y1) / 2) + '" y="' + (x0 + 16) + '" text-anchor="middle" font-size="12" font-weight="600" fill="' + PLN.ink[c] + '">' + esc(lab) + '</text></g>';
+    });
+    return h;
+  }
+  var oCanvasS = plCanvas;
+  plCanvas = function () {
+    var h = oCanvasS.apply(this, arguments); if (!PL.current) return h; var lh = plLaneHtml();
+    if (lh) h = h.replace('<g id="pl-edges">', '<g id="pl-lanes">' + lh + '</g><g id="pl-edges">');
+    if (plHasStrands()) h = h.replace('<span class="pl-sep"></span><button class="pl-btn" onclick="plImportOpen()"', '<button class="pl-btn' + (PL.lanes === false ? '' : ' pl-btn-p') + '" onclick="plLanesToggle()" title="Show or hide the coloured band behind each strand">\u2261 Lanes</button><span class="pl-sep"></span><button class="pl-btn" onclick="plImportOpen()"');
+    return h;
+  };
+  var oRedrS = plRedrGraph; plRedrGraph = function () { oRedrS.apply(this, arguments); var e = document.getElementById('pl-lanes'); if (e) e.innerHTML = plLaneHtml(); };
+  window.plLanesToggle = function () { PL.lanes = PL.lanes === false; plDraw(); };
+
+  /* the lane layout: the same algorithm and numbers as lane_layout() in features/pipeline_plus/router.py */
+  function plLanePos() {
+    var ss = PL.current.steps, idx = {}, i, GX = 40, GY = 30, LG = 54, M = 28; ss.forEach(function (s, k) { idx[s.id] = k; });
+    var preds = ss.map(function () { return []; }); PL.current.edges.forEach(function (e) { var a = idx[e.from_step], b = idx[e.to_step]; if (a !== undefined && b !== undefined && a !== b) preds[b].push(a); });
+    var depth = ss.map(function () { return 0; }), ch = true, it;
+    for (it = 0; it <= ss.length && ch; it++) { ch = false; ss.forEach(function (s, b) { var d = 0; preds[b].forEach(function (a) { d = Math.max(d, depth[a] + 1); }); if (d > depth[b] && d <= ss.length) { depth[b] = d; ch = true; } }); }
+    var order = [], minId = {}; ss.forEach(function (s) { if (s.strand) { if (order.indexOf(s.strand) < 0) order.push(s.strand); minId[s.strand] = Math.min(minId[s.strand] === undefined ? 1e12 : minId[s.strand], s.id); } });
+    order.sort(function (a, b) { return minId[a] - minId[b]; }); if (ss.some(function (s) { return !s.strand; })) order.push('');
+    var pos = [], top = M;
+    order.forEach(function (lane) {
+      var seen = {}, rows = 1;
+      ss.map(function (s, k) { return k; }).filter(function (k) { return (ss[k].strand || '') === lane; }).sort(function (a, b) { return ss[a].id - ss[b].id; }).forEach(function (k) { var sub = seen[depth[k]] || 0; seen[depth[k]] = sub + 1; rows = Math.max(rows, sub + 1); pos.push({ id: ss[k].id, x: M + 32 + depth[k] * (NW + GX), y: top + sub * (NH + GY) }); });
+      top += rows * (NH + GY) - GY + LG;
+    });
+    return pos;
+  }
+  var oFitS = window.plFit;
+  window.plFit = function () {
+    if (!plHasStrands()) return oFitS.apply(this, arguments);
+    var pos = plLanePos(), b = plBox(), m = 28, w = 0, h = 0, lanes = {}; pos.forEach(function (p) { w = Math.max(w, p.x + NW); h = Math.max(h, p.y + NH); });
+    PL.current.steps.forEach(function (s) { lanes[s.strand || ''] = 1; });
+    var z = Math.max(0.1, Math.min(1, b.W / (w + 2 * m), b.H / (h + 2 * m))); z = Math.round(z * 100) / 100; /* an overview: it always fits, even if the text is then too small to read (zoom in to read) */ var snap = plSnapshot();
+    plCommit(pos); PL.undo = snap; PL.zoom = z; PL.pan = { x: 6, y: 6 }; plDraw(); toast('Laid out in ' + Object.keys(lanes).length + ' lane' + (Object.keys(lanes).length === 1 ? '' : 's') + ' (zoom ' + Math.round(z * 100) + '%)');
+  };
+
+  /* the import preview: a one-line note instead of a list of strands */
+  var oImpS = plImpDraw;
+  plImpDraw = function () {
+    oImpS.apply(this, arguments);
+    try {
+      var p = PL.imp && PL.imp.parsed, o = document.getElementById('pl-imp'); if (!p || !o || !p.strands || p.strands.length < 2 || o.querySelector('.pl-strand-note')) return;
+      var st = o.querySelectorAll('.st'), el = st[st.length - 1]; if (!el) return;
+      el.insertAdjacentHTML('afterend', '<div class="pl-strand-note" style="margin:4px 0 8px;font-size:12px;color:#5b7a5e">\u2261 ' + p.strands.length + ' parallel strands found. Each is laid out as its own lane, and the strand labels are taken out of the step names' + (p.goal_removed ? ' and out of the description' : '') + '.</div>');
+    } catch (e) { /* the preview works without the note */ }
+  };
+/* END (pipeline-strands) */
 /* END (pipeline-plus) */
 window.plShowNew    = plShowNew;
 window.plHideNew    = plHideNew;

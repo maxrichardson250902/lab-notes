@@ -28,7 +28,7 @@ from pydantic import BaseModel
 
 from core.database import get_db, register_seed, register_table, ensure_column
 
-for _c, _t in (("output", "TEXT NOT NULL DEFAULT ''"), ("depends", "TEXT NOT NULL DEFAULT ''"), ("project", "TEXT NOT NULL DEFAULT ''"), ("dna", "TEXT NOT NULL DEFAULT '[]'"), ("done_at", "TEXT DEFAULT NULL")):
+for _c, _t in (("strand", "TEXT NOT NULL DEFAULT ''"), ("output", "TEXT NOT NULL DEFAULT ''"), ("depends", "TEXT NOT NULL DEFAULT ''"), ("project", "TEXT NOT NULL DEFAULT ''"), ("dna", "TEXT NOT NULL DEFAULT '[]'"), ("done_at", "TEXT DEFAULT NULL")):
     register_seed(lambda conn, c=_c, t=_t: ensure_column(conn, "pipeline_steps", c, t))
 
 register_table("pipeline_run_links", """CREATE TABLE IF NOT EXISTS pipeline_run_links (
@@ -41,7 +41,7 @@ router = APIRouter(prefix="/api", tags=["pipeline_plus"])
 
 
 def _ensure(conn):
-    for c, t in (("output", "TEXT NOT NULL DEFAULT ''"), ("depends", "TEXT NOT NULL DEFAULT ''"), ("project", "TEXT NOT NULL DEFAULT ''"), ("dna", "TEXT NOT NULL DEFAULT '[]'"), ("done_at", "TEXT DEFAULT NULL")):
+    for c, t in (("strand", "TEXT NOT NULL DEFAULT ''"), ("output", "TEXT NOT NULL DEFAULT ''"), ("depends", "TEXT NOT NULL DEFAULT ''"), ("project", "TEXT NOT NULL DEFAULT ''"), ("dna", "TEXT NOT NULL DEFAULT '[]'"), ("done_at", "TEXT DEFAULT NULL")):
         ensure_column(conn, "pipeline_steps", c, t)
 
 
@@ -157,6 +157,7 @@ USES: <the DNA / materials this step uses, comma separated, e.g. ER1, MR84, MR85
 NEEDS: <what must be ready before this step, in words>
 OUTPUT: <what this step produces, in words>
 AFTER: <numbers of the steps that must be finished first, comma separated, or none>
+STRAND: <only when some steps run in parallel with others: a short name for the branch this step belongs to, the same name on every step of that branch; leave the line out otherwise>
 NOTES: <anything else worth knowing: temperatures, times, controls>
 
 STEP 2: ...
@@ -167,6 +168,7 @@ Rules:
 - AFTER lists step numbers only (for example "1, 3"). The first step has "none".
 - USES: give the actual names I use (primers {primer_example}, plasmids like {plasmid_example}); do not invent names. If you do not know them, write what is needed in words, for example "forward primer for the insert".
 - OUTPUT should say what the next step receives, for example "gel-purified ER1 insert, about 1.2 kb".
+- If parts of the work run in parallel (for example one construct is cloned while another is prepared), give each parallel branch its own STRAND: name. Do NOT put strand labels in step titles or in GOAL, and do not write a list of the strands anywhere.
 {protocols}{project}
 MY EXPERIMENT:
 <describe what you want to do here>
@@ -192,6 +194,7 @@ _KEYS = {
     "protocol": ("protocol", "protocols", "protocol name"), "project": ("project", "group"), "uses": ("uses", "use", "dna", "primers", "materials", "reagents", "templates"),
     "depends": ("needs", "need", "depends", "dependency", "dependencies", "requires", "inputs", "input", "prerequisites"), "output": ("output", "outputs", "produces", "result", "yields"),
     "after": ("after", "depends on", "follows", "previous", "previous steps", "prereq"), "notes": ("notes", "note", "details", "description", "conditions"),
+    "strand": ("strand", "lane", "track", "branch"),
 }
 _KEYMAP = {alias: k for k, al in _KEYS.items() for alias in al}
 _STEP = re.compile(r"^\s*(?:#{1,4}\s*)?(?:\*\*)?\s*step\s*(\d+)\s*[:.\)\-–]?\s*(?:\*\*)?\s*(.*?)\s*(?:\*\*)?\s*$", re.I)
@@ -233,6 +236,71 @@ def _after_list(s, nsteps):
     return [int(x) for x in re.findall(r"\d+", txt)]
 
 
+# ---- strands (pipeline-strands): parallel branches of a pipeline ----
+# A reply from Claude may tag steps with a strand ("[Strand A] Overnights ...", "STRAND: Cloning"). The tag is taken out of the step name (the strand is kept as its own field), the
+# sentences about strands are taken out of the description, and an imported pipeline is laid out as LANES (one row per strand, time running left to right) instead of one long snake.
+_STRAND_TAG = re.compile(r"^\s*[\[(]\s*(?:strand|lane|branch|track)\s*[:\-]?\s*([^\])]{1,40}?)\s*[\])]\s*[:\-\u2013]?\s*", re.I)
+_STRAND_LEAD = re.compile(r"^\s*(?:strand|lane|branch|track)\s+([A-Za-z0-9]{1,3})\s*[:\-\u2013]\s+", re.I)
+_STRAND_TAIL = re.compile(r"\s*[\[(]\s*(?:strand|lane|branch|track)\s*[:\-]?\s*([^\])]{1,40}?)\s*[\])]\s*$", re.I)
+_STRAND_SENT = re.compile(r"\bstrands?\s+[A-Z0-9]\b|\bstrands\b|\b(?:each|every|the)\s+strand\b", re.I)
+NW, NH, LANE_X, LANE_GAP, LANE_PAD = 188, 116, 40, 54, 36               # the same numbers as the Pipeline page (node size) and its lane layout
+
+
+def _split_strand(name):
+    """'[Strand A] Overnights ...' -> ('Overnights ...', 'A'); no tag -> (name, '')."""
+    nm = (name or "").strip()
+    for rx, tail in ((_STRAND_TAG, False), (_STRAND_LEAD, False), (_STRAND_TAIL, True)):
+        m = rx.search(nm) if tail else rx.match(nm)
+        if m:
+            rest = (nm[:m.start()] + nm[m.end():]).strip(" -\u2013:")
+            return (rest or nm), m.group(1).strip()
+    return nm, ""
+
+
+def _clean_goal(goal):
+    """Takes the sentences about strands out of the description (they become lanes, so listing them is clutter). -> (clean, removed)"""
+    parts = re.split(r"(?<=[.!?])\s+", (goal or "").strip())
+    keep = [p for p in parts if not _STRAND_SENT.search(p)]
+    return " ".join(keep).strip(), " ".join(p for p in parts if p not in keep).strip()
+
+
+def lane_layout(strands, edges):
+    """strands: the strand of every step ('' = none); edges: [(from_index, to_index)].
+    -> [(x, y)] per step, y from 0. Columns are the longest chain of steps a step has to wait for (so a step is always to the right of what it needs), one lane per strand in order of
+    first appearance (steps without a strand last); steps of one lane that wait for the same thing are stacked inside the lane instead of overlapping."""
+    n = len(strands)
+    preds = [[] for _ in range(n)]
+    for a, b in edges:
+        if isinstance(a, int) and isinstance(b, int) and 0 <= a < n and 0 <= b < n and a != b:
+            preds[b].append(a)
+    depth = [0] * n
+    for _ in range(n + 1):                                              # longest path by relaxation; bounded, so a loop in the connections cannot hang it
+        changed = False
+        for b in range(n):
+            d = max((depth[a] + 1 for a in preds[b]), default=0)
+            if d > depth[b] and d <= n:
+                depth[b], changed = d, True
+        if not changed:
+            break
+    order = []
+    for s in strands:
+        if s and s not in order:
+            order.append(s)
+    if any(not s for s in strands):
+        order.append("")
+    pos, top = [None] * n, 0
+    for lane in order:
+        members = [i for i in range(n) if strands[i] == lane]
+        seen, rows = {}, 1
+        for i in members:
+            sub = seen.get(depth[i], 0)
+            seen[depth[i]] = sub + 1
+            rows = max(rows, sub + 1)
+            pos[i] = (60 + depth[i] * (NW + LANE_X), top + sub * (NH + 30))
+        top += rows * (NH + 30) - 30 + LANE_GAP
+    return pos
+
+
 def parse_text(text, protos):
     text = (text or "").strip()
     warnings, steps, name, goal = [], [], "", ""
@@ -252,7 +320,7 @@ def parse_text(text, protos):
             lps = s.get("linked_protocols"); lp = s.get("protocol") or (lps[0] if isinstance(lps, list) and lps else "")
             steps.append({"n": i + 1, "name": str(s.get("title") or s.get("name") or "Step %d" % (i + 1)), "protocol": str(lp or ""), "project": str(s.get("project") or ""),
                           "uses": _names(s.get("uses") or s.get("linked_dna") or []), "depends": str(s.get("needs") or s.get("depends") or ", ".join(s.get("materials") or [])),
-                          "output": str(s.get("output") or ""), "notes": str(s.get("notes") or s.get("description") or ""),
+                          "output": str(s.get("output") or ""), "notes": str(s.get("notes") or s.get("description") or ""), "strand": str(s.get("strand") or s.get("lane") or ""),
                           "after": [int(a) + (0 if "after" in s else 1) for a in (s.get("after") or s.get("dependencies") or []) if str(a).lstrip("-").isdigit()]})
     else:
         cur, lines = None, text.split("\n")
@@ -263,7 +331,8 @@ def parse_text(text, protos):
                 continue
             m = _STEP.match(line) or (_STEP_NUM.match(line) if use_loose else None)
             if m:
-                cur = {"n": int(m.group(1)), "name": m.group(2).strip(" *"), "protocol": "", "project": "", "uses": [], "depends": "", "output": "", "notes": "", "after": [], "_after": ""}
+                nm, sd = _split_strand(m.group(2).strip(" *"))
+                cur = {"n": int(m.group(1)), "name": nm, "strand": sd, "protocol": "", "project": "", "uses": [], "depends": "", "output": "", "notes": "", "after": [], "_after": ""}
                 steps.append(cur); continue
             kv = _KV.match(line)
             if kv:
@@ -279,6 +348,8 @@ def parse_text(text, protos):
                     cur["uses"] = _names(v)
                 elif k == "after":
                     cur["_after"] = v
+                elif k == "strand":
+                    cur["strand"] = v
                 elif k:
                     cur[k] = (cur[k] + " " + v).strip() if cur[k] else v
                 continue
@@ -302,7 +373,20 @@ def parse_text(text, protos):
         s["protocol_id"], s["protocol_match"] = pid, how
         if s["protocol"] and how == "none":
             warnings.append("Step %s: no protocol of yours is called \"%s\" (pick one in the list, or leave it unlinked)." % (s["n"], s["protocol"]))
-    return {"name": name, "goal": goal, "steps": steps, "edges": edges, "warnings": warnings}
+    for s in steps:                                                    # a strand written into the title (also in JSON replies) becomes the strand field
+        s.setdefault("strand", "")
+        if not s["strand"]:
+            s["name"], s["strand"] = _split_strand(s["name"])
+    strands, seen_s = [], {}
+    for s in steps:
+        if s["strand"]:
+            seen_s[s["strand"]] = seen_s.get(s["strand"], 0) + 1
+            if seen_s[s["strand"]] == 1:
+                strands.append(s["strand"])
+    goal_raw, goal_removed = goal, ""
+    if len(strands) >= 2:                                              # only when there really are strands, so a DNA "strand" in a goal is left alone
+        goal, goal_removed = _clean_goal(goal)
+    return {"name": name, "goal": goal, "goal_raw": goal_raw, "goal_removed": goal_removed, "steps": steps, "edges": edges, "warnings": warnings, "strands": [{"id": k, "count": seen_s[k]} for k in strands]}
 
 
 class TextBody(BaseModel):
@@ -328,6 +412,7 @@ class ImportStep(BaseModel):
     depends: Optional[str] = ""
     output: Optional[str] = ""
     notes: Optional[str] = ""
+    strand: Optional[str] = ""
 
 
 class ImportBody(BaseModel):
@@ -357,11 +442,16 @@ def import_steps(body: ImportBody):
         mx = conn.execute("SELECT MAX(pos_y) m FROM pipeline_steps WHERE pipeline_id=?", (pid,)).fetchone()["m"]
         y0 = (mx + 150) if mx is not None else 80
         ids = []
-        for i, s in enumerate(body.steps):                              # laid out as a snake, four to a row, so they are readable straight away
-            r, c = divmod(i, cols)
-            x = 60 + (c if r % 2 == 0 else cols - 1 - c) * 250
-            cur = conn.execute("INSERT INTO pipeline_steps (pipeline_id, name, notes, protocol_id, pos_x, pos_y, created, output, depends, project, dna) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                               (pid, s.name.strip() or "Step %d" % (i + 1), (s.notes or "").strip(), s.protocol_id, x, y0 + r * 150, now, (s.output or "").strip(), (s.depends or "").strip(), (s.project or "").strip(), json.dumps(_names(s.uses or []))))
+        strands = [(s.strand or "").strip() for s in body.steps]
+        lanes = lane_layout(strands, [(e.get("from"), e.get("to")) for e in (body.edges or [])]) if any(strands) else None
+        for i, s in enumerate(body.steps):                              # with strands: lanes (one row per strand); without: a snake, four to a row, so they are readable straight away
+            if lanes:
+                x, y = lanes[i][0], y0 + lanes[i][1]
+            else:
+                r, c = divmod(i, cols)
+                x, y = 60 + (c if r % 2 == 0 else cols - 1 - c) * 250, y0 + r * 150
+            cur = conn.execute("INSERT INTO pipeline_steps (pipeline_id, name, notes, protocol_id, pos_x, pos_y, created, output, depends, project, dna, strand) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                               (pid, s.name.strip() or "Step %d" % (i + 1), (s.notes or "").strip(), s.protocol_id, x, y, now, (s.output or "").strip(), (s.depends or "").strip(), (s.project or "").strip(), json.dumps(_names(s.uses or [])), strands[i]))
             ids.append(cur.lastrowid)
         n = 0
         for e in body.edges or []:
@@ -370,7 +460,7 @@ def import_steps(body: ImportBody):
                 conn.execute("INSERT INTO pipeline_edges (pipeline_id, from_step, to_step, created) VALUES (?,?,?,?)", (pid, ids[a], ids[b], now)); n += 1
         conn.execute("UPDATE pipelines SET updated=? WHERE id=?", (now, pid))
         conn.commit()
-    return {"pipeline_id": pid, "steps": ids, "edges": n}
+    return {"pipeline_id": pid, "steps": ids, "edges": n, "lanes": len(set(strands)) if any(strands) else 0}
 
 
 # ---------------------------------------------------------------- matching runs to steps
