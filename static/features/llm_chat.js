@@ -27,12 +27,12 @@ function _lcInjectStyles() {
     '.lc-projects{background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:14px 16px}' +
     '.lc-section-label{font-size:11px;letter-spacing:2px;text-transform:uppercase;color:var(--muted);' +
     'font-family:var(--mono);display:flex;align-items:center;gap:8px;margin-bottom:8px}' +
-    '.lc-section-label::after{content:\'\'\';flex:1;height:1px;background:var(--border)}' +
+    '.lc-section-label::after{content:\'\';flex:1;height:1px;background:var(--border)}' +
     '.lc-projects-list{max-height:130px;overflow-y:auto;margin-bottom:10px;border:1px solid var(--border);border-radius:4px;padding:6px 10px}' +
     '.lc-projects-list label{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--text);padding:3px 0;cursor:pointer}' +
     '.lc-messages{flex:1;min-height:0;overflow-y:auto;background:var(--surface);border:1px solid var(--border);' +
     'border-radius:6px;padding:16px;display:flex;flex-direction:column;gap:12px}' +
-    '.lc-msg{padding:10px 14px;border-radius:6px;max-width:85%;white-space:pre-wrap;font-size:14px;line-height:1.55;color:var(--text)}' +
+    '.lc-msg{padding:10px 14px;border-radius:8px;max-width:85%;white-space:pre-wrap;font-size:14px;line-height:1.55;color:var(--text)}' +
     '.lc-msg.user{align-self:flex-end;background:var(--tag-bg);border-left:3px solid var(--accent)}' +
     '.lc-msg.assistant{align-self:flex-start;background:var(--surface);border:1px solid var(--border)}' +
     '.lc-msg .lc-role{display:block;font-family:var(--mono);font-size:10.5px;letter-spacing:1px;' +
