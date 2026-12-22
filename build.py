@@ -20,7 +20,7 @@ OUT_HTML = STATIC / "index.html"
 FEATURE_ORDER = [
     "notebook", "wf_editor", "workflow", "wf_plan", "protocols", "summaries","pipeline" ,"addform",
      "scratch", "reminders", "hours", "gel_annotation", "gel_plan", "timeline",
-    "plan_converter","circuits","cloning","codon","sanger", "papers", "dilution","import_data", "datalab_core", "datalab", "datalab_plate_core", "datalab_plate", "sanger_link","backup","tm_calc",  "import", "enrichment",
+    "plan_converter","circuits","cloning","codon","protein","boltz","sanger", "papers", "dilution","import_data", "datalab_core", "datalab", "datalab_plate_core", "datalab_plate", "sanger_link","backup","tm_calc",  "import", "enrichment",
     "llm_status",
     "ask_llm",
     "llm_chat",
