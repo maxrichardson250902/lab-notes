@@ -34,6 +34,19 @@ _PLASMIDS = ["plasmid", "gblock", "part", "kitpart"]
 
 # two examples of the new group field, shipped as built-ins
 _EXTRA = {
+    "dna_gel_planner": {
+        "label": "DNA gel (planner)",
+        "schema": {"fields": [
+            {"id": "agarose_pct", "label": "Agarose %", "type": "number", "default": 1.0},
+            {"id": "buffer", "label": "Buffer", "type": "text", "default": "TAE"},
+            {"id": "voltage", "label": "Voltage", "type": "number", "default": 100},
+            {"id": "time_min", "label": "Run time (min)", "type": "number", "default": 30},
+            {"id": "wells", "label": "Wells", "type": "gel", "columns": [
+                {"id": "lane", "label": "Lane", "type": "number"}, {"id": "sample", "label": "Sample", "type": "text"},
+                {"id": "vol_ul", "label": "Volume (\u00b5L)", "type": "number"}, {"id": "expected", "label": "Expected size (bp)", "type": "text"}],
+             "comb": 12, "ladder": "1 kb Plus", "ladder_pos": "ends"},
+        ]},
+    },
     "pcr_multi": {
         "label": "PCR (several reactions)",
         "schema": {"fields": [
@@ -141,7 +154,7 @@ def clean_schema(raw: Any) -> dict:
         fid = f.get("id")
         if not isinstance(fid, str) or not fid.strip():
             continue
-        t = f.get("type") if f.get("type") in ("text", "number", "table", "dna", "group") else "text"
+        t = f.get("type") if f.get("type") in ("text", "number", "table", "dna", "group", "gel") else "text"
         out = {"id": _uniq(fid, used), "label": str(f.get("label") or fid).strip() or fid.strip(), "type": t}
         d = _num_or_text(f.get("default"))
         if d is not None and t in ("text", "number"):
@@ -154,6 +167,15 @@ def clean_schema(raw: Any) -> dict:
                 if isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"].strip():
                     cols.append({"id": _uniq(c["id"], cu), "label": str(c.get("label") or c["id"]).strip() or c["id"].strip(), "type": "number" if c.get("type") == "number" else "text"})
             out["columns"] = cols or [{"id": "col1", "label": "Column", "type": "text"}]
+        if t == "gel":                                                  # the gel planner (static/features/gel_plan.js): fixed columns, comb size, ladder
+            out["columns"] = [{"id": "lane", "label": "Lane", "type": "number"}, {"id": "sample", "label": "Sample", "type": "text"},
+                              {"id": "vol_ul", "label": "Volume (\u00b5L)", "type": "number"}, {"id": "expected", "label": "Expected size (bp)", "type": "text"}]
+            try:
+                out["comb"] = max(1, min(48, int(f.get("comb") or 12)))
+            except (TypeError, ValueError):
+                out["comb"] = 12
+            out["ladder"] = str(f.get("ladder") or "1 kb Plus").strip()[:60] or "1 kb Plus"
+            out["ladder_pos"] = f.get("ladder_pos") if f.get("ladder_pos") in ("ends", "first", "none") else "ends"
         if t == "group":
             su, subs = set(), []
             for s in (f.get("fields") if isinstance(f.get("fields"), list) else []):

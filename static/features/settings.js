@@ -244,6 +244,7 @@ registerView('settings', renderSettings);
     { id: 'poprun',  label: 'Protocols popup',  where: 'Everywhere: the Protocol library in a movable popup',  ctx: 'global', def: 'Alt+R',           mod: true  },
     { id: 'help',     label: 'Show the list of shortcuts',                  where: 'Everywhere, when you are not typing in a box', ctx: 'global', def: '?',        mod: false },
     { id: 'timechip', label: 'Insert a time chip',                          where: 'Workflow day page',                       ctx: 'wf',     def: 'Alt+Shift+T',     mod: true  },
+    { id: 'dnacard',  label: 'Show the card of the DNA name at the cursor', where: 'Workflow day page (the cursor in or just after a DNA name)', ctx: 'wf', def: 'Alt+I', mod: true  },
     { id: 'tagblock', label: 'Tag the block (or selected blocks) with a project', where: 'Workflow day page',                 ctx: 'wf',     def: 'Mod+G',           mod: true  },
     { id: 'tblrow',   label: 'Add a table row',                             where: 'Tables on the workflow day page',         ctx: 'wf',     def: 'Mod+Enter',       mod: true  },
     { id: 'tblcol',   label: 'Add a table column',                          where: 'Tables on the workflow day page',         ctx: 'wf',     def: 'Mod+Shift+Enter', mod: true  },

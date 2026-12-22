@@ -512,6 +512,7 @@ async function renderWorkflow(el) {
         '<button class="wf-tool-btn" onclick="_wfDocApi.insertTable()" title="Insert 2x2 table (or press Tab)">&#9783; Table</button>' +
         '<button class="wf-tool-btn" onclick="_wfDocApi.insertImage()">&#128247; Image</button>' +
         '<button class="wf-tool-btn" onclick="_wfDocApi.insertGel()">&#129516; Gel</button>' +
+        '<button class="wf-tool-btn" onclick="_gpInsertInDoc()" title="Plan a gel: comb, ladder, expected sizes from your DNA">&#129516; Gel plan</button>' +
         '<div class="wf-tool-sep"></div>' +
         '<button class="wf-tool-btn" onclick="wfInsertTimeChip()" title="Insert current time (Ctrl+T)">&#128338; Time</button>' +
         '<div class="wf-tool-sep"></div>' +

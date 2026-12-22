@@ -237,7 +237,7 @@ def create_project(body: ProjectCreate):
     return d
 
 
-@router.put("/projects/{name}")
+@router.put("/projects/{name:path}")
 def update_project(name: str, body: ProjectUpdate):
     """Update color_override or description. Auto-creates the row if absent so
     calling PUT with a colour on an implicit-only project just works."""
@@ -270,7 +270,7 @@ def update_project(name: str, body: ProjectUpdate):
     return d
 
 
-@router.delete("/projects/{name}")
+@router.delete("/projects/{name:path}")
 def delete_project(name: str):
     """Remove metadata row for a project. Does NOT touch data-groups values
     in any block, or any entries.group_name references — those are strings

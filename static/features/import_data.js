@@ -5684,3 +5684,65 @@ registerView('import_data', renderDnaManager, {wide:true});
   window.addEventListener('scroll', hide, true); window.addEventListener('resize', hide);
 })();
 /* END (dna-hover) */
+
+/* BEGIN (dna-card-key) */
+(function () {
+  if (typeof _dna === 'undefined') { if (window.console) console.warn('dna-card-key: not installed, the DNA link engine was not found'); return; }
+  /* A keyboard way to the hover card (dna-hover) of a DNA name in the Workflow text, for when hovering does not do it. With the caret in or just after a DNA name, press Alt+I (the binding "dnacard" in
+     Settings > Shortcuts; Alt+I when that list is not there): the same card appears at the name. Names you have just typed are found too (the page only links names when it is drawn): the name is looked up in
+     the DNA list from the text around the caret. With the card open: 1 = DNA manager, 2 = Cloning, 3 = Sanger, Esc = close; any other key closes it and is typed as usual. It reuses the card by sending
+     it a mouseover on the name, so the card itself (dna-hover) is unchanged. Only works with the caret inside the Workflow editor. */
+  var kbOpen = false, temp = null;
+  function cardEl() { return document.getElementById('dna-hover'); }
+  function cardShown() { var c = cardEl(); return !!c && c.style.display === 'block'; }
+  function inEditor() { var s = window.getSelection(); if (!s || !s.rangeCount || !s.anchorNode) return null; var n = s.anchorNode.nodeType === 1 ? s.anchorNode : s.anchorNode.parentElement; return n && n.closest ? n.closest('.wf-editor-area, #wf-doc') : null; }
+  function dropTemp() { if (temp && temp.parentNode) temp.parentNode.removeChild(temp); temp = null; }
+  function T(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  function find() {
+    var s = window.getSelection(), n = s.anchorNode, off = s.anchorOffset, el = n.nodeType === 1 ? n : n.parentElement, a = el.closest && el.closest('a.dna-link');
+    if (a) return { link: a };
+    if (n.nodeType === 3 && _dna.linkRegex && _dna.nameLookup) {                                  // a name typed in the text, not linked yet
+      var re = new RegExp(_dna.linkRegex.source, 'g'), t = n.textContent, m, best = null, bd = 1e9;
+      while ((m = re.exec(t))) { var st = m.index, en = st + m[0].length, d = off >= st && off <= en ? 0 : (off > en ? off - en : st - off); if (d < bd) { bd = d; best = { name: m[0], st: st, en: en }; } if (re.lastIndex === m.index) re.lastIndex++; }
+      if (best && bd <= 40 && _dna.nameLookup[best.name.toLowerCase()]) { var r = document.createRange(); r.setStart(n, best.st); r.setEnd(n, best.en); return { name: best.name, rect: r.getBoundingClientRect() }; }
+    }
+    var blk = el.closest ? el.closest('p, div, li, td, th, h3, h4') : null, links = blk ? [].slice.call(blk.querySelectorAll('a.dna-link')) : [];   // a linked name elsewhere in this block
+    if (links.length) { var before = links.filter(function (l) { return (l.compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING) || l.contains(n); }); return { link: (before.length ? before[before.length - 1] : links[0]) }; }
+    return null;
+  }
+  function open() {
+    var f = find(); if (!f) { T('No DNA name at the cursor. Put the cursor in or just after one.', true); return; }
+    var a = f.link;
+    if (!a) {                                                                                      // an invisible stand-in the card can be placed against
+      dropTemp(); a = temp = document.createElement('a'); a.className = 'dna-link'; a.setAttribute('data-dna-name', f.name);
+      a.style.cssText = 'position:fixed;left:' + f.rect.left + 'px;top:' + f.rect.top + 'px;width:' + Math.max(1, f.rect.width) + 'px;height:' + Math.max(1, f.rect.height) + 'px;opacity:0;pointer-events:none;';
+      document.body.appendChild(a);
+    }
+    a.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    setTimeout(function () {
+      var c = cardEl(); if (!c || c.style.display !== 'block') { dropTemp(); T('That name is not in the DNA list', true); return; }
+      kbOpen = true;
+      if (!c.querySelector('.dh-key')) c.insertAdjacentHTML('beforeend', '<div class="dh-key" style="font-size:.68rem;color:#8a7f72;margin-top:6px">Press 1 DNA manager \u00b7 2 Cloning \u00b7 3 Sanger \u00b7 Esc closes</div>');
+    }, 380);
+  }
+  function match(e) {
+    if (window._sc && typeof _sc.match === 'function') { try { return _sc.match(e, 'dnacard'); } catch (x) { /* fall back */ } }
+    return e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.key === 'i' || e.key === 'I' || e.code === 'KeyI');
+  }
+  document.addEventListener('keydown', function (e) {
+    if (kbOpen) {
+      if (!cardShown()) { kbOpen = false; dropTemp(); }
+      else if (e.key === 'Escape') { kbOpen = false; return; }                                       // the card's own handler closes it
+      else if (!e.ctrlKey && !e.metaKey && !e.altKey && /^[123]$/.test(e.key)) {
+        var b = cardEl().querySelector('button[data-a="' + ['dna', 'cloning', 'sanger'][+e.key - 1] + '"]');
+        e.preventDefault(); e.stopPropagation(); kbOpen = false; if (b && !b.disabled) b.click(); else T('That button is not available for this entry', true); return;
+      }
+      else if (!/^(Shift|Control|Alt|Meta)$/.test(e.key) && !match(e)) { kbOpen = false; var c0 = cardEl(); if (c0) c0.style.display = 'none'; dropTemp(); }
+    }
+    if (!match(e) || !inEditor()) return;
+    e.preventDefault(); e.stopPropagation();
+    if (cardShown()) { var c = cardEl(); c.style.display = 'none'; kbOpen = false; dropTemp(); return; }                  // the same key again closes it
+    open();
+  }, true);
+})();
+/* END (dna-card-key) */

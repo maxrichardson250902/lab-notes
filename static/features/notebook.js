@@ -428,3 +428,59 @@ registerView('notebook', renderNotebook);
   })();
 })();
 /* END (notebook-timeline) */
+
+/* BEGIN (project-export) */
+(function () {
+  if (typeof renderNotebookBook !== 'function') { if (window.console) console.warn('project-export: not installed, renderNotebookBook was not found'); return; }
+  /* An "Export" button in the header of an open project book (next to DELETE). It opens a small dialog and downloads GET /api/project-export (features/project_export):
+     everything the app holds about the project as one file for an LLM: the tagged notebook blocks (Workflow, and optionally Analysis and Planning), the protocols that were run
+     with their steps and each run's ticks and deviations, older entries, and the project's DNA (details, features, sequences as chosen). Formats: text, PDF, zip (text + .gb files). */
+  function E(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function T(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
+  function pref(k, d) { try { return localStorage.getItem('pe_' + k) || d; } catch (e) { return d; } }
+  function save(k, v) { try { localStorage.setItem('pe_' + k, v); } catch (e) { /* kept for this visit */ } }
+  function close() { var o = document.getElementById('pe-ov'); if (o) o.remove(); document.removeEventListener('keydown', onKey); }
+  function onKey(e) { if (e.key === 'Escape') close(); }
+  window._peClose = close;
+  window._peOpen = function () {
+    var name = S.nbBook; if (!name) return; close();
+    var fmt = pref('fmt', 'txt'), seq = pref('seq', 'short'), ex = pref('tabs', '1') === '1';
+    var ov = document.createElement('div'); ov.id = 'pe-ov'; ov.setAttribute('role', 'dialog'); ov.setAttribute('aria-modal', 'true'); ov.setAttribute('aria-label', 'Export project for an LLM');
+    ov.style.cssText = 'position:fixed;inset:0;background:rgba(40,34,28,.45);z-index:4000;display:flex;align-items:center;justify-content:center;padding:12px';
+    var radio = function (g, v, lab, cur, hint) { return '<label style="display:flex;gap:8px;align-items:baseline;margin:3px 0;font-size:13px;cursor:pointer"><input type="radio" name="pe-' + g + '" value="' + v + '"' + (cur === v ? ' checked' : '') + '><span>' + lab + (hint ? ' <span style="color:#8a7f72;font-size:11.5px">' + hint + '</span>' : '') + '</span></label>'; };
+    ov.innerHTML = '<div style="background:#fff;border:1px solid #d5cec0;border-radius:8px;width:min(460px,100%);max-height:94vh;overflow:auto;padding:16px 18px;box-shadow:0 12px 40px rgba(0,0,0,.25)">' +
+      '<div style="font-size:15px;font-weight:600;color:#4a4139;margin-bottom:2px">Export for an LLM</div><div style="font-size:12px;color:#8a7f72;margin-bottom:12px">' + E(name) + ': the notebook blocks, protocols run (with their steps) and the project\u2019s DNA, in one file.</div>' +
+      '<div style="font-size:11px;color:#6a5f52;margin-top:6px">File</div>' + radio('fmt', 'txt', 'Text (.txt)', fmt, 'easiest to paste or attach') + radio('fmt', 'pdf', 'PDF', fmt, 'same content') + radio('fmt', 'zip', 'Zip: text + the .gb files', fmt, 'for tools that read GenBank') +
+      '<div style="font-size:11px;color:#6a5f52;margin-top:10px">DNA sequences</div>' + radio('seq', 'none', 'Details only', seq, 'names, use, length, features') + radio('seq', 'short', 'Short sequences', seq, 'up to 3000 bp') + radio('seq', 'all', 'All sequences', seq, 'long: uses many tokens') +
+      '<label style="display:flex;gap:8px;align-items:center;margin-top:10px;font-size:13px;cursor:pointer"><input type="checkbox" id="pe-tabs"' + (ex ? ' checked' : '') + '> Include tagged blocks from the Analysis and Planning tabs</label>' +
+      '<div id="pe-msg" style="font-size:12px;color:#8a7f72;min-height:16px;margin-top:10px" aria-live="polite"></div>' +
+      '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px"><button type="button" class="btn" onclick="_peClose()">Cancel</button><button type="button" class="btn" id="pe-go" style="background:#5b7a5e;color:#fff;border-color:#5b7a5e" onclick="_peGo()">Download</button></div></div>';
+    document.body.appendChild(ov); document.addEventListener('keydown', onKey); ov.addEventListener('mousedown', function (e) { if (e.target === ov) close(); });
+  };
+  window._peGo = async function () {
+    var name = S.nbBook, g = function (n) { var r = document.querySelector('input[name="pe-' + n + '"]:checked'); return r ? r.value : ''; };
+    var fmt = g('fmt') || 'txt', seq = g('seq') || 'short', ex = document.getElementById('pe-tabs').checked ? 1 : 0, btn = document.getElementById('pe-go'), msg = document.getElementById('pe-msg');
+    save('fmt', fmt); save('seq', seq); save('tabs', ex ? '1' : '0'); btn.disabled = true; msg.textContent = 'Collecting the project\u2026';
+    try {
+      var r = await fetch('/api/project-export?project=' + encodeURIComponent(name) + '&format=' + fmt + '&sequences=' + seq + '&extra_tabs=' + ex);
+      if (!r.ok) { var d = null; try { d = await r.json(); } catch (e) { /* not JSON */ } throw new Error((d && d.detail) || ('The server answered ' + r.status)); }
+      var cd = r.headers.get('Content-Disposition') || '', m = /filename\*=UTF-8''([^;]+)/.exec(cd) || /filename="([^"]+)"/.exec(cd), fn = m ? decodeURIComponent(m[1]) : 'project_context.' + fmt;
+      var blob = await r.blob(), url = URL.createObjectURL(blob), a = document.createElement('a'); a.href = url; a.download = fn; document.body.appendChild(a); a.click(); a.remove(); setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+      T('Exported ' + fn + ' (' + Math.max(1, Math.round(blob.size / 1024)) + ' KB)'); close();
+    } catch (e) { msg.style.color = '#b0412f'; msg.textContent = 'Export failed: ' + (e.message || e); btn.disabled = false; }
+  };
+  var oBook = renderNotebookBook;
+  renderNotebookBook = async function () {
+    var r = await oBook.apply(this, arguments);
+    try {
+      var hdr = document.querySelector('.nb-page-list-hdr');
+      if (hdr && !document.getElementById('nb-export-btn')) {
+        var b = document.createElement('button'); b.id = 'nb-export-btn'; b.type = 'button'; b.textContent = 'EXPORT'; b.title = 'Download everything about this project as one file for an LLM';
+        b.className = 'nb-delete-btn'; b.style.color = '#3d5a3f'; b.onclick = window._peOpen;
+        var del = document.getElementById('nb-del-book-btn'); if (del) hdr.insertBefore(b, del); else hdr.appendChild(b);
+      }
+    } catch (e) { /* the book works without the button */ }
+    return r;
+  };
+})();
+/* END (project-export) */

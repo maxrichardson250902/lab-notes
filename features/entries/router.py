@@ -134,7 +134,7 @@ def delete_entry(entry_id: int):
         conn.commit()
     return {"deleted": entry_id}
 
-@router.delete("/entries/group/{group_name}")
+@router.delete("/entries/group/{group_name:path}")
 def delete_group_entries(group_name: str):
     with get_db() as conn:
         count = conn.execute("SELECT COUNT(*) FROM entries WHERE group_name=?", (group_name,)).fetchone()[0]

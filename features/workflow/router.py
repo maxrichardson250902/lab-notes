@@ -702,12 +702,13 @@ def blocks_by_group(group: str, limit: int = 200):
     with get_db() as conn:
         # 1) day_documents — the primary source
         for r in conn.execute(
-            "SELECT date, content FROM day_documents WHERE content != '' ORDER BY date DESC LIMIT ?",
-            (limit,)
+            "SELECT date, content FROM day_documents WHERE content != '' ORDER BY date DESC"
         ):
             hits = _extract_blocks_html_for_group(r["content"], group)
             if hits:
                 days[r["date"]] = hits
+                if len(days) >= limit:        # the limit counts days that HAVE this project's blocks (it used to cap the newest N days of any content, so an old project vanished)
+                    break
         # 2) workflow_entries fallback for dates NOT in day_documents. Only
         # entries whose group_name matches — no block scanning needed.
         we_dates = conn.execute(
@@ -891,57 +892,72 @@ def replace_run_block(body: ReplaceBlock):
     return {"replaced": False}
 
 
+# ── Balanced block scanner (notebook-fix) ────────────────────────────────────
+# The first version of these two functions matched <tag ...>(.*?)</tag> with a regex. That stops at the FIRST closing tag of the same name, so a block that
+# contains another block of the same kind was cut short: a ported protocol run (a <div> holding the run-details <div>, the step list and the tables) lost its
+# steps, and a list with a sub-list lost everything after the sub-list. This scanner keeps a stack of open tags and ends a block at its own closing tag.
+_BLOCK_TAGS = {"div", "p", "ul", "ol", "table", "pre", "blockquote", "h3", "h4"}
+_VOID_TAGS_SCAN = {"br", "img", "hr", "input", "meta", "link", "col", "wbr"}
+_TAG_TOKEN = re.compile(r'<(/?)([a-zA-Z][a-zA-Z0-9]*)((?:"[^"]*"|\'[^\']*\'|[^\'">])*)>')
+
+
+def _group_list(attrs: str) -> list[str]:
+    m = re.search(r'data-groups="([^"]*)"', attrs or '')
+    return [g.strip() for g in (m.group(1) if m else '').split(',') if g.strip()]
+
+
+def _iter_blocks(html: str, group: str | None = None):
+    """Yield (attrs, raw_html) for block elements.
+    group is None: every TOP-LEVEL block element (depth 0), tagged or not.
+    group given:   the OUTERMOST block elements tagged with that group, wherever they sit (a tagged block inside an untagged container is found too;
+                   a tagged block inside an already matched block is part of it, not a second block).
+    A block that is never closed runs to the end of the text."""
+    if not html:
+        return
+    stack: list[str] = []
+    cap = None                                   # (stack index, start offset, attrs) of the block being collected
+    for m in _TAG_TOKEN.finditer(html):
+        closing, tag, attrs = m.group(1), m.group(2).lower(), m.group(3) or ''
+        if not closing:
+            if tag in _VOID_TAGS_SCAN or attrs.rstrip().endswith('/'):
+                continue
+            if cap is None and tag in _BLOCK_TAGS:
+                if (group is None and not stack) or (group is not None and group in _group_list(attrs)):
+                    cap = (len(stack), m.start(), attrs)
+            stack.append(tag)
+        else:
+            if tag not in stack:
+                continue                         # a stray closing tag
+            while stack:
+                top = stack.pop()
+                if cap is not None and len(stack) == cap[0]:
+                    if top == tag:
+                        yield cap[2], html[cap[1]:m.end()]
+                        cap = None
+                if top == tag:
+                    break
+    if cap is not None:
+        yield cap[2], html[cap[1]:]
+
+
 def _extract_blocks_for_llm(html: str) -> list[dict]:
     """Walk the document, split into top-level blocks, extract their data-groups
     and plain-text content. Returns [{groups: [str], text: str}, ...]."""
-    if not html:
-        return []
-    # Match top-level block-level elements with optional data-groups.
-    # This is a coarse parser — we only care about top-level blocks, and we accept
-    # that nested blocks (tables inside divs, etc.) get their groups from the
-    # parent. That matches the editor UX where group-tagging is per top-level block.
-    pattern = re.compile(
-        r'<(?P<tag>div|p|ul|ol|table|pre|blockquote|h3|h4)'
-        r'(?P<attrs>[^>]*)>(?P<body>.*?)</(?P=tag)\s*>',
-        re.IGNORECASE | re.DOTALL
-    )
     blocks = []
-    pos = 0
-    for m in pattern.finditer(html):
-        attrs = m.group('attrs') or ''
-        grp_m = re.search(r'data-groups="([^"]*)"', attrs)
-        groups = [g.strip() for g in (grp_m.group(1) if grp_m else '').split(',') if g.strip()]
-        # Rebuild the block tag so html_to_plain_text sees the full element
-        full = m.group(0)
-        text = html_to_plain_text(full).strip()
+    for attrs, raw in _iter_blocks(html):
+        text = html_to_plain_text(raw).strip()
         if text:
-            blocks.append({'groups': groups, 'text': text})
-        pos = m.end()
+            blocks.append({'groups': _group_list(attrs), 'text': text})
     return blocks
 
 
 def _extract_blocks_html_for_group(html: str, target_group: str) -> list[str]:
-    """Same top-level block parser as _extract_blocks_for_llm, but returns the
-    RAW HTML of each matching block (not plain text) so the client can render
-    it faithfully in the notebook view. Case-sensitive group match. Blocks
-    with no data-groups attribute are never matched (they're "untagged", not
-    "everything")."""
+    """The RAW HTML of each block tagged with target_group (so the client can render it faithfully in the notebook). Case-sensitive group match.
+    Blocks with no data-groups attribute are never matched (they're "untagged", not "everything")."""
     if not html or not target_group:
         return []
-    pattern = re.compile(
-        r'<(?P<tag>div|p|ul|ol|table|pre|blockquote|h3|h4)'
-        r'(?P<attrs>[^>]*)>(?P<body>.*?)</(?P=tag)\s*>',
-        re.IGNORECASE | re.DOTALL
-    )
-    out = []
-    for m in pattern.finditer(html):
-        grp_m = re.search(r'data-groups="([^"]*)"', m.group('attrs') or '')
-        if not grp_m:
-            continue
-        groups = [g.strip() for g in grp_m.group(1).split(',') if g.strip()]
-        if target_group in groups:
-            out.append(m.group(0))
-    return out
+    return [raw for _attrs, raw in _iter_blocks(html, target_group)]
+# ── end of balanced block scanner ────────────────────────────────────────────
 
 
 # ── Image upload + serve ─────────────────────────────────────────────────────
