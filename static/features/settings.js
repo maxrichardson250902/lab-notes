@@ -148,7 +148,7 @@ async function renderSettings(el) {
   });
 
   /* Reset button — escape hatch in case anyone saves a bad value */
-  html += '<div style="margin-top:32px;padding-top:18px;border-top:1px solid var(--border)'>';
+  html += '<div style="margin-top:32px;padding-top:18px;border-top:1px solid var(--border)">';
   html += '  <button class="btn" style="color:#c0392b" onclick="settingsReset()">Reset all settings to defaults</button>';
   html += '  <span id="set-save-status" style="margin-left:14px;font-size:12px;color:#8a7f72">&nbsp;</span>';
   html += '</div>';
@@ -489,7 +489,7 @@ registerView('settings', renderSettings);
   function refreshAll() {
     try { if (typeof _refreshGlobalProjects === 'function') _refreshGlobalProjects(); } catch (e) { /* next boot */ }
     try { if (typeof _wfLoadKnownProjects === 'function') _wfLoadKnownProjects(); } catch (e) { /* next visit */ }
-    try { if (typeof loadView === 'function') loadView(); } catch (e) { /* the page works without it */ }
+    try { if (typeof loadView === 'function') loadView(); } catch (e) { /* the page works without the buttons */ }
   }
   function setShow(on) { try { localStorage.setItem(LS, on ? '1' : '0'); } catch (e) { /* this visit only */ } refreshAll(); }
 
