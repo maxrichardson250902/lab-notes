@@ -12,6 +12,7 @@ When a workstation runner exists, only the submit path needs to change
 to dispatch instead of queueing.
 """
 import json
+import re
 from datetime import datetime
 from typing import Optional
 
