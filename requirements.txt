@@ -11,3 +11,4 @@ primer3-py
 reportlab
 numpy
 scipy
+statsmodels
