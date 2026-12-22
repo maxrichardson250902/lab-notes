@@ -4,7 +4,8 @@ from pydantic import BaseModel
 from typing import Optional
 from datetime import datetime
 from core.database import register_table, get_db
-from core.ssh import ensure_pc_online, start_llm, call_llm_3090, elog
+from core.ssh import elog
+from core.llm import call_llm_3090
 import core.ssh as _ssh
 import json, re
 
@@ -94,7 +95,7 @@ Format:
     }
   ],
   "estimated_days": 6,
-  "notes": "any overall notes or warnings"
+  "notes": "any overall notes and warnings"
 }
 
 Rules:
@@ -144,21 +145,9 @@ def _parse_llm_json(raw: str):
 
 
 def _do_convert(plan_text: str):
-    """Background: wake 3090 → start LLM → parse plan."""
+    """Background: parse plan via the Glimmer HTTP client."""
     try:
         _ssh.enrich_running = True
-
-        _set_state("waking")
-        elog("Plan converter: waking 3090...")
-        if not ensure_pc_online():
-            _set_state("error", error="Could not wake 3090 — is it plugged in?")
-            return
-
-        _set_state("starting_llm")
-        elog("Plan converter: starting LLM...")
-        if not start_llm():
-            _set_state("error", error="Could not start LLM server on 3090")
-            return
 
         _set_state("parsing")
         elog("Plan converter: sending plan to LLM...")
@@ -262,8 +251,6 @@ def update_template(tid: int, body: TemplateSave):
         conn.commit()
         row = conn.execute(
             "SELECT * FROM plan_templates WHERE id=?", (tid,)).fetchone()
-        if not row:
-            raise HTTPException(404, "Template not found")
     return dict(row)
 
 

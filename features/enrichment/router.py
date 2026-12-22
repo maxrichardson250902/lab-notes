@@ -4,8 +4,8 @@ from datetime import datetime
 import json, re, concurrent.futures, asyncio
 
 from core.database import get_db
-from core.ssh import (elog, ensure_pc_online, start_llm, call_llm_3090,
-                      ssh_run, title_similarity)
+from core.ssh import elog, title_similarity
+from core.llm import call_llm_3090
 import core.ssh as _ssh
 
 router = APIRouter(prefix="/api", tags=["enrichment"])
@@ -17,12 +17,6 @@ async def run_enrichment():
     _ssh.enrich_running = True
     try:
         elog("Starting lab notes enrichment...")
-        if not ensure_pc_online():
-            elog("3090 offline — enrichment cancelled")
-            return
-        if not start_llm():
-            elog("LLM failed to start")
-            return
 
         # Phase 1: Fill out empty notebook entries
         elog("Phase 1: filling out notebook entries...")
@@ -133,7 +127,7 @@ async def run_enrichment():
                     if result_type == "reminder":
                         with get_db() as conn:
                             conn.execute(
-                                "INSERT INTO reminders (text,due_date,done,source,created) VALUES (?,?,0,'scratch',?)",
+                                "INSERT INTO reminders (text,due_date,done,source,created) VALUES (?,?,?,?,?)",
                                 (content[:200], data.get("due_date"), now))
                             conn.commit()
                     with get_db() as conn:
@@ -252,7 +246,6 @@ async def run_enrichment():
         else:
             elog("No candidate entries for protocol extraction")
 
-        ssh_run("pkill -f llama_cpp.server", check=False)
         elog("Enrichment complete!")
     except Exception as e:
         elog(f"Enrichment failed: {e}")

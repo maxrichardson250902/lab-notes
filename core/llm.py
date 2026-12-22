@@ -1,57 +1,285 @@
 """
-LLM helpers — local LLM calls and URL fetching.
-Used by features that need AI summarisation / classification.
+LLM helpers — Glimmer 1.5 30B via llama-server on the workstation.
+
+The model listens only on the workstation's localhost:8080, so the home
+server reaches it through the public Cloudflare route. Server-to-server
+calls carry a Cloudflare Access service token, supplied only through the
+environment (CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET). No secrets
+live in the repo.
+
+Entry points
+------------
+* call_llm_3090(system, prompt, max_tokens) — synchronous, the signature
+  every existing feature already uses. Raises LLMUnavailable when the
+  model is off, loading, refused, or unreachable, so callers can treat
+  "off" as a normal state.
+* llm(prompt, system, max_tokens) — async version, returns "" on any
+  failure (callers treat that as 'LLM unavailable').
+* get_llm_status() — combines GET $LLM_BASE_URL/health with the wake
+  service's GET $WAKE_BASE_URL/api/status and reports one of:
+  off | waking | starting | ready | busy | refused.
+* fetch_url_text(url) — unchanged helper.
+
+The old Claude (Anthropic) backend and the SSH/Ollama layer are gone
+from this module. core/claude.py is left orphaned for now and
+core/ssh.py is removed in a later PR; nothing here imports either.
 """
-import httpx, os, re
+import httpx
+import os
+import re
 
-LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://localhost:8080")
-LLM_MODEL    = os.getenv("LLM_MODEL",    "local")
-TODO_API_URL = os.getenv("TODO_API_URL",  "http://localhost:3000")
+DEFAULT_LLM_BASE_URL = "https://llm.maxemanuelrichardson.beer"
+DEFAULT_LLM_MODEL = "muse-glimmer-1.5-30b"
+DEFAULT_WAKE_BASE_URL = "https://wake.maxemanuelrichardson.beer"
+DEFAULT_LLM_TIMEOUT_SECONDS = 300
+PROBE_TIMEOUT_SECONDS = 5
+
+TODO_API_URL = os.getenv("TODO_API_URL", "http://localhost:3000")
 
 
-async def llm(prompt: str, system: str = "", max_tokens: int = 300) -> str:
-    """Async LLM call. Routes to the backend selected in Settings:
-        "claude" → Anthropic API (falls back to local on cap / missing key)
-        otherwise → the local OpenAI-compatible endpoint at LLM_BASE_URL.
-    Returns "" on any failure (callers treat that as 'LLM unavailable')."""
-    # Backend selection (shared with the sync path in core.ssh).
-    backend = "local"
+class LLMUnavailable(Exception):
+    """The model is off, still loading, refused, or unreachable.
+
+    Callers should surface this as a normal state, not a crash.
+    """
+
+
+def _env(name: str, default: str = "") -> str:
+    """Read an env var live, so a test or runtime change is honoured."""
+    return os.getenv(name, default) or default
+
+
+def _base_url() -> str:
+    return _env("LLM_BASE_URL", DEFAULT_LLM_BASE_URL).rstrip("/")
+
+
+def _model() -> str:
+    return _env("LLM_MODEL", DEFAULT_LLM_MODEL)
+
+
+def _wake_base_url() -> str:
+    return _env("WAKE_BASE_URL", DEFAULT_WAKE_BASE_URL).rstrip("/")
+
+
+def _timeout_seconds() -> float:
     try:
-        from core.claude import current_backend
-        backend = current_backend()
+        return float(_env("LLM_TIMEOUT_SECONDS", str(DEFAULT_LLM_TIMEOUT_SECONDS)))
+    except ValueError:
+        return float(DEFAULT_LLM_TIMEOUT_SECONDS)
+
+
+def _cf_headers() -> dict:
+    """Cloudflare Access service-token headers, only when both are set.
+
+    Empty when the token is not configured (e.g. local testing against a
+    plain llama-server), so the call goes through without Access headers.
+    """
+    client_id = _env("CF_ACCESS_CLIENT_ID")
+    client_secret = _env("CF_ACCESS_CLIENT_SECRET")
+    if client_id and client_secret:
+        return {
+            "CF-Access-Client-Id": client_id,
+            "CF-Access-Client-Secret": client_secret,
+        }
+    return {}
+
+
+def _messages(system: str, prompt: str) -> list:
+    msgs = []
+    if system:
+        msgs.append({"role": "system", "content": system})
+    msgs.append({"role": "user", "content": prompt})
+    return msgs
+
+
+def _chat_body(system: str, prompt: str, max_tokens: int) -> dict:
+    # The model thinks before it answers, hence the recommended sampling
+    # and generous token budget. Keep the sampling defaults here so
+    # every caller gets the thinking behaviour.
+    return {
+        "model": _model(),
+        "messages": _messages(system, prompt),
+        "max_tokens": max_tokens,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "stream": False,
+    }
+
+
+def _raise_for_status(resp: httpx.Response, what: str) -> None:
+    """Translate HTTP failures into LLMUnavailable with a clear reason."""
+    if resp.status_code == 200:
+        return
+    if resp.status_code in (401, 403):
+        raise LLMUnavailable(
+            f"{what}: refused by Cloudflare Access (HTTP {resp.status_code}) "
+            "— is the service token set?"
+        )
+    if resp.status_code == 503:
+        raise LLMUnavailable(f"{what}: model is loading or off (HTTP 503)")
+    raise LLMUnavailable(f"{what}: HTTP {resp.status_code}")
+
+
+def _extract_content(data) -> str:
+    """Read only choices[0].message.content, defensively."""
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError, AttributeError):
+        raise LLMUnavailable("Model returned no choices[0].message.content")
+    if not isinstance(content, str):
+        raise LLMUnavailable("Model returned non-text content")
+    return content.strip()
+
+
+def _chat_sync(system: str, prompt: str, max_tokens: int) -> str:
+    """One chat call. Raises LLMUnavailable on any failure."""
+    try:
+        with httpx.Client(timeout=_timeout_seconds()) as client:
+            resp = client.post(
+                f"{_base_url()}/v1/chat/completions",
+                json=_chat_body(system, prompt, max_tokens),
+                headers=_cf_headers(),
+            )
+    except httpx.TimeoutException:
+        raise LLMUnavailable(
+            f"Model timed out after {_timeout_seconds():g}s — "
+            "it may be waking or loading"
+        )
+    except httpx.HTTPError as e:
+        raise LLMUnavailable(f"Model unreachable: {e}")
+    _raise_for_status(resp, "Model call")
+    try:
+        data = resp.json()
+    except ValueError:
+        raise LLMUnavailable("Model returned invalid JSON")
+    return _extract_content(data)
+
+
+def call_llm_3090(system: str, prompt: str, max_tokens: int = 2000) -> str:
+    """Synchronous chat call to Glimmer via llama-server.
+
+    Same signature as before, so existing callers pick up the new backend
+    with no change. Raises LLMUnavailable when the model is off, loading,
+    refused, or unreachable. If the answer comes back empty, retry once
+    with double the token budget.
+    """
+    content = _chat_sync(system, prompt, max_tokens)
+    if not content:
+        content = _chat_sync(system, prompt, max_tokens * 2)
+    return content
+
+
+async def llm(prompt: str, system: str = "", max_tokens: int = 2000) -> str:
+    """Async chat call. Returns "" on any failure (callers treat that as
+    'LLM unavailable')."""
+    try:
+        async with httpx.AsyncClient(timeout=_timeout_seconds()) as client:
+            resp = await client.post(
+                f"{_base_url()}/v1/chat/completions",
+                json=_chat_body(system, prompt, max_tokens),
+                headers=_cf_headers(),
+            )
+        _raise_for_status(resp, "Model call")
+        return _extract_content(resp.json())
     except Exception:
-        backend = "local"
+        return ""
 
-    if backend == "claude":
-        # call_claude is synchronous; run it in a thread so we don't block the
-        # event loop. Falls back to the local path on cap / not-configured.
-        try:
-            import asyncio
-            from core.claude import call_claude, CapReachedError, ClaudeNotConfigured
-            loop = asyncio.get_event_loop()
-            try:
-                return await loop.run_in_executor(
-                    None, call_claude, system, prompt, max_tokens)
-            except (CapReachedError, ClaudeNotConfigured):
-                pass  # fall through to local
-        except Exception:
-            pass  # fall through to local
 
+def _probe_health() -> dict:
+    """GET /health on the model route. Returns {ok, status_code, reason}."""
     try:
-        msgs = []
-        if system:
-            msgs.append({"role": "system", "content": system})
-        msgs.append({"role": "user", "content": prompt})
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(f"{LLM_BASE_URL}/v1/chat/completions", json={
-                "model": LLM_MODEL, "max_tokens": max_tokens, "temperature": 0.3,
-                "messages": msgs
-            })
-            if resp.status_code == 200:
-                return resp.json()["choices"][0]["message"]["content"].strip()
-    except:
-        pass
-    return ""
+        with httpx.Client(timeout=PROBE_TIMEOUT_SECONDS) as client:
+            resp = client.get(f"{_base_url()}/health", headers=_cf_headers())
+        if resp.status_code == 200:
+            return {"ok": True, "status_code": 200, "reason": ""}
+        if resp.status_code in (401, 403):
+            return {
+                "ok": False,
+                "status_code": resp.status_code,
+                "reason": "refused by Cloudflare Access (service token missing or invalid)",
+            }
+        if resp.status_code == 503:
+            return {"ok": False, "status_code": 503, "reason": "model loading"}
+        return {"ok": False, "status_code": resp.status_code,
+                "reason": f"health returned HTTP {resp.status_code}"}
+    except httpx.TimeoutException:
+        return {"ok": False, "status_code": None, "reason": "health probe timed out"}
+    except httpx.HTTPError as e:
+        return {"ok": False, "status_code": None, "reason": f"model unreachable: {e}"}
+
+
+def _probe_wake() -> dict | None:
+    """GET /api/status on the wake service, or None if unreachable.
+
+    The wake service is not in this repo, so treat its payload
+    defensively: every field is optional here.
+    """
+    try:
+        with httpx.Client(timeout=PROBE_TIMEOUT_SECONDS) as client:
+            resp = client.get(
+                f"{_wake_base_url()}/api/status", headers=_cf_headers())
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def get_llm_status() -> dict:
+    """Combined model + workstation state for the UI.
+
+    state is one of: off | waking | starting | ready | busy | refused.
+    'waking' is not produced yet: the wake service's payload has not
+    been inspected, so there is no confirmed field for an in-progress
+    wake. Map it in PR 2 once the real payload is seen.
+    Never raises — an unreachable probe becomes state 'off' (or
+    'refused' when Access rejects the health probe).
+    """
+    health = _probe_health()
+    wake = _probe_wake()
+
+    if health["status_code"] in (401, 403):
+        state, reason = "refused", health["reason"]
+    elif wake is not None:
+        host_up = bool(wake.get("host_up"))
+        ssh_ok = bool(wake.get("ssh_ok"))
+        llm_ready = bool(wake.get("llm_ready"))
+        busy = bool(wake.get("busy"))
+        if not host_up:
+            state, reason = "off", "workstation is off"
+        elif health["ok"]:
+            state, reason = ("busy" if busy else "ready"), ""
+        elif health["status_code"] == 503:
+            state, reason = "starting", health["reason"]
+        elif llm_ready and not health["ok"]:
+            state, reason = "starting", "model reported ready but health is not 200 yet"
+        elif not ssh_ok:
+            state, reason = "off", "workstation up, SSH not reachable"
+        else:
+            state, reason = "off", "model not started"
+    elif health["ok"]:
+        state, reason = "ready", ""
+    elif health["status_code"] == 503:
+        state, reason = "starting", health["reason"]
+    else:
+        state, reason = "off", health["reason"]
+
+    detail = {}
+    if wake is not None:
+        detail = wake.get("detail") if isinstance(wake.get("detail"), dict) else {}
+
+    return {
+        "state": state,
+        "llm_ready": health["ok"],
+        "busy": bool(wake.get("busy")) if wake is not None else False,
+        "host_up": wake.get("host_up") if wake is not None else None,
+        "ssh_ok": wake.get("ssh_ok") if wake is not None else None,
+        "wake_reachable": wake is not None,
+        "detail": detail,
+        "reason": reason,
+    }
 
 
 async def fetch_url_text(url: str) -> str:
@@ -62,10 +290,10 @@ async def fetch_url_text(url: str) -> str:
             resp = await client.get(url)
             if resp.status_code == 200:
                 text = resp.text
-                text = re.sub(r'<script[^>]*>.*?</script>', '', text, flags=re.DOTALL)
-                text = re.sub(r'<style[^>]*>.*?</style>',   '', text, flags=re.DOTALL)
-                text = re.sub(r'<[^>]+>', ' ', text)
-                text = re.sub(r'\s+', ' ', text).strip()
+                text = re.sub(r"<script[^>]*>.*?</script>", "", text, flags=re.DOTALL)
+                text = re.sub(r"<style[^>]*>.*?</style>", "", text, flags=re.DOTALL)
+                text = re.sub(r"<[^>]+>", " ", text)
+                text = re.sub(r"\s+", " ", text).strip()
                 return text[:6000]
     except Exception as e:
         return f"Error fetching URL: {e}"

@@ -7,8 +7,8 @@ from datetime import datetime, timedelta
 import json, re, uuid, threading, os, html as html_lib
 
 from core.database import register_table, register_seed, ensure_column, get_db
-from core.ssh import (elog, ensure_pc_online, start_llm,
-                      call_llm_3090, ssh_run)
+from core.ssh import elog
+from core.llm import call_llm_3090
 import core.ssh as _ssh
 
 WF_IMG_DIR = "/data/wf_images"
@@ -957,7 +957,6 @@ def _extract_blocks_html_for_group(html: str, target_group: str) -> list[str]:
     if not html or not target_group:
         return []
     return [raw for _attrs, raw in _iter_blocks(html, target_group)]
-# ── end of balanced block scanner ────────────────────────────────────────────
 
 
 # ── Image upload + serve ─────────────────────────────────────────────────────
@@ -969,7 +968,7 @@ async def upload_wf_image(image: UploadFile = File(...)):
     ext = os.path.splitext(image.filename or "img.png")[1].lower()
     if ext not in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
         # Most clipboard pastes come as PNG, so this is rarely hit. Default to png
-        # rather than rejecting — the browser usually labels these correctly.
+        # rather than rejecting — the browser usually lands correctly.
         ext = ".png"
     fname = f"{uuid.uuid4().hex}{ext}"
     with open(os.path.join(WF_IMG_DIR, fname), "wb") as f:
@@ -983,7 +982,7 @@ def serve_wf_image(filename: str):
     filename = os.path.basename(filename)
     fpath = os.path.join(WF_IMG_DIR, filename)
     if not os.path.exists(fpath):
-        raise HTTPException(404, "Image not found")
+        raise HTTPException(404, "File not found")
     return FileResponse(fpath)
 
 
@@ -995,21 +994,6 @@ def _process_day_worker(job_id: str, date: str, blocks: list[dict]):
     """
     _ssh.enrich_running = True
     try:
-        # ── Wake 3090 ────────────────────────────────────────────────────
-        _set_job(job_id, phase="waking", stage="Sending wake-on-LAN to 3090...")
-        elog(f"[job {job_id[:8]}] Processing workflow for {date}...")
-        if not ensure_pc_online():
-            _set_job(job_id, status="failed", phase="waking", stage="3090 is offline — could not wake it after timeout")
-            return
-        _set_job(job_id, phase="waking_done", stage="3090 is online")
-
-        # ── Start LLM ───────────────────────────────────────────────────
-        _set_job(job_id, phase="llm_starting", stage="Starting LLM on 3090...")
-        if not start_llm():
-            _set_job(job_id, status="failed", phase="llm_starting", stage="LLM failed to start on 3090")
-            return
-        _set_job(job_id, phase="llm_ready", stage="LLM is ready")
-
         # ── Partition blocks by tag ──────────────────────────────────────
         # Tagged blocks → one bucket per group they're tagged with (multi-tag
         # means the block goes into every named bucket).
@@ -1107,8 +1091,6 @@ def _process_day_worker(job_id: str, date: str, blocks: list[dict]):
                 errors.append({"group": group, "error": f"DB insert failed: {e}"})
                 elog(f"  {group}: DB insert failed: {e}")
 
-        # ── Cleanup ──────────────────────────────────────────────────────
-        ssh_run("pkill -f llama_cpp.server", check=False)
         elog(f"[job {job_id[:8]}] Processed workflow into {len(created)} entries ({len(errors)} errors)")
 
         _set_job(job_id,
