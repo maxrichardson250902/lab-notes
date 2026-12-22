@@ -64,9 +64,14 @@ def _resolve_dna(conn, kind, ref):
 
 
 def _public_entry(row):
-    """Row dict without the (potentially huge) sequence; adds length."""
-    out = {k: v for k, v in dict(row).items() if k != "sequence"}
-    seq = row.get("sequence")
+    """Row dict without the (potentially huge) sequence; adds length.
+
+    Accepts a sqlite3.Row or a plain dict: Row has no .get(), so convert
+    once up front (list_dna passes raw rows, find_dna passes dicts).
+    """
+    data = dict(row)
+    out = {k: v for k, v in data.items() if k != "sequence"}
+    seq = data.get("sequence")
     if isinstance(seq, str) and seq:
         out["length"] = len(re.sub(r"[^A-Za-z]", "", seq))
     return out
