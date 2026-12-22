@@ -121,7 +121,7 @@ async def run_enrichment():
                 if match:
                     data = json.loads(match.group())
                     result_type = data.get("result_type", "note")
-                    result_group = data.get("result_group", "")
+                    result_group = data.get("group", "")
                     analysis = data.get("analysis", content)
                     title = data.get("title", content[:60])
                     now = datetime.utcnow().isoformat()
@@ -220,7 +220,7 @@ async def run_enrichment():
                     "methods, or procedures that should be saved as reusable protocols. "
                     "DO NOT suggest protocols that already exist in the list below. "
                     "Only suggest genuinely new or significantly different methods. "
-                    "A PCR with slightly different primers is NOT a new protocol \u2014 it's the same PCR protocol. "
+                    "A PCR with slightly different primers is NOT a new protocol — it's the same PCR protocol. "
                     "Reply in JSON: {\"protocols\":[{\"title\":\"...\",\"from_entry_id\":N,\"steps\":\"...\"}]} "
                     "or {\"protocols\":[]} if nothing new.",
                     f"EXISTING PROTOCOLS:\n{existing_summary}\n\n"
@@ -265,7 +265,7 @@ async def run_enrichment():
         elog("Enrichment complete!")
     except LLMUnavailable as e:
         _enrich_error = str(e)
-        elog(f"Enrichment stopped \u2014 model unavailable: {e}")
+        elog(f"Enrichment stopped — model unavailable: {e}")
     except Exception as e:
         elog(f"Enrichment failed: {e}")
     finally:
