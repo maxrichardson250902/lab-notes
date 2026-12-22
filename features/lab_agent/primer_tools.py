@@ -245,7 +245,7 @@ def _tool_primer_pair_partners(primer, polymerase="q5", max_results=10):
                 continue
             q_strands = {h["strand"] for h in q_sites}
             for other in others:
-                ose q = _clean(other["sequence"]).upper()
+                oseq = _clean(other["sequence"]).upper()
                 if len(oseq) < 15 or (other["id"], pl["id"]) in seen:
                     continue
                 o_sites = anneal.find_sites(oseq, tpl, circ, 2, 12, 15)
@@ -348,7 +348,7 @@ PRIMER_DISPATCH = {
 
 
 def execute_primer_tool(name, arguments):
-    """Execute one primer tool_call. Returns (text, truncated, ok) like
+    """Execute one tool_call. Returns (text, truncated, ok) like
     features.lab_agent.tools.execute_tool. Never raises."""
     try:
         args = json.loads(arguments) if isinstance(arguments, str) else arguments
