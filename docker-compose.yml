@@ -7,6 +7,7 @@ services:
     volumes:
       - lab-data:/data
       - /home/max/.config/rclone:/root/.config/rclone:ro
+      - ~/.ssh:/root/.ssh:ro # SSH keys for the Boltz runner to reach the 3090
       - ./static:/app/static
     environment:
       # Glimmer / llama-server via Cloudflare. Defaults match core/llm.py;
@@ -20,6 +21,18 @@ services:
       - CF_ACCESS_CLIENT_SECRET=${CF_ACCESS_CLIENT_SECRET}
       - TODO_API_URL=http://todo:3000
       - OPENCLONING_URL=https://cloning.maxemanuelrichardson.beer
+      # Boltz runner (features/boltz) — set in .env to dispatch jobs to
+      # the 3090. Leave BOLTZ_PC_MAC / BOLTZ_PC_IP / BOLTZ_PC_USER unset
+      # to keep jobs queued locally as pending.
+      - BOLTZ_PC_MAC=${BOLTZ_PC_MAC:-}
+      - BOLTZ_PC_IP=${BOLTZ_PC_IP:-}
+      - BOLTZ_PC_USER=${BOLTZ_PC_USER:-}
+      - BOLTZ_PC_SSH_PORT=${BOLTZ_PC_SSH_PORT:-22}
+      - BOLTZ_WORKDIR=${BOLTZ_WORKDIR:-}
+      - BOLTZ_BOOT_TIMEOUT=${BOLTZ_BOOT_TIMEOUT:-120}
+      - BOLTZ_JOB_TIMEOUT=${BOLTZ_JOB_TIMEOUT:-3600}
+      - BOLTZ_RESULTS_DIR=${BOLTZ_RESULTS_DIR:-}
+      - BOLTZ_SMB_PATH=${BOLTZ_SMB_PATH:-boltz_results}
   opencloning:
     image: manulera/opencloning:latest
     container_name: opencloning

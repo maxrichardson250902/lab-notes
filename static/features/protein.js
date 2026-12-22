@@ -4,7 +4,7 @@
 // this page only sends it a sequence / protein id and lists its jobs.
 
 var _pr = { proteins: [], structures: [], calculations: [], boltzJobs: [],
-            selectedId: null, detail: null, editingId: null };
+            selectedId: null, detail: null, editingId: null, runner: null };
 
 async function renderProtein(el) {
   await _prLoadAll();
@@ -77,7 +77,11 @@ async function renderProtein(el) {
   // ── Boltz jobs (owned by the boltz feature) ──
   html += '<div class="card" style="padding:1rem">';
   html += '<div class="pr-hdr">BOLTZ JOBS</div>';
-  html += '<div class="muted" style="font-size:.82rem;margin-bottom:.6rem">Jobs queue locally as <em>pending</em> — no Boltz runner is configured yet, so download the YAML to run one. You can also submit from a highlighted region in the Cloning tab.</div>';
+  html += '<div class="muted" style="font-size:.82rem;margin-bottom:.6rem">' +
+    (_pr.runner && _pr.runner.configured
+      ? 'Runner configured — new jobs dispatch to the 3090 automatically. Finished jobs list their results below.'
+      : 'Jobs queue locally as <em>pending</em> — no Boltz runner is configured yet, so download the YAML to run one. You can also submit from a highlighted region in the Cloning tab.') +
+    '</div>';
   html += _prRenderJobs() + '</div>';
   html += '</div>';
   el.innerHTML = html + _prStyles();
@@ -89,6 +93,7 @@ async function _prLoadAll() {
   try { _pr.structures = (await api('GET', '/api/protein/structures')).items || []; } catch (e) { _pr.structures = []; }
   try { _pr.calculations = (await api('GET', '/api/protein/calculations')).items || []; } catch (e) { _pr.calculations = []; }
   try { _pr.boltzJobs = (await api('GET', '/api/boltz/jobs')).items || []; } catch (e) { _pr.boltzJobs = []; }
+  try { _pr.runner = await api('GET', '/api/boltz/runner'); } catch (e) { _pr.runner = null; }
 }
 
 function _prRenderTable() {
@@ -231,7 +236,9 @@ async function _prSubmitBoltz() {
       source: 'protein', source_ref: _pr.detail.name,
       parameters: { recycle: 3, diffusion_samples: 1, seed: 42, use_msa: true }
     });
-    toast('Boltz job #' + job.id + ' queued (pending) — ' + job.note);
+    toast(job.dispatched
+      ? 'Boltz job #' + job.id + ' dispatched to runner'
+      : 'Boltz job #' + job.id + ' queued (pending) — ' + (job.note || ''));
     _pr.boltzJobs = (await api('GET', '/api/boltz/jobs')).items || [];
     renderProtein(document.getElementById('content'));
   } catch (e) { toast('Error: ' + (e.message || 'Submit failed')); }
@@ -312,10 +319,30 @@ function _prRenderJobs() {
     html += '<td>' + esc(j.source) + (j.source_ref ? ' — ' + esc(j.source_ref) : '') + '</td>';
     html += '<td>' + (j.protein_sequence || '').length + ' aa</td><td>' + esc(j.status) + '</td>';
     html += '<td><a href="/api/boltz/jobs/' + j.id + '/yaml">YAML</a> <a href="/api/boltz/jobs/' + j.id + '/fasta">FASTA</a> ';
-    html += '<select class="pr-select" onchange="_prJobStatus(' + j.id + ', this.value)">' + ['pending', 'dispatched', 'running', 'done', 'error', 'cancelled'].map(function(s) { return '<option value="' + s + '"' + (s === j.status ? ' selected' : '') + '>' + s + '</option>'; }).join('') + '</select> ';
+    if (j.status === 'done') html += '<a href="#" onclick="_prShowResults(' + j.id + ');return false;">Results</a> ';
+    html += '<select class="pr-select" onchange="_prJobStatus(' + j.id + ', this.value)">' + ['pending', 'waking', 'dispatched', 'running', 'done', 'error', 'cancelled'].map(function(s) { return '<option value="' + s + '"' + (s === j.status ? ' selected' : '') + '>' + s + '</option>'; }).join('') + '</select> ';
     html += '<span class="dna-del" onclick="_prDeleteJob(' + j.id + ')" title="Delete">×</span></td></tr>';
   });
-  return html + '</tbody></table></div>';
+  return html + '</tbody></table></div><div id="pr-boltz-results" style="margin-top:.8rem"></div>';
+}
+
+async function _prShowResults(id) {
+  var el = document.getElementById('pr-boltz-results');
+  if (!el) return;
+  try {
+    var d = await api('GET', '/api/boltz/jobs/' + id + '/results');
+    var items = d.items || [];
+    var html = '<div class="pr-hdr">RESULTS — JOB #' + id + ' (' + esc(d.location || '') + ')</div>';
+    if (!items.length) html += '<div class="muted">No result files yet.</div>';
+    else {
+      html += '<ul style="margin:.2rem 0;padding-left:1.2rem">';
+      items.forEach(function(f) {
+        html += '<li><a href="/api/boltz/jobs/' + id + '/results/' + encodeURI(f.path) + '">' + esc(f.path) + '</a> <span class="muted">(' + (f.size || 0) + ' B)</span></li>';
+      });
+      html += '</ul>';
+    }
+    el.innerHTML = html;
+  } catch (e) { el.innerHTML = '<div class="muted">Could not load results: ' + esc(e.message || '') + '</div>'; }
 }
 
 async function _prJobStatus(id, status) {
