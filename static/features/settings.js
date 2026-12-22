@@ -148,7 +148,7 @@ async function renderSettings(el) {
   });
 
   /* Reset button — escape hatch in case anyone saves a bad value */
-  html += '<div style="margin-top:32px;padding-top:18px;border-top:1px solid var(--border)">';
+  html += '<div style="margin-top:32px;padding-top:18px;border-top:1px solid var(--border)'>';
   html += '  <button class="btn" style="color:#c0392b" onclick="settingsReset()">Reset all settings to defaults</button>';
   html += '  <span id="set-save-status" style="margin-left:14px;font-size:12px;color:#8a7f72">&nbsp;</span>';
   html += '</div>';
@@ -238,6 +238,7 @@ registerView('settings', renderSettings);
   var LS = 'lab_shortcuts';
   var ACTIONS = [
     { id: 'search',   label: 'Search everything',                           where: 'Everywhere',                              ctx: 'global', def: 'Mod+K',           mod: true  },
+    { id: 'askllm',   label: 'Ask the LLM',                                 where: 'Everywhere',                              ctx: 'global', def: 'Ctrl+Shift+A',    mod: true  },
     { id: 'primers',  label: 'Primer list (in the DNA manager: options bar)', where: 'Everywhere',                            ctx: 'global', def: 'Alt+P',           mod: true  },
     { id: 'popwf',   label: 'Workflow popup',   where: 'Everywhere: the Workflow page in a movable popup',     ctx: 'global', def: 'Alt+W',           mod: true  },
     { id: 'popcirc', label: 'Circuits popup',   where: 'Everywhere: the Circuit designer in a movable popup',  ctx: 'global', def: 'Alt+C',           mod: true  },
@@ -488,7 +489,7 @@ registerView('settings', renderSettings);
   function refreshAll() {
     try { if (typeof _refreshGlobalProjects === 'function') _refreshGlobalProjects(); } catch (e) { /* next boot */ }
     try { if (typeof _wfLoadKnownProjects === 'function') _wfLoadKnownProjects(); } catch (e) { /* next visit */ }
-    try { if (typeof loadView === 'function') loadView(); } catch (e) { /* next visit */ }
+    try { if (typeof loadView === 'function') loadView(); } catch (e) { /* the page works without it */ }
   }
   function setShow(on) { try { localStorage.setItem(LS, on ? '1' : '0'); } catch (e) { /* this visit only */ } refreshAll(); }
 
@@ -691,7 +692,7 @@ registerView('settings', renderSettings);
   window.addEventListener('message', function (e) {                    // a popup's frame passing a shortcut up
     if (e.origin !== location.origin || !e.data || e.data.lab !== 'shortcut') return;
     if (e.data.id === 'primers') { if (typeof window._pfToggle === 'function') window._pfToggle(); return; }
-    POPS.forEach(function (p) { if (p.id === e.data.id) toggle(p.key); });
+    POPS.forEach(function (p) { if (e.data.id === p.id) toggle(p.key); });
   });
   var oSet = window.setView;
   window.setView = function () { var r = oSet.apply(this, arguments); try { syncPause(); } catch (e) { /* the popup works without it */ } return r; };
