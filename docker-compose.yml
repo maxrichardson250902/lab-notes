@@ -6,15 +6,9 @@ services:
     network_mode: host
     volumes:
       - lab-data:/data
-      - ~/.ssh/boltz_key:/root/.ssh/boltz_key:ro
       - /home/max/.config/rclone:/root/.config/rclone:ro
       - ./static:/app/static
     environment:
-      # Legacy 3090 SSH settings. Unused since PR 1 (the model is reached
-      # over HTTP via Cloudflare); removed in the PR that drops core/ssh.py.
-      - PC_IP=192.168.1.144
-      - PC_USER=max
-      - PC_MAC=d8:43:ae:91:2f:9b
       # Glimmer / llama-server via Cloudflare. Defaults match core/llm.py;
       # set in .env (see .env.example) to override. The CF_* values are
       # secrets — they come from the host environment, never from git.
