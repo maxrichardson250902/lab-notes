@@ -8,6 +8,7 @@ start codon (ATG, else GTG/TTG, flagged) and translates from it to the
 first stop. Explicit coding_start / coding_end on the protein row win
 over both. Nothing here writes to the DNA tables.
 """
+import hashlib
 import os
 import re
 import uuid
@@ -18,7 +19,7 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from core.database import register_table, get_db
+from core.database import register_table, get_db, ensure_column
 
 GB_DIR = "/data/gb_files"
 PROTEIN_FILES_DIR = "/data/protein_files"
@@ -108,6 +109,13 @@ def _table_exists(conn, name):
     return conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
         (name,)).fetchone() is not None
+
+
+_COMPLEMENT = str.maketrans("ACGTRYKMBVDHNacgtrykmbvdhn", "TGCAYRMKVBHDNtgcayrmkvbhdn")
+
+
+def _revcomp_dna(seq):
+    return _clean_dna(seq).translate(_COMPLEMENT)[::-1]
 
 
 def _clean_dna(seq):
@@ -268,7 +276,7 @@ def _protein_stats(protein):
             lo = mid
         else:
             hi = mid
-    return {
+    out = {
         "ok": True,
         "length": length,
         "mw_da": round(mw, 1) if mw else None,
@@ -284,6 +292,36 @@ def _protein_stats(protein):
         "warnings": warnings,
         "pka_set": "Expasy ProtParam (N-term 7.5, C-term 3.55, Asp 3.65, Glu 4.25, His 6.0, Cys 8.35, Tyr 10.1, Lys 10.5, Arg 12.0)",
     }
+    out.update(_biopython_extras(protein, warnings))
+    return out
+
+
+# Kyte-Doolittle GRAVY and the Guruprasad instability index both need lookup
+# tables (the instability one is a 400-entry dipeptide matrix), so they come
+# from Biopython rather than being re-typed here. Biopython raises on any
+# residue outside the standard 20 — including the 'X' our own translator
+# emits for ambiguous codons — so this is best-effort and returns None
+# rather than failing the whole stats call.
+def _biopython_extras(protein, warnings):
+    blank = {"gravy": None, "instability_index": None, "instability_verdict": None}
+    clean = "".join(c for c in protein if c in RESIDUE_MASS and c not in ("X",))
+    if len(clean) < 5:
+        return blank
+    if len(clean) != len(protein):
+        warnings.append("Non-standard residues excluded from GRAVY / instability.")
+    try:
+        from Bio.SeqUtils.ProtParam import ProteinAnalysis
+        pa = ProteinAnalysis(clean)
+        ii = pa.instability_index()
+        return {
+            "gravy": round(pa.gravy(), 3),
+            "instability_index": round(ii, 2),
+            # Guruprasad's own cutoff: >40 predicts a short in-vivo half-life.
+            "instability_verdict": "unstable" if ii > 40 else "stable",
+        }
+    except Exception as e:
+        warnings.append("GRAVY / instability unavailable: %s" % e)
+        return blank
 
 
 def _validate_coding(coding_start, coding_end):
@@ -302,8 +340,21 @@ def _translation_for_row(row):
     comp = _get_dna_component(row["dna_kind"], row["dna_id"])
     if not comp["found"]:
         return comp, {"ok": False, "protein": "", "warnings": ["DNA component not found."]}
-    if row.get("coding_start") or row.get("coding_end"):
-        tr = _translate_from_start(comp["sequence"], row.get("coding_start"), row.get("coding_end"))
+    # coding_start / coding_end are ALWAYS stored in forward coordinates, so
+    # they line up with what a sequence viewer shows. For a minus-strand CDS
+    # the sequence is reverse-complemented and the span is mirrored onto the
+    # new coordinate frame: forward [s, e] becomes [L-e+1, L-s+1].
+    cstart, cend = row.get("coding_start"), row.get("coding_end")
+    if int(row.get("strand") or 1) == -1:
+        comp = dict(comp)
+        fwd = _clean_dna(comp.get("sequence") or "")
+        L = len(fwd)
+        comp["sequence"] = _revcomp_dna(fwd)
+        comp["cds_sequence"] = None
+        if cstart is not None and cend is not None and L:
+            cstart, cend = L - int(cend) + 1, L - int(cstart) + 1
+    if cstart or cend:
+        tr = _translate_from_start(comp["sequence"], cstart, cend)
     elif comp.get("cds_sequence"):
         tr = _translate_from_start(comp["cds_sequence"])
         if tr.get("ok"):
@@ -313,6 +364,102 @@ def _translation_for_row(row):
         if tr.get("ok") and not (row.get("coding_start") or row.get("coding_end")):
             tr["source"] = "first start codon in sequence (set coding_start/coding_end or a CDS annotation to be precise)"
     return comp, tr
+
+
+# ── Cached card stats ────────────────────────────────────────────────────────
+# The library view shows kDa / pI / length / charge for every protein at
+# once. Computing those live would mean re-reading a .gb file off disk and
+# re-translating once per card on every page load, so they're cached on the
+# row instead and recomputed on write or on an explicit refresh.
+#
+# seq_hash is the invalidation key: if the translated sequence still hashes
+# to the stored value, the cached numbers are still correct. That catches
+# edits to the underlying DNA component, which a timestamp on the protein
+# row would miss entirely.
+
+_STAT_COLUMNS = [
+    ("protein_seq", "TEXT DEFAULT ''"),
+    ("seq_hash", "TEXT DEFAULT ''"),
+    ("seq_len", "INTEGER"),
+    ("kda", "REAL"),
+    ("pi", "REAL"),
+    ("ext_coeff", "INTEGER"),
+    ("aromaticity", "REAL"),
+    ("gravy", "REAL"),
+    ("instability", "REAL"),
+    ("charge_pos", "INTEGER"),
+    ("charge_neg", "INTEGER"),
+    ("colour", "TEXT DEFAULT ''"),
+    ("stats_updated", "TEXT DEFAULT ''"),
+    ("stats_note", "TEXT DEFAULT ''"),
+    # -1 means the CDS reads on the reverse strand. coding_start/coding_end
+    # stay in FORWARD coordinates; _translation_for_row mirrors them onto the
+    # reverse complement when translating.
+    ("strand", "INTEGER DEFAULT 1"),
+]
+
+# Distinguishable at a glance and readable against the cream page. Assigned
+# round-robin by row id so a given protein keeps its colour across reloads.
+CARD_COLOURS = [
+    "#5b7a5e", "#7a5b6e", "#4f6d8a", "#8a6a4f", "#6b5b8a", "#3f7a72",
+    "#8a5b5b", "#5f7a3f", "#7a7a3f", "#4a5b7a", "#7a4f6d", "#3f6d5b",
+]
+
+
+def _ensure_stat_columns(conn):
+    for col, decl in _STAT_COLUMNS:
+        ensure_column(conn, "proteins", col, decl)
+
+
+def _seq_hash(seq):
+    return hashlib.sha1((seq or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _compute_stats_for_row(row):
+    """Resolve a protein row to its translated sequence and card stats.
+    Returns a dict of column -> value ready to write onto the row."""
+    comp, tr = _translation_for_row(row)
+    if not tr or not tr.get("ok"):
+        note = "No DNA component linked." if not comp else \
+            "; ".join((tr or {}).get("warnings") or ["Could not translate."])
+        return {"protein_seq": "", "seq_hash": "", "seq_len": None, "kda": None,
+                "pi": None, "ext_coeff": None, "aromaticity": None, "gravy": None,
+                "instability": None, "charge_pos": None, "charge_neg": None,
+                "stats_updated": datetime.utcnow().isoformat(), "stats_note": note}
+    seq = tr.get("protein") or ""
+    s = _protein_stats(seq)
+    return {
+        "protein_seq": seq,
+        "seq_hash": _seq_hash(seq),
+        "seq_len": s.get("length"),
+        "kda": s.get("kda"),
+        "pi": s.get("pi"),
+        "ext_coeff": s.get("extinction_coefficient"),
+        "aromaticity": s.get("aromaticity_percent"),
+        "gravy": s.get("gravy"),
+        "instability": s.get("instability_index"),
+        "charge_pos": s.get("charged_positive"),
+        "charge_neg": s.get("charged_negative"),
+        "stats_updated": datetime.utcnow().isoformat(),
+        "stats_note": "; ".join(s.get("warnings") or []),
+    }
+
+
+def _write_stats(conn, protein_id, stats):
+    cols = ", ".join("%s=?" % k for k in stats)
+    conn.execute("UPDATE proteins SET " + cols + " WHERE id=?",
+                 list(stats.values()) + [protein_id])
+
+
+def _refresh_row_stats(conn, row):
+    """Recompute and persist stats for one row; returns the merged row."""
+    stats = _compute_stats_for_row(row)
+    if not row.get("colour"):
+        stats["colour"] = CARD_COLOURS[int(row["id"]) % len(CARD_COLOURS)]
+    _write_stats(conn, row["id"], stats)
+    merged = dict(row)
+    merged.update(stats)
+    return merged
 
 
 class CreateProtein(BaseModel):
@@ -340,13 +487,50 @@ class UpdateProtein(BaseModel):
 @router.get("/protein/proteins")
 def list_proteins():
     with get_db() as conn:
+        _ensure_stat_columns(conn)
         rows = conn.execute("SELECT * FROM proteins ORDER BY name ASC").fetchall()
         items = [dict(r) for r in rows]
+        dirty = False
+        for i, item in enumerate(items):
+            # Fill on first sight only. A protein whose underlying DNA has
+            # since been edited keeps stale numbers until someone hits
+            # Refresh — the alternative is re-translating every .gb file on
+            # every page load, which is what the cache exists to avoid.
+            if not item.get("stats_updated"):
+                items[i] = _refresh_row_stats(conn, item)
+                dirty = True
+            elif not item.get("colour"):
+                colour = CARD_COLOURS[int(item["id"]) % len(CARD_COLOURS)]
+                conn.execute("UPDATE proteins SET colour=? WHERE id=?", (colour, item["id"]))
+                items[i]["colour"] = colour
+                dirty = True
+        if dirty:
+            conn.commit()
         for item in items:
-            n = conn.execute("SELECT COUNT(*) AS n FROM protein_structures WHERE protein_id=?",
-                             (item["id"],)).fetchone()["n"]
-            item["structure_count"] = n
+            item["structure_count"] = conn.execute(
+                "SELECT COUNT(*) AS n FROM protein_structures WHERE protein_id=?",
+                (item["id"],)).fetchone()["n"]
     return {"items": items}
+
+
+class RefreshStats(BaseModel):
+    protein_id: Optional[int] = None
+
+
+@router.post("/protein/stats/refresh")
+def refresh_stats(body: RefreshStats):
+    """Recompute cached card stats. No protein_id means all of them."""
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        if body.protein_id:
+            rows = conn.execute("SELECT * FROM proteins WHERE id=?", (body.protein_id,)).fetchall()
+            if not rows:
+                raise HTTPException(404, "Protein not found")
+        else:
+            rows = conn.execute("SELECT * FROM proteins").fetchall()
+        updated = [_refresh_row_stats(conn, dict(r)) for r in rows]
+        conn.commit()
+    return {"ok": True, "updated": len(updated), "items": updated}
 
 
 @router.post("/protein/proteins")
@@ -591,3 +775,379 @@ def delete_structure(structure_id: int):
     if os.path.isfile(path):
         os.remove(path)
     return {"ok": True}
+
+
+# ── RCSB PDB bridge ──────────────────────────────────────────────────────────
+# Two routes in: auto-suggest runs the protein's translated sequence through
+# RCSB's sequence-search service and returns candidate entries with their
+# percent identity, and fetch pulls one entry's mmCIF into protein_structures.
+#
+# Chosen over fetching by UniProt cross-reference because a protein row here
+# links to a DNA component, not an accession — there is often no accession to
+# look up. Sequence search works from what we actually have.
+#
+# Identity matters: a 28%-identity hit is a fold relative, not "the structure
+# of this protein". The percentage is returned so the UI can show it rather
+# than presenting hits as if they were all equivalent.
+
+RCSB_SEARCH = "https://search.rcsb.org/rcsbsearch/v2/query"
+RCSB_ENTRY = "https://data.rcsb.org/rest/v1/core/entry/"
+RCSB_FILE = "https://files.rcsb.org/download/%s.cif"
+_PDB_ID_RE = re.compile(r"^[0-9][A-Za-z0-9]{3}$")
+
+
+class PdbFetch(BaseModel):
+    pdb_id: str
+    name: Optional[str] = ""
+
+
+def _protein_sequence_or_400(protein_id):
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        row = conn.execute("SELECT * FROM proteins WHERE id=?", (protein_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Protein not found")
+        row = dict(row)
+        seq = row.get("protein_seq") or ""
+        if not seq:
+            row = _refresh_row_stats(conn, row)
+            conn.commit()
+            seq = row.get("protein_seq") or ""
+    if not seq:
+        raise HTTPException(400, row.get("stats_note") or "No translated sequence for this protein")
+    return row, seq
+
+
+@router.get("/protein/proteins/{protein_id}/pdb-suggest")
+def pdb_suggest(protein_id: int, identity: float = 0.3, rows: int = 10):
+    import httpx
+    row, seq = _protein_sequence_or_400(protein_id)
+    if len(seq) < 20:
+        raise HTTPException(400, "Sequence too short for an RCSB sequence search (needs 20+ residues)")
+    identity = max(0.0, min(1.0, identity))
+    rows = max(1, min(25, rows))
+    query = {
+        "query": {"type": "terminal", "service": "sequence",
+                  "parameters": {"evalue_cutoff": 1, "identity_cutoff": identity,
+                                 "sequence_type": "protein", "value": seq}},
+        # verbose is required: the default response carries only identifier
+        # and score, with no sequence_identity or alignment length at all.
+        "request_options": {"scoring_strategy": "sequence",
+                            "results_verbosity": "verbose",
+                            "sort": [{"sort_by": "score", "direction": "desc"}],
+                            "paginate": {"start": 0, "rows": rows}},
+        "return_type": "polymer_entity",
+    }
+    try:
+        with httpx.Client(timeout=25) as client:
+            r = client.post(RCSB_SEARCH, json=query)
+            if r.status_code == 204:
+                return {"items": [], "note": "No RCSB hits at %d%% identity." % round(identity * 100)}
+            r.raise_for_status()
+            data = r.json()
+    except httpx.HTTPError as e:
+        raise HTTPException(502, "RCSB search failed: %s" % e)
+
+    items = []
+    for hit in (data.get("result_set") or []):
+        ident = hit.get("identifier") or ""
+        pdb_id = ident.split("_")[0]
+        pct = cover = evalue = None
+        for svc in (hit.get("services") or []):
+            for node in (svc.get("nodes") or []):
+                for ctx in (node.get("match_context") or []):
+                    if ctx.get("sequence_identity") is not None:
+                        pct = round(100.0 * float(ctx["sequence_identity"]), 1)
+                    # Identity without coverage misleads: 100% over 20 of 300
+                    # residues is a motif match, not this protein's structure.
+                    if ctx.get("alignment_length") and len(seq):
+                        cover = round(100.0 * float(ctx["alignment_length"]) / len(seq), 1)
+                    if ctx.get("evalue") is not None:
+                        evalue = ctx["evalue"]
+        items.append({"pdb_id": pdb_id, "entity": ident,
+                      "score": round(float(hit.get("score") or 0), 3),
+                      "identity_percent": pct, "coverage_percent": cover,
+                      "evalue": evalue, "title": ""})
+
+    # One title lookup per unique entry. Capped, and failures are non-fatal —
+    # a missing title shouldn't sink the whole suggestion list.
+    try:
+        with httpx.Client(timeout=15) as client:
+            seen = {}
+            for item in items[:10]:
+                pid = item["pdb_id"]
+                if pid not in seen:
+                    try:
+                        er = client.get(RCSB_ENTRY + pid)
+                        seen[pid] = ((er.json().get("struct") or {}).get("title") or "") if er.status_code == 200 else ""
+                    except Exception:
+                        seen[pid] = ""
+                item["title"] = seen[pid]
+    except Exception:
+        pass
+    return {"items": items, "query_length": len(seq), "identity_cutoff": identity,
+            "total_hits": data.get("total_count")}
+
+
+@router.post("/protein/proteins/{protein_id}/pdb-fetch")
+def pdb_fetch(protein_id: int, body: PdbFetch):
+    import httpx
+    pdb_id = (body.pdb_id or "").strip().upper()
+    if not _PDB_ID_RE.match(pdb_id):
+        raise HTTPException(400, "A PDB id is 4 characters, starting with a digit (e.g. 1TFD)")
+    with get_db() as conn:
+        if not conn.execute("SELECT 1 FROM proteins WHERE id=?", (protein_id,)).fetchone():
+            raise HTTPException(404, "Protein not found")
+    try:
+        with httpx.Client(timeout=40, follow_redirects=True) as client:
+            r = client.get(RCSB_FILE % pdb_id)
+            if r.status_code == 404:
+                raise HTTPException(404, "RCSB has no entry %s" % pdb_id)
+            r.raise_for_status()
+            content = r.content
+    except HTTPException:
+        raise
+    except httpx.HTTPError as e:
+        raise HTTPException(502, "Could not download %s from RCSB: %s" % (pdb_id, e))
+    if not content or len(content) < 200:
+        raise HTTPException(502, "RCSB returned an empty file for %s" % pdb_id)
+    # A 200 carrying an HTML error page would otherwise be stored as a
+    # structure and only fail later, in the viewer.
+    if not content.lstrip()[:5].startswith(b"data_"):
+        raise HTTPException(502, "RCSB did not return an mmCIF file for %s" % pdb_id)
+
+    stored = "%s.cif" % uuid.uuid4().hex
+    with open(os.path.join(PROTEIN_FILES_DIR, stored), "wb") as fh:
+        fh.write(content)
+    now = datetime.utcnow().isoformat()
+    with get_db() as conn:
+        cur = conn.execute(
+            "INSERT INTO protein_structures (protein_id, name, file_kind, filename, stored_name, source, notes, size, created) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (protein_id, (body.name or "PDB %s" % pdb_id).strip(), "cif", "%s.cif" % pdb_id,
+             stored, "RCSB %s" % pdb_id,
+             "Experimental structure from RCSB. B-factors are crystallographic, not pLDDT.",
+             len(content), now))
+        conn.commit()
+        row = dict(conn.execute("SELECT * FROM protein_structures WHERE id=?", (cur.lastrowid,)).fetchone())
+    return row
+
+
+# ── CDS scan across the DNA manager ──────────────────────────────────────────
+# Finds coding sequences in plasmids (annotated CDS features plus a de novo
+# ATG->stop scan) and matches each one against coding sequences everywhere
+# else in the DNA manager, comparing PROTEIN rather than nucleotides so a
+# codon-optimised copy matches its parent exactly. See cds_scan.py.
+
+from features.protein import cds_scan as _cds
+
+# Which tables can be scanned or searched, and how to reach their sequence.
+# Mirrors DNA_KINDS but adds the circular flag and the .gb path, both of
+# which the ORF scan needs.
+_SCAN_KINDS = {
+    "plasmid": {"table": "plasmids", "seq_col": None, "gb": "plasmid", "circular": True},
+    "kitpart": {"table": "kit_parts", "seq_col": None, "gb": "kitpart", "circular": True},
+    "gblock":  {"table": "gblocks", "seq_col": "sequence", "gb": "gblock", "circular": False},
+    "part":    {"table": "parts", "seq_col": "sequence", "gb": "part", "circular": False},
+}
+
+
+def _scan_records(conn, kinds):
+    """Load DNA manager rows for the given kinds, with sequence and .gb path."""
+    rows = []
+    for kind in kinds:
+        info = _SCAN_KINDS.get(kind)
+        if not info:
+            continue
+        if not _table_exists(conn, info["table"]):
+            continue
+        cols = conn.execute("PRAGMA table_info(%s)" % info["table"]).fetchall()
+        names = {c[1] for c in cols}
+        for r in conn.execute("SELECT * FROM %s" % info["table"]).fetchall():
+            r = dict(r)
+            seq = ""
+            if info["seq_col"] and info["seq_col"] in names:
+                seq = _clean_dna(r.get(info["seq_col"]) or "")
+            gb_path = os.path.join(GB_DIR, "%s_%s.gb" % (info["gb"], r["id"])) if info["gb"] else None
+            if not seq and gb_path:
+                full, _ = _parse_gb_file(gb_path)
+                seq = _clean_dna(full)
+            rows.append({
+                "kind": kind, "id": r["id"], "name": r.get("name") or "",
+                "project": r.get("project") or "", "sequence": seq,
+                "circular": info["circular"], "gb_path": gb_path,
+                "has_sequence": bool(seq),
+            })
+    return rows
+
+
+class CdsScanRequest(BaseModel):
+    sources: Optional[list] = None          # kinds to scan for CDSs
+    targets: Optional[list] = None          # kinds to search for matches
+    min_aa: Optional[int] = 50
+    include_unannotated: Optional[bool] = True
+    max_substitutions: Optional[int] = 25
+    only_with_matches: Optional[bool] = False
+    # A protein present in this many source records or more is treated as
+    # backbone (markers, lacZ, origins) and hidden by default. Occurrence
+    # count beats a curated list here: it adapts to whatever vectors are
+    # actually in use. 0 disables the filter.
+    common_threshold: Optional[int] = 4
+    hide_common: Optional[bool] = True
+    hide_standard_parts: Optional[bool] = False
+    # Drop ORF-scan hits that lie across a CDS the .gb file already
+    # annotates — same DNA read in another frame, not a discovery.
+    suppress_overlapping: Optional[bool] = True
+    # Floor for a match to be reported at all. For containment relations
+    # (truncation / fragment / extension) this is coverage, where a short
+    # peptide inside a long ORF scores ~20% and is meaningless.
+    min_identity: Optional[float] = 70.0
+
+
+@router.post("/protein/cds-scan")
+def cds_scan(body: CdsScanRequest):
+    sources = [k for k in (body.sources or ["plasmid"]) if k in _SCAN_KINDS]
+    # Default to plasmids and gBlocks. Kit parts are shared backbone
+    # fragments, so they match everything weakly and add noise.
+    targets = [k for k in (body.targets or ["plasmid", "gblock"]) if k in _SCAN_KINDS]
+    if not sources:
+        raise HTTPException(400, "Pick at least one source kind to scan")
+    min_aa = max(10, min(5000, int(body.min_aa or 50)))
+    max_subs = max(1, min(200, int(body.max_substitutions or 25)))
+    min_identity = max(0.0, min(100.0, float(body.min_identity if body.min_identity is not None else 70.0)))
+
+    with get_db() as conn:
+        all_kinds = sorted(set(sources) | set(targets))
+        records = _scan_records(conn, all_kinds)
+
+    # Build the catalogue once over everything, then pull the source CDSs out
+    # of it. Scanning each record twice (once as source, once as target)
+    # would double the ORF work on the common case where they overlap.
+    catalogue, by_record = [], {}
+    skipped = []
+    for rec in records:
+        if not rec["has_sequence"]:
+            skipped.append({"kind": rec["kind"], "id": rec["id"], "name": rec["name"],
+                            "reason": "no sequence on the row or in a .gb file"})
+            continue
+        found = _cds.collect_cds(rec, min_aa=min_aa,
+                                 include_unannotated=bool(body.include_unannotated),
+                                 suppress_overlapping=bool(body.suppress_overlapping))
+        by_record[(rec["kind"], rec["id"])] = found
+        # Only target kinds go into the catalogue that matches are drawn
+        # from; a source-only kind is still scanned but never matched against.
+        if rec["kind"] in targets:
+            catalogue.extend(found)
+
+    # Collapse identical proteins across source records into one row before
+    # matching. The same marker in twenty plasmids was twenty near-identical
+    # rows; it is now one row with twenty occurrences.
+    source_entries = []
+    for rec in records:
+        if rec["kind"] in sources:
+            source_entries.extend(by_record.get((rec["kind"], rec["id"]), []))
+    groups = _cds.group_by_protein(source_entries)
+
+    std_index = _cds.standard_part_index()
+    threshold = int(body.common_threshold or 0)
+    items, hidden_common, hidden_standard = [], 0, 0
+    for g in groups:
+        std = _cds._std_name(g["protein"], std_index)
+        is_common = bool(threshold) and g["occurrence_count"] >= threshold
+        if body.hide_common and is_common:
+            hidden_common += 1
+            continue
+        if body.hide_standard_parts and std:
+            hidden_standard += 1
+            continue
+        matches = _cds.match_cds(g, catalogue, max_subs=max_subs,
+                                 min_identity=min_identity)
+        if body.only_with_matches and not matches:
+            continue
+        first = g["occurrences"][0] if g["occurrences"] else {}
+        items.append({
+            "key": g["key"],
+            "cds_name": g.get("name") or "",
+            "protein": g["protein"],
+            "aa_len": g["aa_len"],
+            "nt_len": len(g.get("nt") or ""),
+            "strand": g.get("strand", 1),
+            "start": g.get("start"),
+            "end": g.get("end"),
+            "wraps": bool(g.get("wraps")),
+            "sources": g.get("sources") or [],
+            "issues": g.get("issues") or [],
+            "kda": (_protein_stats(g["protein"]) or {}).get("kda"),
+            "standard_part": std,
+            "is_common": is_common,
+            "occurrence_count": g["occurrence_count"],
+            "occurrences": g["occurrences"],
+            "source": {"kind": first.get("kind"), "id": first.get("id"),
+                       "name": first.get("name"), "project": first.get("project")},
+            "matches": matches,
+            "match_count": len(matches),
+        })
+
+    items.sort(key=lambda it: (it["occurrence_count"], -it["match_count"], -it["aa_len"]))
+    counts = {}
+    for it in items:
+        for m in it["matches"]:
+            counts[m["relation"]] = counts.get(m["relation"], 0) + 1
+    return {
+        "items": items,
+        "total_cds": len(items),
+        "unique_proteins": len(groups),
+        "hidden_common": hidden_common,
+        "hidden_standard": hidden_standard,
+        "common_threshold": threshold,
+        "catalogue_size": len(catalogue),
+        "records_scanned": len([r for r in records if r["has_sequence"]]),
+        "skipped": skipped[:50],
+        "relation_counts": counts,
+        "sources": sources, "targets": targets, "min_aa": min_aa,
+        "min_identity": min_identity,
+    }
+
+
+class CreateFromCds(BaseModel):
+    kind: str
+    dna_id: int
+    start: int                      # 1-based inclusive, forward coordinates
+    end: int
+    strand: Optional[int] = 1
+    name: str
+    description: Optional[str] = ""
+    project: Optional[str] = ""
+
+
+@router.post("/protein/from-cds")
+def create_from_cds(body: CreateFromCds):
+    """Create a protein row straight from a scan hit."""
+    if (body.kind or "").lower() not in DNA_KINDS:
+        raise HTTPException(400, "kind must be one of " + ", ".join(sorted(DNA_KINDS)))
+    if not (body.name or "").strip():
+        raise HTTPException(400, "A name is required")
+    if body.end is not None and body.start is not None and int(body.end) <= int(body.start):
+        # Almost always an ORF crossing position 1 of a circular sequence.
+        # A protein row holds ONE linear coding span, so there is nowhere to
+        # put the second half.
+        raise HTTPException(400,
+            "This ORF spans the origin of the circular sequence (%s to %s), so it covers two "
+            "separate spans and cannot be stored as one coding region. Submit it to Boltz "
+            "directly, or rotate the sequence so the CDS does not cross position 1."
+            % (body.start, body.end))
+    _validate_coding(body.start, body.end)
+    now = datetime.utcnow().isoformat()
+    strand = -1 if int(body.strand or 1) == -1 else 1
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        cur = conn.execute(
+            "INSERT INTO proteins (name, description, dna_kind, dna_id, coding_start, coding_end, "
+            "strand, project, notes, created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (body.name.strip(), body.description or "", body.kind.lower(), body.dna_id,
+             body.start, body.end, strand, body.project or "", "", now, now))
+        conn.commit()
+        row = dict(conn.execute("SELECT * FROM proteins WHERE id=?", (cur.lastrowid,)).fetchone())
+        row = _refresh_row_stats(conn, row)
+        conn.commit()
+    return row

@@ -524,6 +524,12 @@ body.auto-hide-sidebar .sidebar-peek-zone { position:fixed; top:0; left:0; width
     <div class="nav-item" id="nav-codon" onclick="setView('codon')">
       <span>&#128300;</span><span>Codon Tools</span>
     </div>
+    <div class="nav-item" id="nav-protein" onclick="setView('protein')">
+      <span>&#129514;</span><span>Protein</span>
+    </div>
+    <div class="nav-item" id="nav-boltz" onclick="setView('boltz')">
+      <span>&#129516;</span><span>Boltz</span>
+    </div>
     <div class="nav-item" id="nav-sanger" onclick="setView('sanger')">
       <span>&#129514;</span><span>Sanger</span>
     </div>
@@ -539,7 +545,7 @@ body.auto-hide-sidebar .sidebar-peek-zone { position:fixed; top:0; left:0; width
     <div class="nav-item" id="nav-dilution" onclick="setView('dilution')">
       <span>&#9874;</span><span>Dilution Calc</span>
     </div>
-    <div class="nav-item" id="nav-tm_calc" onclick="setView('tm_calc')">  
+    <div class="nav-item" id="nav-tm_calc" onclick="setView('tm_calc')">
       <span>&#127777;</span><span>Tm Calculator</span>
     </div>
     <div class="nav-item" id="nav-import" onclick="setView('import')">
@@ -550,6 +556,12 @@ body.auto-hide-sidebar .sidebar-peek-zone { position:fixed; top:0; left:0; width
     </div>
     <div class="nav-item" id="nav-settings" onclick="setView('settings')">
       <span>&#9881;</span><span>Settings</span>
+    </div>
+    <div class="nav-item" id="nav-llm_status" onclick="setView('llm_status')">
+      <span>&#129302;</span><span>LLM Status</span>
+    </div>
+    <div class="nav-item" id="nav-llm_chat" onclick="setView('llm_chat')">
+      <span>&#128172;</span><span>LLM Chat</span>
     </div>
     <div class="nav-divider"></div>
     <!-- Dynamic nav items from features go here -->
@@ -32228,6 +32240,1771 @@ window._codBatchCopyList = _codBatchCopyList;
 window._codBatchSaveParts = _codBatchSaveParts;
 
 
+// ── protein.js ──
+// Protein feature — a library of proteins as expandable cards.
+//
+// Each card is a "top trumps" tile: a colour stripe, the name, and a grid of
+// computed properties (kDa, pI, length, GRAVY, instability, extinction
+// coefficient) that the backend caches on the row so the whole library can
+// render without re-translating every linked .gb file.
+//
+// Expanding a card opens a 3Dmol viewer in place (ribbons / sticks / spheres,
+// per-entry colour or pLDDT confidence colouring). Three draggable tool
+// panels — Boltz, Analyze, Structures — float above the page and act on
+// whichever protein is active, mirroring the Cloning tab's feature-editor
+// panel.
+//
+// Boltz submission itself still lives in features/boltz (/api/boltz/*);
+// this page only sends it a protein id plus parameters and lists its jobs.
+//
+// Event handling is delegation-based: controls carry data-act / data-id and
+// a single listener on the page root dispatches. That avoids building
+// onclick="" attributes out of JS strings, which is where the \x27 quoting
+// trap in CLAUDE_CONTEXT lives.
+
+var _pr = {
+  proteins: [], filtered: [], structures: [], calculations: [], boltzJobs: [],
+  runner: null, loaded: false,
+  search: '', project: '', sort: 'name',
+  expandedId: null, activeId: null, editingId: null,
+  dnaPick: null
+};
+
+// Viewer state, kept separate so a grid re-render never clobbers a live
+// 3Dmol instance mid-load.
+var _pv = {
+  lib: null, loading: null, viewers: {}, mode: {}, style: {},
+  structureFor: {}, meta: {},
+  // Fetched structure files, keyed by structure id. A grid re-render
+  // destroys the canvas and forces a remount, so without this cache a
+  // search keystroke would re-download the file every time.
+  text: {}
+};
+var _prSearchTimer = null;
+
+var _prPanels = {};          // kind -> { x, y, open }
+
+// Library vs CDS scan. Kept as a mode on this page rather than a new nav
+// item, so nothing in core.js or index.dev.html has to change.
+var _prMode = 'library';
+var _prCds = { running: false, result: null, error: null,
+               opts: { sources: ['plasmid'], min_aa: 50,
+                       include_unannotated: true, only_with_matches: false,
+                       hide_common: true, common_threshold: 4,
+                       hide_standard_parts: false, suppress_overlapping: true,
+                       targets: ['plasmid', 'gblock'], min_identity: 70 } };
+
+// Cards across the grid. Persisted per browser; the media queries in
+// _prStyles still override it on narrow screens so it can't force a
+// 6-column layout onto a phone.
+var _prCols = 6;
+try {
+  var _savedCols = localStorage.getItem('pr-cols');
+  if (_savedCols) _prCols = Math.max(1, Math.min(10, parseInt(_savedCols, 10) || 6));
+} catch (e) {}
+var _prPdbHits = null;
+var _prPdbTotal = null;
+
+// When set, the Boltz panel acts on a CDS straight out of the scan rather
+// than a saved protein row. /api/boltz/submit takes a raw protein_sequence,
+// so a scan hit can go to the GPU without being saved first.
+var _prBoltzCds = null;
+
+// AlphaFold's published confidence bands. Boltz writes pLDDT*100 into the
+// same B-factor column, so the scale carries over.
+var _PLDDT_BANDS = [
+  { min: 90, colour: '#0053d6', label: 'Very high (>90)' },
+  { min: 70, colour: '#65cbf3', label: 'Confident (70-90)' },
+  { min: 50, colour: '#ffdb13', label: 'Low (50-70)' },
+  { min: 0,  colour: '#ff7d45', label: 'Very low (<50)' }
+];
+
+/* ── 3Dmol loading ────────────────────────────────────────────────────────
+   Loaded on demand rather than at boot: it is ~1 MB and most visits to this
+   page never expand a card. Same lazy pattern as SeqViz in cloning.js. */
+var _PV_SOURCES = [
+  'https://unpkg.com/3dmol@2.4.2/build/3Dmol-min.js',
+  'https://cdn.jsdelivr.net/npm/3dmol@2.4.2/build/3Dmol-min.js',
+  'https://3Dmol.org/build/3Dmol-min.js'
+];
+
+function _pvLoadScript(src) {
+  return new Promise(function(resolve, reject) {
+    var s = document.createElement('script');
+    s.src = src;
+    s.onload = resolve;
+    s.onerror = function() { reject(new Error('failed ' + src)); };
+    document.head.appendChild(s);
+  });
+}
+
+function _pvEnsureLib() {
+  if (window.$3Dmol) { _pv.lib = window.$3Dmol; return Promise.resolve(window.$3Dmol); }
+  if (_pv.loading) return _pv.loading;
+  var chain = Promise.reject();
+  _PV_SOURCES.forEach(function(src) {
+    chain = chain.catch(function() { return _pvLoadScript(src); });
+  });
+  _pv.loading = chain.then(function() {
+    if (!window.$3Dmol) throw new Error('3Dmol did not register');
+    _pv.lib = window.$3Dmol;
+    return window.$3Dmol;
+  }).catch(function(err) {
+    _pv.loading = null;
+    throw err;
+  });
+  return _pv.loading;
+}
+
+/* ── data ─────────────────────────────────────────────────────────────── */
+async function _prLoadAll() {
+  try { _pr.proteins = (await api('GET', '/api/protein/proteins')).items || []; } catch (e) { _pr.proteins = []; }
+  try { _pr.structures = (await api('GET', '/api/protein/structures')).items || []; } catch (e) { _pr.structures = []; }
+  try { _pr.calculations = (await api('GET', '/api/protein/calculations')).items || []; } catch (e) { _pr.calculations = []; }
+  try { _pr.boltzJobs = (await api('GET', '/api/boltz/jobs')).items || []; } catch (e) { _pr.boltzJobs = []; }
+  try { _pr.runner = await api('GET', '/api/boltz/runner'); } catch (e) { _pr.runner = null; }
+  _pr.loaded = true;
+}
+
+function _prById(id) {
+  id = Number(id);
+  for (var i = 0; i < _pr.proteins.length; i++) if (_pr.proteins[i].id === id) return _pr.proteins[i];
+  return null;
+}
+
+function _prStructuresFor(id) {
+  id = Number(id);
+  return _pr.structures.filter(function(s) { return Number(s.protein_id) === id; });
+}
+
+function _prColour(p) {
+  return (p && p.colour) || '#8a7f72';
+}
+
+function _prProjects() {
+  var seen = {};
+  _pr.proteins.forEach(function(p) { if (p.project) seen[p.project] = 1; });
+  return Object.keys(seen).sort();
+}
+
+function _prApplyFilters() {
+  var q = (_pr.search || '').toLowerCase();
+  var list = _pr.proteins.filter(function(p) {
+    if (_pr.project && (p.project || '') !== _pr.project) return false;
+    if (!q) return true;
+    return ((p.name || '') + ' ' + (p.description || '') + ' ' + (p.project || '')).toLowerCase().indexOf(q) >= 0;
+  });
+  var dir = 1, key = _pr.sort;
+  if (key === 'kda-desc') { key = 'kda'; dir = -1; }
+  if (key === 'len-desc') { key = 'seq_len'; dir = -1; }
+  list.sort(function(a, b) {
+    if (key === 'name') return (a.name || '').localeCompare(b.name || '');
+    if (key === 'recent') return (b.created || '').localeCompare(a.created || '');
+    var av = a[key], bv = b[key];
+    if (av === null || av === undefined) return 1;
+    if (bv === null || bv === undefined) return -1;
+    return (av - bv) * dir;
+  });
+  _pr.filtered = list;
+  return list;
+}
+
+/* ── main render ──────────────────────────────────────────────────────── */
+async function renderProtein(el) {
+  if (!_pr.loaded) await _prLoadAll();
+  _prApplyFilters();
+
+  var h = '<div class="pr-page" id="pr-root" style="--pr-cols:' + _prCols + '">';
+  h += '<div class="pr-top">';
+  h += '<h2 class="pr-title">Protein</h2>';
+  h += '<span class="pr-modes">';
+  [['library', 'Library'], ['cds', 'CDS scan']].forEach(function(m) {
+    h += '<button class="pr-tog' + (_prMode === m[0] ? ' on' : '') + '" data-act="mode" data-val="' + m[0] + '">' + m[1] + '</button>';
+  });
+  h += '</span>';
+  if (_prMode === 'library') h += '<div class="pr-count">' + _pr.filtered.length + ' of ' + _pr.proteins.length + '</div>';
+  h += '</div>';
+
+  if (_prMode === 'cds') {
+    h += _prCdsViewHTML() + '</div>';
+    el.innerHTML = h + _prStyles();
+    _prBindRoot();
+    _prRenderPanels();
+    return;
+  }
+
+  // ── toolbar
+  h += '<div class="pr-toolbar">';
+  h += '<input id="pr-search" class="pr-input pr-search" placeholder="Search name, description, project\u2026" value="' + esc(_pr.search) + '">';
+  h += '<select id="pr-project" class="pr-select"><option value="">All projects</option>';
+  _prProjects().forEach(function(pj) {
+    h += '<option value="' + esc(pj) + '"' + (pj === _pr.project ? ' selected' : '') + '>' + esc(pj) + '</option>';
+  });
+  h += '</select>';
+  h += '<select id="pr-sort" class="pr-select">';
+  [['name', 'Name A\u2013Z'], ['kda-desc', 'Largest first'], ['kda', 'Smallest first'],
+   ['pi', 'Lowest pI'], ['len-desc', 'Longest first'], ['recent', 'Recently added']].forEach(function(o) {
+    h += '<option value="' + o[0] + '"' + (_pr.sort === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
+  });
+  h += '</select>';
+  h += '<label class="pr-mini pr-dens">Across'
+     + '<select id="pr-cols" class="pr-select">';
+  [2, 3, 4, 5, 6, 8].forEach(function(n) {
+    h += '<option value="' + n + '"' + (_prCols === n ? ' selected' : '') + '>' + n + '</option>';
+  });
+  h += '</select></label>';
+  h += '<span class="pr-spacer"></span>';
+  h += '<button class="btn" data-act="refresh-stats" title="Recompute kDa / pI / GRAVY from the linked DNA">Refresh stats</button>';
+  h += '<button class="btn primary" data-act="new-protein">+ New protein</button>';
+  h += '</div>';
+
+  // ── new / edit form (hidden unless in use)
+  if (_pr.editingId !== null) h += _prFormHTML();
+
+  // ── the library grid
+  h += '<div class="pr-grid' + (_prCols >= 5 ? ' dense' : '') + '" id="pr-grid">' + _prGridHTML() + '</div>';
+
+  // ── Boltz jobs, kept as a footer table
+  h += _prJobsSectionHTML();
+  h += '</div>';
+
+  el.innerHTML = h + _prStyles();
+  _prBindRoot();
+  if (_pr.expandedId) _prMountViewer(_pr.expandedId);
+  _prRenderPanels();
+}
+
+function _prGridHTML() {
+  if (!_pr.proteins.length) {
+    return '<div class="pr-empty">No proteins yet. <strong>+ New protein</strong> links one to a part, gBlock, plasmid or kit part and translates it.</div>';
+  }
+  if (!_pr.filtered.length) return '<div class="pr-empty">Nothing matches that filter.</div>';
+  return _pr.filtered.map(_prCardHTML).join('');
+}
+
+/* ── card ─────────────────────────────────────────────────────────────── */
+function _prStat(label, value, unit, hint) {
+  var shown = (value === null || value === undefined || value === '') ? '\u2014' : value;
+  return '<div class="pr-stat"' + (hint ? ' title="' + esc(hint) + '"' : '') + '>' +
+    '<div class="pr-stat-v">' + esc(String(shown)) + (unit && shown !== '\u2014' ? '<span class="pr-stat-u">' + unit + '</span>' : '') + '</div>' +
+    '<div class="pr-stat-l">' + label + '</div></div>';
+}
+
+function _prCardHTML(p) {
+  var expanded = Number(_pr.expandedId) === Number(p.id);
+  var colour = _prColour(p);
+  var structs = _prStructuresFor(p.id);
+  var h = '<div class="pr-card' + (expanded ? ' expanded' : '') + '" data-card="' + p.id + '" style="border-top:3px solid ' + colour + '">';
+
+  h += '<div class="pr-card-head">';
+  h += '<div class="pr-dot" style="background:' + colour + '"></div>';
+  h += '<div class="pr-card-titles">';
+  h += '<div class="pr-card-name">' + esc(p.name || 'Untitled') + '</div>';
+  var sub = [];
+  if (p.project) sub.push(esc(p.project));
+  if (p.dna_kind) sub.push(esc(p.dna_kind) + ' #' + esc(String(p.dna_id)));
+  h += '<div class="pr-card-sub">' + (sub.join(' \u00b7 ') || '<span class="muted">no DNA linked</span>') + '</div>';
+  h += '</div>';
+  h += '<button class="pr-x" data-act="edit" data-id="' + p.id + '" title="Edit">\u270e</button>';
+  h += '<button class="pr-x" data-act="delete" data-id="' + p.id + '" title="Delete">\u00d7</button>';
+  h += '</div>';
+
+  if (p.description) h += '<div class="pr-card-desc">' + esc(p.description) + '</div>';
+
+  // ── top-trumps stat grid
+  h += '<div class="pr-stats">';
+  h += _prStat('Mass', (p.kda === null || p.kda === undefined) ? null : Number(p.kda).toFixed(1), ' kDa',
+               'Average mass of the translated chain');
+  h += _prStat('pI', (p.pi === null || p.pi === undefined) ? null : Number(p.pi).toFixed(2), '',
+               'Isoelectric point, Expasy ProtParam pKa set');
+  h += _prStat('Length', p.seq_len, ' aa', 'Residues from start codon to first stop');
+  h += _prStat('GRAVY', (p.gravy === null || p.gravy === undefined) ? null : Number(p.gravy).toFixed(2), '',
+               'Kyte-Doolittle hydropathy. Positive means overall hydrophobic.');
+  var instab = (p.instability === null || p.instability === undefined) ? null : Number(p.instability).toFixed(1);
+  h += _prStat('Instability', instab, '',
+               'Guruprasad index. Above 40 predicts a short in-vivo half-life.');
+  h += _prStat('\u03b5 280', p.ext_coeff, '',
+               'Extinction coefficient, M\u207b\u00b9cm\u207b\u00b9, all Cys reduced');
+  h += '</div>';
+
+  // ── chips
+  h += '<div class="pr-chips">';
+  if (instab !== null) {
+    var unstable = Number(p.instability) > 40;
+    h += '<span class="pr-chip ' + (unstable ? 'warn' : 'ok') + '">' + (unstable ? 'unstable' : 'stable') + '</span>';
+  }
+  if (p.charge_pos !== null && p.charge_pos !== undefined) {
+    var net = Number(p.charge_pos) - Number(p.charge_neg || 0);
+    h += '<span class="pr-chip">net ' + (net > 0 ? '+' : '') + net + '</span>';
+  }
+  h += '<span class="pr-chip' + (structs.length ? ' ok' : '') + '">' + structs.length + ' structure' + (structs.length === 1 ? '' : 's') + '</span>';
+  if (p.stats_note) h += '<span class="pr-chip warn" title="' + esc(p.stats_note) + '">note</span>';
+  h += '</div>';
+
+  // ── actions
+  h += '<div class="pr-actions">';
+  h += '<button class="pr-btn" data-act="expand" data-id="' + p.id + '">' + (expanded ? 'Close viewer' : 'Open viewer') + '</button>';
+  h += '<button class="pr-btn" data-act="panel-boltz" data-id="' + p.id + '">Boltz</button>';
+  h += '<button class="pr-btn" data-act="panel-analyze" data-id="' + p.id + '">Analyze</button>';
+  h += '<button class="pr-btn" data-act="panel-structures" data-id="' + p.id + '">Structures</button>';
+  h += '</div>';
+
+  if (expanded) h += _prViewerHTML(p);
+  h += '</div>';
+  return h;
+}
+
+/* ── viewer ───────────────────────────────────────────────────────────── */
+function _prViewerHTML(p) {
+  var structs = _prStructuresFor(p.id);
+  var chosen = _pv.structureFor[p.id] || (structs[0] && structs[0].id) || null;
+  var h = '<div class="pr-viewer-wrap">';
+
+  h += '<div class="pr-viewer-bar">';
+  if (structs.length) {
+    h += '<select class="pr-select pr-vsel" data-act="pick-structure" data-id="' + p.id + '">';
+    structs.forEach(function(s) {
+      h += '<option value="' + s.id + '"' + (Number(chosen) === Number(s.id) ? ' selected' : '') + '>' +
+           esc(s.name || s.filename) + ' (' + esc(s.file_kind) + ')</option>';
+    });
+    h += '</select>';
+    h += '<span class="pr-vgroup">';
+    [['cartoon', 'Ribbon'], ['stick', 'Sticks'], ['sphere', 'Spheres'], ['line', 'Wire']].forEach(function(o) {
+      var on = (_pv.style[p.id] || 'cartoon') === o[0];
+      h += '<button class="pr-tog' + (on ? ' on' : '') + '" data-act="vstyle" data-id="' + p.id + '" data-val="' + o[0] + '">' + o[1] + '</button>';
+    });
+    h += '</span>';
+    h += '<span class="pr-vgroup">';
+    [['entry', 'Entry colour'], ['plddt', 'pLDDT'], ['bfactor', 'B-factor'], ['chain', 'Chain'], ['spectrum', 'N\u2192C']].forEach(function(o) {
+      var on = (_pv.mode[p.id] || 'entry') === o[0];
+      h += '<button class="pr-tog' + (on ? ' on' : '') + '" data-act="vmode" data-id="' + p.id + '" data-val="' + o[0] + '">' + o[1] + '</button>';
+    });
+    h += '</span>';
+    h += '<button class="pr-btn" data-act="vreset" data-id="' + p.id + '">Recentre</button>';
+  } else {
+    h += '<span class="muted pr-hint">No structure files yet \u2014 upload one, or pull a PDB entry from the Structures panel.</span>';
+    h += '<button class="pr-btn" data-act="panel-structures" data-id="' + p.id + '">Open Structures</button>';
+  }
+  h += '</div>';
+
+  h += '<div class="pr-viewer" id="pr-viewer-' + p.id + '"><div class="pr-viewer-msg">Loading viewer\u2026</div></div>';
+  h += '<div class="pr-legend" id="pr-legend-' + p.id + '"></div>';
+  h += '</div>';
+  return h;
+}
+
+async function _prMountViewer(id) {
+  var p = _prById(id);
+  if (!p) return;
+  var host = document.getElementById('pr-viewer-' + id);
+  if (!host) return;
+  var structs = _prStructuresFor(id);
+  if (!structs.length) { host.innerHTML = '<div class="pr-viewer-msg">Nothing to show.</div>'; return; }
+
+  var sid = _pv.structureFor[id] || structs[0].id;
+  _pv.structureFor[id] = sid;
+  var struct = structs.filter(function(s) { return Number(s.id) === Number(sid); })[0] || structs[0];
+
+  if (struct.file_kind === 'fasta') {
+    host.innerHTML = '<div class="pr-viewer-msg">That file is a FASTA sequence, not a structure. Pick a .pdb or .cif file.</div>';
+    return;
+  }
+
+  try {
+    await _pvEnsureLib();
+  } catch (e) {
+    host.innerHTML = '<div class="pr-viewer-msg">Could not load the 3D viewer library. The browser needs to reach a CDN for this.</div>';
+    return;
+  }
+
+  var text = _pv.text[sid];
+  if (text === undefined) {
+    try {
+      var resp = await fetch('/api/protein/structures/' + sid + '/download');
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      text = await resp.text();
+      _pv.text[sid] = text;
+    } catch (e) {
+      host.innerHTML = '<div class="pr-viewer-msg">Could not fetch the structure file: ' + esc(e.message || '') + '</div>';
+      return;
+    }
+  }
+
+  // Free the previous WebGL context before making another. Browsers cap
+  // live contexts (commonly 16) and silently drop the oldest past that,
+  // which would blank an earlier viewer.
+  if (_pv.viewers[id]) {
+    try { _pv.viewers[id].clear(); } catch (e) {}
+    delete _pv.viewers[id];
+  }
+  host.innerHTML = '';
+  var viewer = _pv.lib.createViewer(host, { backgroundColor: '#f7f4ee' });
+  _pv.viewers[id] = viewer;
+  var fmt = (struct.file_kind === 'cif') ? 'cif' : 'pdb';
+  try {
+    viewer.addModel(text, fmt);
+  } catch (e) {
+    host.innerHTML = '<div class="pr-viewer-msg">3Dmol could not parse this ' + esc(fmt) + ' file.</div>';
+    return;
+  }
+
+  _pv.meta[id] = _pvInspect(viewer, struct);
+  // An RCSB download carries crystallographic B-factors, where the pLDDT
+  // palette would be actively misleading, so predicted models default to
+  // pLDDT colouring and experimental ones do not.
+  if (!_pv.mode[id]) _pv.mode[id] = _pv.meta[id].looksPredicted ? 'plddt' : 'entry';
+  _pvApply(id);
+  viewer.zoomTo();
+  viewer.render();
+  _prRefreshViewerBar(id);
+}
+
+function _pvInspect(viewer, struct) {
+  var atoms = [];
+  try { atoms = viewer.getModel().selectedAtoms({}); } catch (e) { atoms = []; }
+  var bs = [], chains = {};
+  atoms.forEach(function(a) {
+    if (typeof a.b === 'number') bs.push(a.b);
+    if (a.chain) chains[a.chain] = 1;
+  });
+  var max = bs.length ? Math.max.apply(null, bs) : 0;
+  var min = bs.length ? Math.min.apply(null, bs) : 0;
+  var mean = bs.length ? bs.reduce(function(x, y) { return x + y; }, 0) / bs.length : 0;
+  var fromRcsb = /rcsb/i.test(struct.source || '');
+  // pLDDT lives in 0-100 and is usually high; crystallographic B-factors
+  // routinely exceed 100. Neither test is conclusive, hence the legend note.
+  var looksPredicted = !fromRcsb && bs.length > 0 && max <= 100 && mean > 25;
+  return { atoms: atoms.length, chains: Object.keys(chains).sort(),
+           bMin: min, bMax: max, bMean: mean,
+           looksPredicted: looksPredicted, fromRcsb: fromRcsb };
+}
+
+function _pvStyleSpec(id) {
+  var p = _prById(id) || {};
+  var style = _pv.style[id] || 'cartoon';
+  var mode = _pv.mode[id] || 'entry';
+  var spec = {};
+  var colourOpts = {};
+
+  if (mode === 'entry') colourOpts = { color: _prColour(p) };
+  else if (mode === 'chain') colourOpts = { colorscheme: 'chainHetatm' };
+  else if (mode === 'spectrum') colourOpts = { color: 'spectrum' };
+  else if (mode === 'plddt') {
+    colourOpts = { colorfunc: function(atom) {
+      var b = atom.b;
+      for (var i = 0; i < _PLDDT_BANDS.length; i++) {
+        if (b >= _PLDDT_BANDS[i].min) return _PLDDT_BANDS[i].colour;
+      }
+      return _PLDDT_BANDS[_PLDDT_BANDS.length - 1].colour;
+    } };
+  } else if (mode === 'bfactor') {
+    var meta = _pv.meta[id] || { bMin: 0, bMax: 100 };
+    var lo = meta.bMin, hi = meta.bMax || 1;
+    colourOpts = { colorfunc: function(atom) {
+      var t = hi > lo ? (atom.b - lo) / (hi - lo) : 0;
+      // Low B (well ordered) blue -> high B (mobile) red.
+      var r = Math.round(255 * t), bl = Math.round(255 * (1 - t));
+      return 'rgb(' + r + ',80,' + bl + ')';
+    } };
+  }
+
+  if (style === 'cartoon') spec.cartoon = Object.assign({}, colourOpts);
+  else if (style === 'stick') spec.stick = Object.assign({ radius: 0.15 }, colourOpts);
+  else if (style === 'sphere') spec.sphere = Object.assign({ scale: 0.3 }, colourOpts);
+  else spec.line = Object.assign({}, colourOpts);
+  return spec;
+}
+
+function _pvApply(id) {
+  var viewer = _pv.viewers[id];
+  if (!viewer) return;
+  viewer.setStyle({}, _pvStyleSpec(id));
+  // Keep ligands and metals visible whatever the backbone style is — an
+  // Fe site vanishes entirely under a pure cartoon representation.
+  viewer.setStyle({ hetflag: true }, { sphere: { scale: 0.32, colorscheme: 'Jmol' } });
+  viewer.render();
+  _pvLegend(id);
+}
+
+function _pvLegend(id) {
+  var el = document.getElementById('pr-legend-' + id);
+  if (!el) return;
+  var mode = _pv.mode[id] || 'entry';
+  var meta = _pv.meta[id] || {};
+  var h = '';
+  if (mode === 'plddt') {
+    h += '<span class="pr-leg-title">pLDDT confidence</span>';
+    _PLDDT_BANDS.forEach(function(b) {
+      h += '<span class="pr-leg"><i style="background:' + b.colour + '"></i>' + b.label + '</span>';
+    });
+    if (meta.fromRcsb) {
+      h += '<span class="pr-leg-warn">This file came from RCSB. Its B-factor column holds crystallographic B-factors, not pLDDT, so this colouring means nothing here.</span>';
+    } else if (!meta.looksPredicted) {
+      h += '<span class="pr-leg-warn">These B-factors do not look like pLDDT (range ' +
+           Number(meta.bMin || 0).toFixed(1) + '\u2013' + Number(meta.bMax || 0).toFixed(1) +
+           '). Check the file\u2019s source before trusting this.</span>';
+    }
+  } else if (mode === 'bfactor') {
+    h += '<span class="pr-leg-title">B-factor</span>';
+    h += '<span class="pr-leg"><i style="background:rgb(0,80,255)"></i>low / ordered</span>';
+    h += '<span class="pr-leg"><i style="background:rgb(255,80,0)"></i>high / mobile</span>';
+    h += '<span class="pr-leg-note">range ' + Number(meta.bMin || 0).toFixed(1) + '\u2013' + Number(meta.bMax || 0).toFixed(1) + '</span>';
+  } else if (mode === 'chain') {
+    h += '<span class="pr-leg-title">Chains</span><span class="pr-leg-note">' +
+         esc((meta.chains || []).join(', ') || '\u2014') + '</span>';
+  }
+  if (meta.atoms) h += '<span class="pr-leg-note">' + meta.atoms + ' atoms</span>';
+  el.innerHTML = h;
+}
+
+// Toggle buttons live in HTML built before the model loaded, so after a
+// mount the active-state classes need syncing without a full grid rebuild
+// (a rebuild would destroy the canvas we just populated).
+function _prRefreshViewerBar(id) {
+  var card = document.querySelector('[data-card="' + id + '"]');
+  if (!card) return;
+  card.querySelectorAll('[data-act="vmode"]').forEach(function(b) {
+    b.classList.toggle('on', b.getAttribute('data-val') === (_pv.mode[id] || 'entry'));
+  });
+  card.querySelectorAll('[data-act="vstyle"]').forEach(function(b) {
+    b.classList.toggle('on', b.getAttribute('data-val') === (_pv.style[id] || 'cartoon'));
+  });
+}
+
+/* ── new / edit form ──────────────────────────────────────────────────── */
+function _prFormHTML() {
+  var editing = _pr.editingId && _pr.editingId !== 'new';
+  var p = editing ? (_prById(_pr.editingId) || {}) : {};
+  var h = '<div class="card pr-form">';
+  h += '<div class="pr-hdr">' + (editing ? 'EDIT PROTEIN' : 'NEW PROTEIN') + '</div>';
+  h += '<input id="pr-name" class="pr-input" placeholder="Name" value="' + esc(p.name || '') + '">';
+  h += '<input id="pr-desc" class="pr-input" placeholder="Description" value="' + esc(p.description || '') + '">';
+  h += '<input id="pr-proj" class="pr-input" placeholder="Project" list="global-projects" value="' + esc(p.project || '') + '">';
+  h += '<div class="pr-form-row">';
+  h += '<div><label class="pr-label">DNA kind</label><select id="pr-kind" class="pr-select">';
+  ['part', 'gblock', 'plasmid', 'kitpart'].forEach(function(k) {
+    h += '<option value="' + k + '"' + ((p.dna_kind || 'part') === k ? ' selected' : '') + '>' + k + '</option>';
+  });
+  h += '</select></div>';
+  h += '<div class="pr-grow"><label class="pr-label">Search DNA components</label>' +
+       '<input id="pr-dna-search" class="pr-input" placeholder="Type to search\u2026"></div>';
+  h += '<div><label class="pr-label">Coding start</label><input id="pr-cstart" class="pr-input pr-num" type="number" min="1" value="' + (p.coding_start || '') + '"></div>';
+  h += '<div><label class="pr-label">Coding end</label><input id="pr-cend" class="pr-input pr-num" type="number" min="1" value="' + (p.coding_end || '') + '"></div>';
+  h += '</div>';
+  h += '<div id="pr-dna-results"></div>';
+  h += '<div id="pr-dna-chosen" class="muted pr-chosen">' +
+       (p.dna_kind ? 'Linked: ' + esc(p.dna_kind) + ' #' + esc(String(p.dna_id)) : '') + '</div>';
+  h += '<div class="pr-form-actions">';
+  h += '<button class="btn primary" data-act="save-protein">' + (editing ? 'Save changes' : 'Add protein') + '</button>';
+  h += '<button class="btn" data-act="cancel-form">Cancel</button>';
+  h += '<span class="muted pr-hint">Leave coding start/end blank to use a CDS feature, or the first start codon.</span>';
+  h += '</div></div>';
+  return h;
+}
+
+function _prDnaSearch() {
+  var q = (document.getElementById('pr-dna-search') || {}).value || '';
+  var kind = (document.getElementById('pr-kind') || {}).value || '';
+  var el = document.getElementById('pr-dna-results');
+  if (!el) return;
+  api('GET', '/api/protein/dna-options?kind=' + encodeURIComponent(kind) + '&q=' + encodeURIComponent(q))
+    .then(function(d) {
+      var items = d.items || [];
+      if (!items.length) { el.innerHTML = '<div class="muted pr-hint">No matches.</div>'; return; }
+      var h = '<div class="pr-dna-list">';
+      items.slice(0, 12).forEach(function(it) {
+        h += '<button class="pr-dna-opt" data-act="pick-dna" data-kind="' + esc(it.kind) + '" data-id="' + it.id +
+             '" data-name="' + esc(it.name || '') + '">' + esc(it.name || ('#' + it.id)) +
+             '<span class="muted"> \u00b7 ' + esc(it.kind) + ' #' + it.id + '</span></button>';
+      });
+      el.innerHTML = h + '</div>';
+    })
+    .catch(function() { el.innerHTML = '<div class="muted pr-hint">Could not load DNA components.</div>'; });
+}
+
+async function _prSaveProtein() {
+  var name = (document.getElementById('pr-name') || {}).value || '';
+  if (!name.trim()) { toast('A name is required', true); return; }
+  var body = {
+    name: name.trim(),
+    description: ((document.getElementById('pr-desc') || {}).value || '').trim(),
+    project: ((document.getElementById('pr-proj') || {}).value || '').trim(),
+    coding_start: Number((document.getElementById('pr-cstart') || {}).value) || null,
+    coding_end: Number((document.getElementById('pr-cend') || {}).value) || null
+  };
+  var editing = _pr.editingId && _pr.editingId !== 'new';
+  if (_pr.dnaPick) { body.dna_kind = _pr.dnaPick.kind; body.dna_id = _pr.dnaPick.id; }
+  else if (editing) {
+    var cur = _prById(_pr.editingId) || {};
+    body.dna_kind = cur.dna_kind || null;
+    body.dna_id = cur.dna_id || null;
+  }
+  try {
+    if (editing) await api('PUT', '/api/protein/proteins/' + _pr.editingId, body);
+    else await api('POST', '/api/protein/proteins', body);
+    toast(editing ? 'Protein updated' : 'Protein added');
+    var wasEditing = editing ? Number(_pr.editingId) : null;
+    _pr.editingId = null;
+    _pr.dnaPick = null;
+    // A new or re-linked protein needs its cached stats computed before the
+    // card can show kDa / pI, so refresh rather than just reloading.
+    if (wasEditing) { try { await api('POST', '/api/protein/stats/refresh', { protein_id: wasEditing }); } catch (e) {} }
+    await _prReload();
+  } catch (e) { toast('Save failed: ' + (e.message || e), true); }
+}
+
+async function _prReload() {
+  await _prLoadAll();
+  await renderProtein(document.getElementById('content'));
+}
+
+/* ── Boltz jobs footer ────────────────────────────────────────────────── */
+function _prJobsSectionHTML() {
+  var h = '<div class="card pr-jobs">';
+  h += '<div class="pr-hdr">BOLTZ JOBS</div>';
+  h += '<div class="muted pr-hint" style="margin-bottom:.6rem">' +
+    (_pr.runner && _pr.runner.configured
+      ? 'Runner configured \u2014 new jobs dispatch to the 3090 automatically.'
+      : 'No runner configured, so jobs queue locally as <em>pending</em>. Download the YAML to run one by hand.') +
+    '</div>';
+  if (!_pr.boltzJobs.length) return h + '<div class="muted">No jobs yet.</div></div>';
+  h += '<div class="pr-table-wrap"><table class="dna-table"><thead><tr><th>Job</th><th>Run type</th><th>Status</th><th>Created</th><th></th></tr></thead><tbody>';
+  _pr.boltzJobs.slice(0, 25).forEach(function(j) {
+    var params = {};
+    try { params = JSON.parse(j.parameters || '{}'); } catch (e) { params = {}; }
+    var copies = Number(params.copies || 1);
+    var kind = params.intent === 'aggregation' ? 'self-dock \u00d72'
+             : copies > 1 ? copies + '\u00d7 homo-oligomer' : 'monomer';
+    h += '<tr><td class="dna-cell-name">' + esc(j.name || ('job ' + j.id)) + '</td>';
+    h += '<td>' + kind + '</td>';
+    h += '<td><span class="pr-chip ' + (j.status === 'done' ? 'ok' : (j.status === 'error' ? 'warn' : '')) + '">' + esc(j.status || '') + '</span></td>';
+    h += '<td class="muted">' + esc((j.created || '').slice(0, 16).replace('T', ' ')) + '</td>';
+    h += '<td><a class="pr-link" href="/api/boltz/jobs/' + j.id + '/yaml" target="_blank">YAML</a>';
+    h += '<button class="pr-btn" data-act="job-results" data-id="' + j.id + '">Results</button> ';
+    h += '<span class="dna-del" data-act="job-delete" data-id="' + j.id + '">\u00d7</span></td></tr>';
+    h += '<tr class="pr-job-detail" id="pr-job-' + j.id + '"><td colspan="5"></td></tr>';
+  });
+  return h + '</tbody></table></div></div>';
+}
+
+async function _prJobResults(id) {
+  var row = document.getElementById('pr-job-' + id);
+  if (!row) return;
+  var cell = row.querySelector('td');
+  if (row.classList.contains('open')) { row.classList.remove('open'); cell.innerHTML = ''; return; }
+  row.classList.add('open');
+  cell.innerHTML = '<span class="muted pr-hint">Loading\u2026</span>';
+  try {
+    var d = await api('GET', '/api/boltz/jobs/' + id + '/results');
+    var files = d.files || d.items || [];
+    if (!files.length) { cell.innerHTML = '<span class="muted pr-hint">No result files yet.</span>'; return; }
+    var h = '<div class="pr-files">';
+    files.forEach(function(f) {
+      var rel = (typeof f === 'string') ? f : (f.path || f.name || '');
+      if (!rel) return;
+      h += '<a class="pr-link" href="/api/boltz/jobs/' + id + '/results/' + encodeURI(rel) + '" target="_blank">' + esc(rel) + '</a>';
+    });
+    cell.innerHTML = h + '</div>';
+  } catch (e) {
+    cell.innerHTML = '<span class="muted pr-hint">Could not load results: ' + esc(e.message || '') + '</span>';
+  }
+}
+
+/* ── floating panels ──────────────────────────────────────────────────── */
+function _prPanelState(kind) {
+  if (!_prPanels[kind]) {
+    var n = Object.keys(_prPanels).length;
+    _prPanels[kind] = { x: Math.max(8, window.innerWidth - 400), y: 110 + n * 34, open: false };
+  }
+  return _prPanels[kind];
+}
+
+function _prOpenPanel(kind, id) {
+  _pr.activeId = Number(id);
+  if (kind === 'boltz') _prBoltzCds = null;   // rebind to the saved row
+  _prPanelState(kind).open = true;
+  if (kind === 'structures') _prPdbHits = null;
+  _prRenderPanels();
+}
+
+function _prClosePanel(kind) {
+  if (kind === 'boltz') _prBoltzCds = null;
+  _prPanelState(kind).open = false;
+  _prRenderPanels();
+}
+
+function _prRenderPanels() {
+  var host = document.getElementById('pr-panel-host');
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'pr-panel-host';
+    document.body.appendChild(host);
+    host.addEventListener('click', _prPanelClick);
+  }
+  var p = _prById(_pr.activeId);
+  var cdsT = _prBoltzCds ? _prCdsTarget(_prBoltzCds) : null;
+  var h = '';
+  ['boltz', 'analyze', 'structures'].forEach(function(kind) {
+    var st = _prPanelState(kind);
+    if (!st.open) return;
+    // Analyze and Structures need a saved row; Boltz can run off a scan hit.
+    var t = (kind === 'boltz' && cdsT) ? cdsT : (p ? _prProteinTarget(p) : null);
+    if (!t) return;
+    h += '<div class="pr-panel" data-panel="' + kind + '" style="left:' + st.x + 'px;top:' + st.y + 'px">';
+    h += '<div class="pr-panel-bar" data-drag="' + kind + '">';
+    h += '<span class="pr-panel-title"><i style="background:' + t.colour + '"></i>' +
+         kind.charAt(0).toUpperCase() + kind.slice(1) + ' \u00b7 ' + esc(t.name || '') + '</span>';
+    h += '<button class="pr-x" data-act="close-panel" data-kind="' + kind + '">\u00d7</button>';
+    h += '</div><div class="pr-panel-body">';
+    if (kind === 'boltz') h += _prBoltzPanel(t);
+    if (kind === 'analyze') h += _prAnalyzePanel(p);
+    if (kind === 'structures') h += _prStructuresPanel(p);
+    h += '</div></div>';
+  });
+  host.innerHTML = h;
+  _prBindDrag(host);
+}
+
+function _prCdsTarget(it) {
+  var src = it.source || {};
+  return {
+    isCds: true,
+    name: it.cds_name || (src.name + ' ORF'),
+    seq_len: it.aa_len,
+    kda: it.kda,
+    protein_seq: it.protein,
+    colour: '#7a5b6e',
+    // Carried into the job so a result can be traced back to where it came
+    // from, since there is no protein row to point at.
+    ref: src.kind + ' #' + src.id + ' ' + (src.name || '') +
+         ' \u00b7 ' + (it.cds_name || 'ORF') + ' ' + it.start + '-' + it.end +
+         ' (' + (it.strand === -1 ? '-' : '+') + ')'
+  };
+}
+
+function _prProteinTarget(p) {
+  return { isCds: false, id: p.id, name: p.name, seq_len: p.seq_len,
+           kda: p.kda, protein_seq: p.protein_seq, colour: _prColour(p) };
+}
+
+function _prBoltzPanel(p) {
+  if (!p.seq_len) {
+    return '<div class="pr-warn">No translated sequence for this protein, so there is nothing to submit. ' +
+           'Link a DNA component, or set coding start/end, then hit Recompute in the Analyze panel.</div>';
+  }
+  var h = '';
+  if (p.isCds) {
+    h += '<div class="pr-panel-note" style="margin-top:0">Submitting straight from the CDS scan \u2014 ' +
+         'nothing is saved to the library. <strong>' + esc(p.ref || '') + '</strong></div>';
+  }
+  // Boltz accepts the standard 20 residues only. Our translator writes X for
+  // an ambiguous codon, so flag it here rather than letting the submit fail.
+  var bad = (p.protein_seq || '').replace(/[ACDEFGHIKLMNPQRSTVWY]/g, '');
+  if (bad) {
+    return h + '<div class="pr-warn">This sequence contains ' +
+           esc(Array.from(new Set(bad.split(''))).join(', ')) +
+           ', which Boltz will not accept. That usually means an ambiguous base (N) in the DNA. ' +
+           'Fix the underlying sequence first.</div>';
+  }
+  h += '<div class="pr-panel-note">' + p.seq_len + ' residues' +
+       (p.kda ? ' \u00b7 ' + Number(p.kda).toFixed(1) + ' kDa' : '') + '</div>';
+
+  h += '<div class="pr-sec">Structure prediction</div>';
+  h += '<button class="pr-big" data-act="boltz-submit" data-copies="1" data-intent="monomer">Predict monomer</button>';
+
+  h += '<div class="pr-sec">Self-association test</div>';
+  h += '<div class="pr-panel-note">Submits the chain twice and lets Boltz dock it against itself. ' +
+       'Read the <strong>interchain ipTM</strong> in the result\u2019s confidence JSON: a high value means the model ' +
+       'is confident about a self-interface, which flags self-association risk. ' +
+       'This is <em>not</em> an aggregation prediction \u2014 Boltz has no aggregation output, and a confident ' +
+       'dimer interface is just as likely to be a real functional dimer.</div>';
+  h += '<button class="pr-big warn" data-act="boltz-submit" data-copies="2" data-intent="aggregation">Run self-dock (\u00d72)</button>';
+
+  h += '<div class="pr-sec">Multimerisation</div>';
+  h += '<div class="pr-row">';
+  [['2', 'Dimer'], ['3', 'Trimer'], ['4', 'Tetramer']].forEach(function(o) {
+    h += '<button class="pr-btn" data-act="boltz-submit" data-copies="' + o[0] + '" data-intent="multimer">' + o[1] + '</button>';
+  });
+  h += '</div>';
+  h += '<div class="pr-row" style="margin-top:.4rem">';
+  h += '<input id="pr-copies" class="pr-input pr-num" type="number" min="2" max="8" value="5">';
+  h += '<button class="pr-btn" data-act="boltz-submit-custom" data-intent="multimer">Submit custom N</button>';
+  h += '</div>';
+  h += '<div class="pr-panel-note">Capped at 8 chains. Cost scales with total residue count, not chain count \u2014 ' +
+       'a tetramer of a ' + p.seq_len + '-mer is a ' + (p.seq_len * 4) + '-residue complex.</div>';
+
+  h += '<div class="pr-sec">Parameters</div>';
+  h += '<div class="pr-row">';
+  h += '<label class="pr-mini">Recycles<input id="pr-recycle" class="pr-input pr-num" type="number" min="0" max="10" value="3"></label>';
+  h += '<label class="pr-mini">Samples<input id="pr-samples" class="pr-input pr-num" type="number" min="1" max="20" value="1"></label>';
+  h += '<label class="pr-mini">Seed<input id="pr-seed" class="pr-input pr-num" type="number" min="0" value="42"></label>';
+  h += '</div>';
+  h += '<label class="pr-check"><input type="checkbox" id="pr-msa" checked> Use MSA (uncheck for single-sequence mode)</label>';
+  return h;
+}
+
+function _prAnalyzePanel(p) {
+  var h = '';
+  h += '<div class="pr-kv"><span>Mass</span><strong>' + (p.kda ? Number(p.kda).toFixed(3) + ' kDa' : '\u2014') + '</strong></div>';
+  h += '<div class="pr-kv"><span>Isoelectric point</span><strong>' + (p.pi ? Number(p.pi).toFixed(2) : '\u2014') + '</strong></div>';
+  h += '<div class="pr-kv"><span>Length</span><strong>' + (p.seq_len || '\u2014') + ' aa</strong></div>';
+  h += '<div class="pr-kv"><span>GRAVY</span><strong>' + ((p.gravy === null || p.gravy === undefined) ? '\u2014' : Number(p.gravy).toFixed(3)) + '</strong></div>';
+  var inst = (p.instability === null || p.instability === undefined) ? null : Number(p.instability);
+  h += '<div class="pr-kv"><span>Instability index</span><strong>' +
+       (inst === null ? '\u2014' : inst.toFixed(2) + (inst > 40 ? ' unstable' : ' stable')) + '</strong></div>';
+  h += '<div class="pr-kv"><span>Aromaticity</span><strong>' + ((p.aromaticity === null || p.aromaticity === undefined) ? '\u2014' : Number(p.aromaticity).toFixed(1) + ' %') + '</strong></div>';
+  h += '<div class="pr-kv"><span>\u03b5 at 280 nm</span><strong>' + (p.ext_coeff || '\u2014') + '</strong></div>';
+  h += '<div class="pr-kv"><span>Charged residues</span><strong>+' + (p.charge_pos || 0) + ' / \u2212' + (p.charge_neg || 0) + '</strong></div>';
+  if (p.ext_coeff && p.kda) {
+    var a280 = Number(p.ext_coeff) / (Number(p.kda) * 1000);
+    h += '<div class="pr-kv"><span>A280 of 1 mg/mL</span><strong>' + a280.toFixed(3) + '</strong></div>';
+  }
+  if (p.stats_note) h += '<div class="pr-warn">' + esc(p.stats_note) + '</div>';
+
+  h += '<div class="pr-sec">Sequence</div>';
+  h += '<textarea class="pr-seq" readonly rows="4">' + esc(p.protein_seq || '') + '</textarea>';
+  h += '<div class="pr-row" style="margin-top:.4rem">';
+  h += '<button class="pr-btn" data-act="copy-seq" data-id="' + p.id + '">Copy</button>';
+  h += '<button class="pr-btn" data-act="refresh-one" data-id="' + p.id + '">Recompute</button>';
+  h += '</div>';
+  h += '<div class="pr-panel-note">Stats are cached on the row. If you edit the linked DNA, hit Recompute \u2014 ' +
+       'the library deliberately does not re-translate every .gb file on each page load.</div>';
+  return h;
+}
+
+function _prStructuresPanel(p) {
+  var structs = _prStructuresFor(p.id);
+  var h = '<div class="pr-sec">Files</div>';
+  if (!structs.length) h += '<div class="muted pr-hint">None yet.</div>';
+  structs.forEach(function(s) {
+    h += '<div class="pr-file">';
+    h += '<div><strong>' + esc(s.name || s.filename) + '</strong><div class="muted pr-hint">' +
+         esc(s.file_kind) + ' \u00b7 ' + Math.round((s.size || 0) / 1024) + ' kB' +
+         (s.source ? ' \u00b7 ' + esc(s.source) : '') + '</div></div>';
+    h += '<div><button class="pr-btn" data-act="view-structure" data-id="' + p.id + '" data-sid="' + s.id + '">View</button> ';
+    h += '<span class="dna-del" data-act="del-structure" data-sid="' + s.id + '">\u00d7</span></div>';
+    h += '</div>';
+  });
+
+  h += '<div class="pr-sec">Upload</div>';
+  h += '<input id="pr-struct-file" type="file" accept=".pdb,.cif,.mmcif,.fasta,.fa">';
+  h += '<div class="pr-row" style="margin-top:.4rem">';
+  h += '<input id="pr-struct-source" class="pr-input" placeholder="Source, e.g. Boltz job 12" style="flex:1;min-width:9rem">';
+  h += '<button class="pr-btn" data-act="upload-structure" data-id="' + p.id + '">Upload</button>';
+  h += '</div>';
+
+  h += '<div class="pr-sec">Pull from RCSB PDB</div>';
+  h += '<div class="pr-row">';
+  h += '<input id="pr-pdb-id" class="pr-input" placeholder="e.g. 1TFD" maxlength="4" style="width:7rem">';
+  h += '<button class="pr-btn" data-act="pdb-fetch" data-id="' + p.id + '">Fetch</button>';
+  h += '<button class="pr-btn" data-act="pdb-suggest" data-id="' + p.id + '">Suggest by sequence</button>';
+  h += '</div>';
+  h += '<div id="pr-pdb-hits">' + _prPdbHitsHTML(p) + '</div>';
+  return h;
+}
+
+function _prPdbHitsHTML(p) {
+  if (_prPdbHits === null) return '';
+  if (_prPdbHits === 'loading') return '<div class="muted pr-hint">Searching RCSB\u2026</div>';
+  if (!_prPdbHits.length) return '<div class="muted pr-hint">No hits above the identity cutoff.</div>';
+  var h = '<div class="pr-hits">';
+  _prPdbHits.forEach(function(hit) {
+    var pct = hit.identity_percent, cov = hit.coverage_percent;
+    var cls = (pct === null || pct === undefined) ? '' : (pct >= 90 ? 'ok' : (pct >= 50 ? '' : 'warn'));
+    // A high identity over a short alignment is a motif match, not this
+    // protein, so coverage is shown with equal weight.
+    var covCls = (cov === null || cov === undefined) ? '' : (cov >= 80 ? 'ok' : 'warn');
+    h += '<div class="pr-hit">';
+    h += '<div><strong>' + esc(hit.pdb_id) + '</strong> ';
+    h += '<span class="pr-chip ' + cls + '">' + ((pct === null || pct === undefined) ? '?' : pct + '%') + ' id</span> ';
+    h += '<span class="pr-chip ' + covCls + '">' + ((cov === null || cov === undefined) ? '?' : cov + '%') + ' cov</span>';
+    h += '<div class="muted pr-hint">' + esc(hit.title || '') + '</div></div>';
+    h += '<button class="pr-btn" data-act="pdb-fetch" data-id="' + p.id + '" data-pdb="' + esc(hit.pdb_id) + '">Add</button>';
+    h += '</div>';
+  });
+  h += '</div><div class="pr-panel-note">Judge both numbers. High identity over low coverage is a shared motif, ' +
+       'not this protein\u2019s structure; ' + (_prPdbTotal ? _prPdbTotal + ' entries matched, showing the top ' + _prPdbHits.length + '.' : '');
+  h += '</div>';
+  return h;
+}
+
+/* ── panel drag ───────────────────────────────────────────────────────── */
+function _prBindDrag(host) {
+  host.querySelectorAll('[data-drag]').forEach(function(bar) {
+    bar.addEventListener('mousedown', function(ev) {
+      if (ev.target.closest('[data-act]')) return;
+      var kind = bar.getAttribute('data-drag');
+      var st = _prPanelState(kind);
+      var panel = bar.parentElement;
+      var ox = ev.clientX - st.x, oy = ev.clientY - st.y;
+      function move(e) {
+        st.x = Math.max(4, Math.min(window.innerWidth - 120, e.clientX - ox));
+        st.y = Math.max(4, Math.min(window.innerHeight - 60, e.clientY - oy));
+        panel.style.left = st.x + 'px';
+        panel.style.top = st.y + 'px';
+      }
+      function up() {
+        document.removeEventListener('mousemove', move);
+        document.removeEventListener('mouseup', up);
+      }
+      document.addEventListener('mousemove', move);
+      document.addEventListener('mouseup', up);
+      ev.preventDefault();
+    });
+  });
+}
+
+/* ── actions ──────────────────────────────────────────────────────────── */
+async function _prBoltzSubmit(copies, intent) {
+  var cds = _prBoltzCds;
+  var p = cds ? null : _prById(_pr.activeId);
+  if (!cds && !p) return;
+  copies = Math.max(1, Math.min(8, Number(copies) || 1));
+  var params = {
+    copies: copies,
+    intent: intent,
+    recycle: Number((document.getElementById('pr-recycle') || {}).value) || 3,
+    diffusion_samples: Number((document.getElementById('pr-samples') || {}).value) || 1,
+    seed: Number((document.getElementById('pr-seed') || {}).value) || 42,
+    use_msa: !!(document.getElementById('pr-msa') || {}).checked
+  };
+  var suffix = intent === 'aggregation' ? ' \u2014 self-dock x2'
+             : copies > 1 ? ' \u2014 ' + copies + 'x homo-oligomer' : ' \u2014 monomer';
+  var body = { source: 'protein', parameters: params };
+  if (cds) {
+    // No saved row to point at, so the sequence goes over directly and the
+    // provenance is written into source_ref.
+    var t = _prCdsTarget(cds);
+    body.protein_sequence = t.protein_seq;
+    body.name = (t.name || 'CDS') + suffix;
+    body.source_ref = t.ref;
+  } else {
+    body.protein_id = p.id;
+    body.name = (p.name || 'protein') + suffix;
+  }
+  try {
+    var job = await api('POST', '/api/boltz/submit', body);
+    toast(job.dispatched ? 'Submitted and dispatched to the 3090' : 'Queued locally (no runner configured)');
+    // Refresh the jobs table without dropping the scan results.
+    try { _pr.boltzJobs = (await api('GET', '/api/boltz/jobs')).items || []; } catch (e2) {}
+    if (!cds) await _prReload();
+  } catch (e) {
+    toast('Submit failed: ' + (e.message || e), true);
+  }
+}
+
+async function _prUploadStructure(id) {
+  var input = document.getElementById('pr-struct-file');
+  if (!input || !input.files || !input.files[0]) { toast('Choose a file first', true); return; }
+  var fd = new FormData();
+  fd.append('file', input.files[0]);
+  fd.append('name', input.files[0].name);
+  fd.append('source', (document.getElementById('pr-struct-source') || {}).value || '');
+  try {
+    // Multipart upload, so raw fetch rather than api() — the same exception
+    // the cloning importer makes for file uploads.
+    var resp = await fetch('/api/protein/proteins/' + id + '/structures', { method: 'POST', body: fd });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    toast('Structure uploaded');
+    _pr.structures = (await api('GET', '/api/protein/structures')).items || [];
+    _prRenderPanels();
+    _prRefreshGrid();
+  } catch (e) { toast('Upload failed: ' + (e.message || e), true); }
+}
+
+async function _prPdbSuggest(id) {
+  _prPdbHits = 'loading';
+  _prRenderPanels();
+  try {
+    var d = await api('GET', '/api/protein/proteins/' + id + '/pdb-suggest');
+    _prPdbHits = d.items || [];
+    _prPdbTotal = d.total_hits || null;
+    if (d.note) toast(d.note);
+  } catch (e) {
+    _prPdbHits = [];
+    toast('RCSB search failed: ' + (e.message || e), true);
+  }
+  _prRenderPanels();
+}
+
+async function _prPdbFetch(id, pdbId) {
+  if (!pdbId) pdbId = ((document.getElementById('pr-pdb-id') || {}).value || '').trim();
+  if (!pdbId) { toast('Enter a PDB id, or use Suggest', true); return; }
+  try {
+    await api('POST', '/api/protein/proteins/' + id + '/pdb-fetch', { pdb_id: pdbId });
+    toast('Pulled ' + pdbId.toUpperCase() + ' from RCSB');
+    _pr.structures = (await api('GET', '/api/protein/structures')).items || [];
+    _prRenderPanels();
+    _prRefreshGrid();
+  } catch (e) { toast('Fetch failed: ' + (e.message || e), true); }
+}
+
+async function _prRefreshStats(id) {
+  try {
+    var d = await api('POST', '/api/protein/stats/refresh', id ? { protein_id: Number(id) } : {});
+    toast('Recomputed ' + d.updated + ' protein' + (d.updated === 1 ? '' : 's'));
+    await _prReload();
+  } catch (e) { toast('Refresh failed: ' + (e.message || e), true); }
+}
+
+async function _prDeleteProtein(id) {
+  var p = _prById(id);
+  if (!confirm('Delete "' + (p ? p.name : id) + '"?')) return;
+  try {
+    await api('DELETE', '/api/protein/proteins/' + id);
+    if (Number(_pr.expandedId) === Number(id)) _pr.expandedId = null;
+    toast('Deleted');
+    await _prReload();
+  } catch (e) { toast('Delete failed: ' + (e.message || e), true); }
+}
+
+/* ── delegation ───────────────────────────────────────────────────────── */
+function _prBindRoot() {
+  var root = document.getElementById('pr-root');
+  if (!root) return;
+  root.addEventListener('click', _prRootClick);
+  root.addEventListener('change', function(ev) {
+    var t = ev.target;
+    if (t.id === 'pr-cols') {
+      _prCols = Math.max(1, Math.min(10, parseInt(t.value, 10) || 6));
+      try { localStorage.setItem('pr-cols', String(_prCols)); } catch (e) {}
+      var page = document.getElementById('pr-root');
+      var grid = document.getElementById('pr-grid');
+      if (page) page.style.setProperty('--pr-cols', _prCols);
+      if (grid) grid.classList.toggle('dense', _prCols >= 5);
+    }
+    else if (t.id === 'pr-project') { _pr.project = t.value; _prRefreshGrid(); }
+    else if (t.id === 'pr-sort') { _pr.sort = t.value; _prRefreshGrid(); }
+    else if (t.id === 'pr-kind') _prDnaSearch();
+    else if (t.getAttribute('data-act') === 'pick-structure') {
+      var pid = t.getAttribute('data-id');
+      _pv.structureFor[pid] = t.value;
+      delete _pv.mode[pid];          // let the new file pick its own default
+      _prMountViewer(pid);
+    }
+  });
+  var searchBox = document.getElementById('pr-search');
+  if (searchBox) {
+    searchBox.addEventListener('input', function() {
+      _pr.search = searchBox.value;
+      // Debounced: a remount per keystroke would rebuild the 3D viewer
+      // each time an expanded card survives the filter.
+      if (_prSearchTimer) clearTimeout(_prSearchTimer);
+      _prSearchTimer = setTimeout(_prRefreshGrid, 220);
+    });
+  }
+  var dnaBox = document.getElementById('pr-dna-search');
+  if (dnaBox) dnaBox.addEventListener('input', _prDnaSearch);
+}
+
+// Re-render only the grid, so typing in the search box doesn't rebuild the
+// toolbar and steal focus from the input mid-keystroke.
+function _prRefreshGrid() {
+  _prApplyFilters();
+  var grid = document.getElementById('pr-grid');
+  if (grid) grid.innerHTML = _prGridHTML();
+  var count = document.querySelector('.pr-count');
+  if (count) count.textContent = _pr.filtered.length + ' of ' + _pr.proteins.length;
+  if (_pr.expandedId) _prMountViewer(_pr.expandedId);
+}
+
+function _prRootClick(ev) {
+  var btn = ev.target.closest('[data-act]');
+  if (!btn) return;
+  var act = btn.getAttribute('data-act');
+  var id = btn.getAttribute('data-id');
+  var content = document.getElementById('content');
+
+  if (act === 'mode') {
+    _prMode = btn.getAttribute('data-val');
+    renderProtein(content);
+  }
+  else if (act === 'scan-src') {
+    var k = btn.getAttribute('data-val');
+    var at = _prCds.opts.sources.indexOf(k);
+    if (at >= 0) _prCds.opts.sources.splice(at, 1); else _prCds.opts.sources.push(k);
+    renderProtein(content);
+  }
+  else if (act === 'scan-tgt') {
+    var tk = btn.getAttribute('data-val');
+    var ti = _prCds.opts.targets.indexOf(tk);
+    if (ti >= 0) _prCds.opts.targets.splice(ti, 1); else _prCds.opts.targets.push(tk);
+    renderProtein(content);
+  }
+  else if (act === 'run-scan') _prRunCdsScan();
+  else if (act === 'cds-boltz') {
+    _prBoltzCds = _prCdsFind(btn.getAttribute('data-key'));
+    _prPanelState('boltz').open = true;
+    _prRenderPanels();
+  }
+  else if (act === 'cds-make') _prCreateFromCds(btn.getAttribute('data-key'));
+  else if (act === 'cds-copy') {
+    var cit = _prCdsFind(btn.getAttribute('data-key'));
+    if (cit && navigator.clipboard) navigator.clipboard.writeText(cit.protein).then(function() { toast('Sequence copied'); });
+  }
+  else if (act === 'new-protein') { _pr.editingId = 'new'; _pr.dnaPick = null; renderProtein(content); }
+  else if (act === 'edit') { _pr.editingId = Number(id); _pr.dnaPick = null; renderProtein(content); }
+  else if (act === 'cancel-form') { _pr.editingId = null; _pr.dnaPick = null; renderProtein(content); }
+  else if (act === 'save-protein') _prSaveProtein();
+  else if (act === 'delete') _prDeleteProtein(id);
+  else if (act === 'refresh-stats') _prRefreshStats(null);
+  else if (act === 'pick-dna') {
+    _pr.dnaPick = { kind: btn.getAttribute('data-kind'), id: Number(btn.getAttribute('data-id')) };
+    var chosen = document.getElementById('pr-dna-chosen');
+    if (chosen) chosen.textContent = 'Linked: ' + _pr.dnaPick.kind + ' #' + _pr.dnaPick.id +
+                                     ' \u2014 ' + (btn.getAttribute('data-name') || '');
+    var res = document.getElementById('pr-dna-results');
+    if (res) res.innerHTML = '';
+  }
+  else if (act === 'expand') {
+    _pr.expandedId = (Number(_pr.expandedId) === Number(id)) ? null : Number(id);
+    _pr.activeId = Number(id);
+    _prRefreshGrid();
+  }
+  else if (act === 'panel-boltz') _prOpenPanel('boltz', id);
+  else if (act === 'panel-analyze') _prOpenPanel('analyze', id);
+  else if (act === 'panel-structures') _prOpenPanel('structures', id);
+  else if (act === 'vstyle') { _pv.style[id] = btn.getAttribute('data-val'); _pvApply(id); _prRefreshViewerBar(id); }
+  else if (act === 'vmode') { _pv.mode[id] = btn.getAttribute('data-val'); _pvApply(id); _prRefreshViewerBar(id); }
+  else if (act === 'vreset') { var v = _pv.viewers[id]; if (v) { v.zoomTo(); v.render(); } }
+  else if (act === 'job-results') _prJobResults(id);
+  else if (act === 'job-delete') {
+    api('DELETE', '/api/boltz/jobs/' + id)
+      .then(function() { toast('Job deleted'); return _prReload(); })
+      .catch(function(e) { toast('Delete failed: ' + (e.message || e), true); });
+  }
+}
+
+function _prPanelClick(ev) {
+  var btn = ev.target.closest('[data-act]');
+  if (!btn) return;
+  var act = btn.getAttribute('data-act');
+  var id = btn.getAttribute('data-id');
+
+  if (act === 'close-panel') _prClosePanel(btn.getAttribute('data-kind'));
+  else if (act === 'boltz-submit') _prBoltzSubmit(btn.getAttribute('data-copies'), btn.getAttribute('data-intent'));
+  else if (act === 'boltz-submit-custom') {
+    var n = Number((document.getElementById('pr-copies') || {}).value) || 2;
+    _prBoltzSubmit(n, 'multimer');
+  }
+  else if (act === 'upload-structure') _prUploadStructure(id);
+  else if (act === 'pdb-suggest') _prPdbSuggest(id);
+  else if (act === 'pdb-fetch') _prPdbFetch(id, btn.getAttribute('data-pdb'));
+  else if (act === 'refresh-one') _prRefreshStats(id);
+  else if (act === 'copy-seq') {
+    var p = _prById(id);
+    if (p && p.protein_seq && navigator.clipboard) {
+      navigator.clipboard.writeText(p.protein_seq).then(function() { toast('Sequence copied'); });
+    }
+  }
+  else if (act === 'view-structure') {
+    var pid = id;
+    _pv.structureFor[pid] = btn.getAttribute('data-sid');
+    delete _pv.mode[pid];
+    _pr.expandedId = Number(pid);
+    _prRefreshGrid();
+  }
+  else if (act === 'del-structure') {
+    var sid = btn.getAttribute('data-sid');
+    delete _pv.text[sid];
+    api('DELETE', '/api/protein/structures/' + sid).then(async function() {
+      toast('Structure deleted');
+      _pr.structures = (await api('GET', '/api/protein/structures')).items || [];
+      _prRenderPanels();
+      _prRefreshGrid();
+    }).catch(function(e) { toast('Delete failed: ' + (e.message || e), true); });
+  }
+}
+
+
+/* ── CDS scan ─────────────────────────────────────────────────────────────
+   Scans DNA records for coding sequences and matches them against the rest
+   of the library at the amino acid level. Matching on protein rather than
+   nucleotides is what makes a codon-optimised copy land as an exact hit. */
+
+var _PR_RELATIONS = {
+  identical:       { label: 'Identical',        cls: 'ok',   note: 'Same protein and same DNA.' },
+  codon_optimised: { label: 'Codon-optimised',  cls: 'ok',   note: 'Same protein, different codons.' },
+  alanine_scan:    { label: 'Alanine scan',     cls: 'ala',  note: 'Every difference is a substitution to alanine.' },
+  alanine_revert:  { label: 'Ala reverted',     cls: 'ala',  note: 'Every difference is a substitution away from alanine.' },
+  point_mutant:    { label: 'Point mutant',     cls: 'mut',  note: 'A handful of substitutions, same length.' },
+  truncation:      { label: 'Truncation',       cls: '',     note: 'A clean prefix or suffix of this CDS.' },
+  extension:       { label: 'Extension',        cls: '',     note: 'This CDS is a clean prefix or suffix of it.' },
+  fragment:        { label: 'Fragment',         cls: '',     note: 'Sits wholly inside this CDS.' }
+};
+
+var _PR_SCAN_KINDS = [['plasmid', 'Plasmids'], ['kitpart', 'Kit parts'],
+                      ['gblock', 'gBlocks'], ['part', 'Parts']];
+
+function _prCdsViewHTML() {
+  var o = _prCds.opts;
+  var h = '<div class="card pr-scanbox">';
+  h += '<div class="pr-hdr">SCAN FOR CODING SEQUENCES</div>';
+  h += '<div class="pr-panel-note" style="margin-top:0">Reads each source record two ways \u2014 the CDS features annotated in its .gb file, and a de novo ATG\u2192stop scan in all six frames \u2014 then matches every result against the coding sequences in the rest of the DNA manager. Matching is on the <strong>protein</strong>, so a codon-optimised copy is an exact hit. Identical proteins are collapsed into one row, however many records they sit in.</div>';
+
+  h += '<div class="pr-scan-row"><span class="pr-scan-lbl">Scan</span>';
+  _PR_SCAN_KINDS.forEach(function(k) {
+    var on = o.sources.indexOf(k[0]) >= 0;
+    h += '<button class="pr-tog' + (on ? ' on' : '') + '" data-act="scan-src" data-val="' + k[0] + '">' + k[1] + '</button>';
+  });
+  h += '</div>';
+
+  h += '<div class="pr-scan-row"><span class="pr-scan-lbl">Match against</span>';
+  _PR_SCAN_KINDS.forEach(function(k) {
+    var on = o.targets.indexOf(k[0]) >= 0;
+    h += '<button class="pr-tog' + (on ? ' on' : '') + '" data-act="scan-tgt" data-val="' + k[0] + '">' + k[1] + '</button>';
+  });
+  h += '<span class="muted pr-hint">kit parts are shared backbone, so they match weakly against almost anything</span>';
+  h += '</div>';
+
+  h += '<div class="pr-scan-row">';
+  h += '<label class="pr-mini">Min length (aa)<input id="pr-scan-minaa" class="pr-input pr-num" type="number" min="10" max="5000" value="' + o.min_aa + '"></label>';
+  h += '<label class="pr-mini">Min identity %<input id="pr-scan-ident" class="pr-input pr-num" type="number" min="0" max="100" value="' + o.min_identity + '"></label>';
+  h += '<label class="pr-check"><input type="checkbox" id="pr-scan-unann"' + (o.include_unannotated ? ' checked' : '') + '> Include unannotated ORFs</label>';
+  h += '<label class="pr-check"><input type="checkbox" id="pr-scan-onlym"' + (o.only_with_matches ? ' checked' : '') + '> Only show CDSs with matches</label>';
+  h += '<label class="pr-check"><input type="checkbox" id="pr-scan-overlap"' + (o.suppress_overlapping ? ' checked' : '') + '> Drop ORFs overlapping an annotated CDS</label>';
+  h += '<span class="pr-spacer"></span>';
+  h += '</div><div class="pr-scan-row">';
+  h += '<label class="pr-check"><input type="checkbox" id="pr-scan-common"' + (o.hide_common ? ' checked' : '') + '> Hide backbone parts present in</label>';
+  h += '<input id="pr-scan-thresh" class="pr-input pr-num" type="number" min="2" max="99" value="' + o.common_threshold + '" style="width:4rem">';
+  h += '<span class="muted pr-hint">or more records</span>';
+  h += '<label class="pr-check"><input type="checkbox" id="pr-scan-std"' + (o.hide_standard_parts ? ' checked' : '') + '> Hide recognised standard parts</label>';
+  h += '<span class="pr-spacer"></span>';
+  h += '<button class="btn primary" data-act="run-scan"' + (_prCds.running ? ' disabled' : '') + '>' + (_prCds.running ? 'Scanning\u2026' : 'Run scan') + '</button>';
+  h += '</div>';
+  h += '</div>';
+
+  if (_prCds.error) h += '<div class="card pr-scanbox"><div class="pr-warn">' + esc(_prCds.error) + '</div></div>';
+  if (_prCds.running) h += '<div class="pr-empty">Scanning \u2014 this reads every record and translates six frames, so it can take a moment on a big library.</div>';
+  else if (_prCds.result) h += _prCdsResultsHTML(_prCds.result);
+  else if (!_prCds.error) h += '<div class="pr-empty">Nothing scanned yet.</div>';
+  return h;
+}
+
+function _prCdsResultsHTML(res) {
+  var h = '<div class="pr-scan-summary">';
+  h += '<span><strong>' + res.total_cds + '</strong> shown</span>';
+  h += '<span><strong>' + (res.unique_proteins || res.total_cds) + '</strong> unique proteins</span>';
+  h += '<span><strong>' + res.records_scanned + '</strong> records read</span>';
+  if (res.hidden_common) h += '<span class="pr-chip">' + res.hidden_common + ' backbone hidden (in ' + res.common_threshold + '+ records)</span>';
+  if (res.hidden_standard) h += '<span class="pr-chip">' + res.hidden_standard + ' standard parts hidden</span>';
+  Object.keys(res.relation_counts || {}).forEach(function(r) {
+    var meta = _PR_RELATIONS[r] || { label: r, cls: '' };
+    h += '<span class="pr-chip ' + meta.cls + '">' + res.relation_counts[r] + ' ' + meta.label.toLowerCase() + '</span>';
+  });
+  h += '</div>';
+
+  if (res.skipped && res.skipped.length) {
+    h += '<div class="card pr-scanbox"><div class="pr-hdr">SKIPPED (' + res.skipped.length + ')</div>';
+    h += '<div class="muted pr-hint">' + res.skipped.map(function(s) {
+      return esc(s.kind + ' #' + s.id + ' ' + (s.name || '')) + ' \u2014 ' + esc(s.reason);
+    }).join('<br>') + '</div></div>';
+  }
+
+  if (!res.items.length) return h + '<div class="pr-empty">No coding sequences matched those settings. Try lowering the minimum length.</div>';
+  h += '<div class="pr-cds-list">' + res.items.map(_prCdsItemHTML).join('') + '</div>';
+  return h;
+}
+
+function _prCdsItemHTML(it) {
+  var h = '<div class="pr-cds">';
+  h += '<div class="pr-cds-head">';
+  h += '<div>';
+  h += '<div class="pr-cds-name">' + esc(it.cds_name || 'unnamed ORF') +
+       (it.standard_part ? '<span class="pr-rel ok" style="margin-left:.4rem">' + esc(it.standard_part) + '</span>' : '') + '</div>';
+  var occ = it.occurrences || [];
+  var n = it.occurrence_count || occ.length || 1;
+  if (n > 1) {
+    // One row for the protein, with every record it sits in listed once.
+    var names = occ.map(function(o) { return esc(o.name || (o.kind + ' #' + o.id)); });
+    var shown = names.slice(0, 4).join(', ') + (names.length > 4 ? ' +' + (names.length - 4) + ' more' : '');
+    h += '<div class="pr-card-sub" title="' + esc(names.join(', ')) + '">in ' + n + ' records \u00b7 ' + shown + '</div>';
+  } else {
+    h += '<div class="pr-card-sub">' + esc(it.source.kind) + ' #' + it.source.id + ' \u00b7 ' + esc(it.source.name || '') +
+         (it.source.project ? ' \u00b7 ' + esc(it.source.project) : '') + '</div>';
+  }
+  h += '</div>';
+  h += '<div class="pr-cds-nums">';
+  h += '<span class="pr-chip">' + it.aa_len + ' aa</span>';
+  if (it.kda) h += '<span class="pr-chip">' + Number(it.kda).toFixed(1) + ' kDa</span>';
+  h += '<span class="pr-chip">' + (it.strand === -1 ? '\u2212 strand' : '+ strand') + '</span>';
+  if (it.wraps) h += '<span class="pr-chip warn" title="Crosses position 1 of the circular sequence">spans origin</span>';
+  if ((it.occurrence_count || 1) > 1)
+    h += '<span class="pr-chip' + (it.is_common ? ' warn' : '') + '" title="Number of records this exact protein appears in">\u00d7' + it.occurrence_count + ' records</span>';
+  // Annotation vs ORF scan is the informative bit: an ORF nobody has
+  // labelled, versus an annotation the scan agrees with.
+  if (it.sources.indexOf('annotation') >= 0 && it.sources.indexOf('orf_scan') >= 0)
+    h += '<span class="pr-chip ok">annotated + confirmed</span>';
+  else if (it.sources.indexOf('annotation') >= 0)
+    h += '<span class="pr-chip warn" title="Annotated, but the ORF scan did not independently find it">annotation only</span>';
+  else
+    h += '<span class="pr-chip" title="Found by the ATG\u2192stop scan, not annotated in the .gb file">unannotated ORF</span>';
+  h += '</div></div>';
+
+  (it.issues || []).forEach(function(msg) { h += '<div class="pr-warn">' + esc(msg) + '</div>'; });
+
+  if (!it.matches.length) {
+    h += '<div class="muted pr-hint">No related sequence found elsewhere in the DNA manager.</div>';
+  } else {
+    h += '<div class="pr-matches">';
+    it.matches.forEach(function(m) {
+      var meta = _PR_RELATIONS[m.relation] || { label: m.relation, cls: '', note: '' };
+      h += '<div class="pr-match">';
+      h += '<span class="pr-rel ' + meta.cls + '" title="' + esc(meta.note) + '">' + meta.label + '</span>';
+      var recs = m.records || [];
+      var label = esc(m.name || (recs[0] ? (recs[0].kind + ' #' + recs[0].id) : ''));
+      var extra = (m.record_count || recs.length) > 1
+        ? '<span class="muted"> + ' + ((m.record_count || recs.length) - 1) + ' more</span>'
+        : (recs[0] ? '<span class="muted"> \u00b7 ' + esc(recs[0].kind) + ' #' + recs[0].id + '</span>' : '');
+      h += '<span class="pr-match-name" title="' + esc(recs.map(function(r) { return (r.name || '') + ' (' + r.kind + ' #' + r.id + ')'; }).join(', ')) + '">' + label + extra + '</span>';
+      h += '<span class="pr-chip">' + m.identity_percent + '%</span>';
+      if (m.substitution_count) {
+        var subs = m.substitutions.map(function(sx) { return sx.from + sx.position + sx.to; });
+        var shown = subs.slice(0, 6).join(' ');
+        if (subs.length > 6) shown += ' +' + (subs.length - 6) + ' more';
+        h += '<span class="pr-subs" title="' + esc(subs.join(' ')) + '">' + esc(shown) + '</span>';
+      }
+      h += '</div>';
+    });
+    h += '</div>';
+  }
+
+  h += '<div class="pr-cds-actions">';
+  h += '<button class="pr-btn" data-act="cds-boltz" data-key="' + esc(it.key) + '">Boltz</button>';
+  if (it.wraps) {
+    // A protein row stores one linear coding span, and this ORF occupies
+    // two. Boltz still works, because that takes the sequence itself.
+    h += '<button class="pr-btn" disabled title="Spans the origin of the circular sequence, so it has no single linear coding span to store. Boltz still works.">Create protein \u2014 n/a</button>';
+  } else {
+    h += '<button class="pr-btn" data-act="cds-make" data-key="' + esc(it.key) + '">Create protein</button>';
+  }
+  h += '<button class="pr-btn" data-act="cds-copy" data-key="' + esc(it.key) + '">Copy sequence</button>';
+  h += '</div></div>';
+  return h;
+}
+
+function _prCdsFind(key) {
+  var res = _prCds.result;
+  if (!res) return null;
+  for (var i = 0; i < res.items.length; i++) if (res.items[i].key === key) return res.items[i];
+  return null;
+}
+
+async function _prRunCdsScan() {
+  var o = _prCds.opts;
+  o.min_aa = Number((document.getElementById('pr-scan-minaa') || {}).value) || 50;
+  o.include_unannotated = !!(document.getElementById('pr-scan-unann') || {}).checked;
+  o.only_with_matches = !!(document.getElementById('pr-scan-onlym') || {}).checked;
+  o.suppress_overlapping = !!(document.getElementById('pr-scan-overlap') || {}).checked;
+  o.hide_common = !!(document.getElementById('pr-scan-common') || {}).checked;
+  o.hide_standard_parts = !!(document.getElementById('pr-scan-std') || {}).checked;
+  o.common_threshold = Number((document.getElementById('pr-scan-thresh') || {}).value) || 4;
+  var mi = (document.getElementById('pr-scan-ident') || {}).value;
+  o.min_identity = (mi === '' || mi === undefined) ? 70 : Number(mi);
+  if (!o.targets.length) { toast('Pick at least one kind to match against', true); }
+  if (!o.sources.length) { toast('Pick at least one kind to scan', true); return; }
+  _prCds.running = true; _prCds.error = null;
+  await renderProtein(document.getElementById('content'));
+  try {
+    _prCds.result = await api('POST', '/api/protein/cds-scan', {
+      sources: o.sources, min_aa: o.min_aa,
+      include_unannotated: o.include_unannotated,
+      only_with_matches: o.only_with_matches,
+      suppress_overlapping: o.suppress_overlapping,
+      hide_common: o.hide_common,
+      hide_standard_parts: o.hide_standard_parts,
+      common_threshold: o.common_threshold,
+      targets: o.targets,
+      min_identity: o.min_identity
+    });
+  } catch (e) {
+    _prCds.result = null;
+    _prCds.error = 'Scan failed: ' + (e.message || e);
+  }
+  _prCds.running = false;
+  await renderProtein(document.getElementById('content'));
+}
+
+async function _prCreateFromCds(key) {
+  var it = _prCdsFind(key);
+  if (!it) return;
+  var suggested = it.cds_name || (it.source.name + ' ORF');
+  var name = prompt('Name for the new protein:', suggested);
+  if (!name) return;
+  try {
+    await api('POST', '/api/protein/from-cds', {
+      kind: it.source.kind, dna_id: it.source.id,
+      start: it.start, end: it.end, strand: it.strand,
+      name: name, project: it.source.project || '',
+      description: it.cds_name ? ('CDS ' + it.cds_name + ' from ' + it.source.name) : ('ORF from ' + it.source.name)
+    });
+    toast('Protein created');
+    _pr.loaded = false;
+    await _prLoadAll();
+  } catch (e) { toast('Could not create protein: ' + (e.message || e), true); }
+}
+
+/* ── styles ───────────────────────────────────────────────────────────── */
+function _prStyles() {
+  return '<style>' +
+  '.pr-page{max-width:1400px}' +
+  '.pr-top{display:flex;align-items:baseline;gap:.8rem;margin-bottom:.9rem}' +
+  '.pr-title{margin:0;font-weight:600}' +
+  '.pr-count{font-size:.72rem;color:#8a7f72;letter-spacing:.1em;text-transform:uppercase}' +
+  '.pr-toolbar{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin-bottom:1rem}' +
+  '.pr-spacer{flex:1}' +
+  '.pr-input{background:#fff;border:1px solid #d5cec0;border-radius:4px;padding:.38rem .5rem;color:#4a3f35;font-size:.85rem;font-family:inherit}' +
+  '.pr-search{min-width:16rem;flex:0 1 22rem}' +
+  '.pr-num{width:5.5rem}' +
+  '.pr-select{background:#fff;border:1px solid #d5cec0;border-radius:4px;padding:.38rem .4rem;color:#4a3f35;font-size:.85rem;font-family:inherit}' +
+  '.pr-label{display:block;font-size:.66rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72;margin-bottom:.18rem}' +
+  '.pr-hdr{font-size:.72rem;letter-spacing:.12em;text-transform:uppercase;color:#8a7f72;margin-bottom:.6rem}' +
+  '.pr-hint{font-size:.76rem}' +
+  '.pr-empty{grid-column:1/-1;padding:2.5rem;text-align:center;color:#8a7f72;border:1px dashed #d5cec0;border-radius:8px;background:#fdfcfa}' +
+  '.pr-grid{display:grid;grid-template-columns:repeat(var(--pr-cols,4),minmax(0,1fr));gap:.9rem;margin-bottom:1.2rem}' +
+  // Dense mode trims the padding and type so six cards across stay legible.
+  '.pr-grid.dense .pr-card{padding:.55rem .6rem}' +
+  '.pr-grid.dense .pr-card-name{font-size:.86rem}' +
+  '.pr-grid.dense .pr-stat-v{font-size:.8rem}' +
+  '.pr-grid.dense .pr-stat{padding:.3rem .15rem}' +
+  '.pr-grid.dense .pr-stat-l{font-size:.52rem;letter-spacing:.04em}' +
+  '.pr-grid.dense .pr-card-desc{display:none}' +
+  '.pr-grid.dense .pr-btn{padding:.22rem .4rem;font-size:.7rem}' +
+  '.pr-dens{flex-direction:row;align-items:center;gap:.3rem}' +
+  '.pr-modes{display:inline-flex;border:1px solid #d5cec0;border-radius:4px;overflow:hidden;margin-left:.4rem}' +
+  // Scan view
+  '.pr-scanbox{padding:.9rem;margin-bottom:.9rem}' +
+  '.pr-scan-row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin-top:.5rem}' +
+  '.pr-scan-lbl{font-size:.64rem;letter-spacing:.11em;text-transform:uppercase;color:#8a7f72}' +
+  '.pr-scan-summary{display:flex;gap:.7rem;flex-wrap:wrap;align-items:center;margin:0 0 .8rem;font-size:.8rem;color:#6b6054}' +
+  '.pr-cds-list{display:flex;flex-direction:column;gap:.7rem;margin-bottom:1.2rem}' +
+  '.pr-cds{background:#fdfcfa;border:1px solid #d5cec0;border-radius:8px;padding:.75rem .85rem}' +
+  '.pr-cds-head{display:flex;justify-content:space-between;gap:.8rem;align-items:flex-start;flex-wrap:wrap}' +
+  '.pr-cds-name{font-weight:600;color:#4a3f35;font-size:.95rem}' +
+  '.pr-cds-nums{display:flex;gap:.3rem;flex-wrap:wrap}' +
+  '.pr-matches{display:flex;flex-direction:column;gap:.25rem;margin:.55rem 0 .1rem}' +
+  '.pr-match{display:flex;align-items:center;gap:.45rem;flex-wrap:wrap;padding:.28rem .4rem;background:#fff;border:1px solid #e7e0d4;border-radius:4px;font-size:.78rem}' +
+  '.pr-match-name{flex:1;min-width:8rem;color:#4a3f35}' +
+  '.pr-rel{font-size:.65rem;padding:.14rem .45rem;border-radius:3px;background:#f0ebe3;color:#5a5047;border:1px solid #e0d8cb;white-space:nowrap}' +
+  '.pr-rel.ok{background:#e9f0e8;color:#4a6b4d;border-color:#cfe0cd}' +
+  '.pr-rel.ala{background:#e8eef5;color:#41607f;border-color:#ccdae8}' +
+  '.pr-rel.mut{background:#f6ece7;color:#8a5b4a;border-color:#e6d2c7}' +
+  '.pr-chip.ala{background:#e8eef5;color:#41607f;border-color:#ccdae8}' +
+  '.pr-chip.mut{background:#f6ece7;color:#8a5b4a;border-color:#e6d2c7}' +
+  '.pr-subs{font-family:"SF Mono",Monaco,Consolas,monospace;font-size:.7rem;color:#8a5b4a}' +
+  '.pr-cds-actions{display:flex;gap:.35rem;margin-top:.55rem}' +
+  '.pr-card{background:#fdfcfa;border:1px solid #d5cec0;border-radius:8px;padding:.8rem .85rem;display:flex;flex-direction:column;transition:box-shadow .15s}' +
+  '.pr-card:hover{box-shadow:0 3px 14px rgba(60,52,42,.1)}' +
+  '.pr-card.expanded{grid-column:1/-1;box-shadow:0 6px 24px rgba(60,52,42,.14)}' +
+  '.pr-card-head{display:flex;align-items:flex-start;gap:.5rem}' +
+  '.pr-dot{width:10px;height:10px;border-radius:50%;margin-top:.3rem;flex:none}' +
+  '.pr-card-titles{flex:1;min-width:0}' +
+  '.pr-card-name{font-weight:600;color:#4a3f35;font-size:.98rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
+  '.pr-card-sub{font-size:.72rem;color:#8a7f72;margin-top:.1rem}' +
+  '.pr-card-desc{font-size:.8rem;color:#6b6054;margin:.45rem 0 .1rem;line-height:1.35}' +
+  '.pr-x{background:none;border:none;color:#b3a695;cursor:pointer;font-size:.95rem;padding:.1rem .25rem;line-height:1;font-family:inherit}' +
+  '.pr-x:hover{color:#8a5b5b}' +
+  '.pr-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:#e7e0d4;border:1px solid #e7e0d4;border-radius:5px;overflow:hidden;margin:.6rem 0 .5rem}' +
+  '.pr-stat{background:#fff;padding:.4rem .3rem;text-align:center}' +
+  '.pr-stat-v{font-family:"SF Mono",Monaco,Consolas,monospace;font-size:.92rem;color:#4a3f35;font-weight:600}' +
+  '.pr-stat-u{font-size:.6rem;font-weight:400;color:#8a7f72;margin-left:.1rem}' +
+  '.pr-stat-l{font-size:.58rem;letter-spacing:.07em;text-transform:uppercase;color:#8a7f72;margin-top:.12rem}' +
+  '.pr-chips{display:flex;gap:.3rem;flex-wrap:wrap;margin-bottom:.55rem}' +
+  '.pr-chip{font-size:.65rem;padding:.12rem .42rem;border-radius:9px;background:#f0ebe3;color:#6b6054;border:1px solid #e0d8cb}' +
+  '.pr-chip.ok{background:#e9f0e8;color:#4a6b4d;border-color:#cfe0cd}' +
+  '.pr-chip.warn{background:#f6ece7;color:#8a5b4a;border-color:#e6d2c7}' +
+  '.pr-actions{display:flex;gap:.35rem;flex-wrap:wrap;margin-top:auto}' +
+  '.pr-btn{background:#faf8f4;border:1px solid #d5cec0;border-radius:4px;padding:.28rem .55rem;font-size:.75rem;color:#5a5047;cursor:pointer;font-family:inherit}' +
+  '.pr-btn:hover{background:#f0ebe3;border-color:#c4bba9}' +
+  '.pr-big{display:block;width:100%;background:#5b7a5e;color:#fff;border:none;border-radius:5px;padding:.5rem;font-size:.85rem;cursor:pointer;margin-bottom:.3rem;font-family:inherit}' +
+  '.pr-big:hover{background:#4e6a51}' +
+  '.pr-big.warn{background:#8a6a4f}.pr-big.warn:hover{background:#775b43}' +
+  '.pr-link{font-size:.75rem;color:#5b7a5e;text-decoration:none;margin-right:.45rem}' +
+  '.pr-link:hover{text-decoration:underline}' +
+  '.pr-viewer-wrap{margin-top:.7rem;border-top:1px solid #e7e0d4;padding-top:.7rem}' +
+  '.pr-viewer-bar{display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;margin-bottom:.5rem}' +
+  '.pr-vsel{max-width:16rem}' +
+  '.pr-vgroup{display:inline-flex;border:1px solid #d5cec0;border-radius:4px;overflow:hidden}' +
+  '.pr-tog{background:#faf8f4;border:none;border-right:1px solid #e7e0d4;padding:.26rem .5rem;font-size:.72rem;color:#6b6054;cursor:pointer;font-family:inherit}' +
+  '.pr-tog:last-child{border-right:none}' +
+  '.pr-tog.on{background:#5b7a5e;color:#fff}' +
+  '.pr-viewer{position:relative;width:100%;height:460px;border:1px solid #d5cec0;border-radius:6px;background:#f7f4ee;overflow:hidden}' +
+  '.pr-viewer-msg{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);color:#8a7f72;font-size:.84rem;text-align:center;padding:1rem;max-width:80%}' +
+  '.pr-legend{display:flex;gap:.7rem;flex-wrap:wrap;align-items:center;margin-top:.4rem;font-size:.71rem;color:#6b6054}' +
+  '.pr-leg{display:inline-flex;align-items:center;gap:.25rem}' +
+  '.pr-leg i{width:11px;height:11px;border-radius:2px;display:inline-block}' +
+  '.pr-leg-title{font-size:.63rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72}' +
+  '.pr-leg-note{color:#8a7f72}' +
+  '.pr-leg-warn{color:#8a5b4a;background:#f6ece7;border:1px solid #e6d2c7;border-radius:4px;padding:.15rem .4rem}' +
+  '.pr-form{padding:1rem;margin-bottom:1rem}' +
+  '.pr-form .pr-input{width:100%;margin-bottom:.45rem}' +
+  '.pr-form-row{display:flex;gap:.6rem;flex-wrap:wrap;align-items:flex-end}' +
+  '.pr-form-row .pr-input{width:auto;margin-bottom:0}' +
+  '.pr-grow{flex:1;min-width:12rem}.pr-grow .pr-input{width:100%}' +
+  '.pr-form-actions{display:flex;gap:.6rem;margin-top:.8rem;align-items:center;flex-wrap:wrap}' +
+  '.pr-chosen{margin-top:.3rem;font-size:.78rem}' +
+  '.pr-dna-list{display:flex;flex-direction:column;gap:.2rem;margin-top:.4rem;max-height:13rem;overflow:auto}' +
+  '.pr-dna-opt{text-align:left;background:#fff;border:1px solid #e7e0d4;border-radius:4px;padding:.3rem .5rem;font-size:.8rem;cursor:pointer;color:#4a3f35;font-family:inherit}' +
+  '.pr-dna-opt:hover{background:#f0ebe3}' +
+  '.pr-panel{position:fixed;width:360px;max-width:92vw;background:#faf8f4;border:1px solid #d5cec0;border-radius:8px;box-shadow:0 8px 30px rgba(0,0,0,.2);z-index:1200}' +
+  '.pr-panel-bar{display:flex;align-items:center;justify-content:space-between;padding:.45rem .7rem;background:#f0ebe3;border-bottom:1px solid #d5cec0;border-radius:8px 8px 0 0;cursor:move;user-select:none}' +
+  '.pr-panel-title{font-size:.8rem;color:#4a3f35;display:flex;align-items:center;gap:.4rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
+  '.pr-panel-title i{width:9px;height:9px;border-radius:50%;flex:none}' +
+  '.pr-panel-body{padding:.7rem;max-height:70vh;overflow:auto}' +
+  '.pr-panel-note{font-size:.72rem;color:#8a7f72;line-height:1.45;margin:.3rem 0 .5rem}' +
+  '.pr-sec{font-size:.64rem;letter-spacing:.11em;text-transform:uppercase;color:#8a7f72;margin:.8rem 0 .35rem;border-top:1px solid #e7e0d4;padding-top:.5rem}' +
+  '.pr-sec:first-child{border-top:none;margin-top:0;padding-top:0}' +
+  '.pr-row{display:flex;gap:.35rem;flex-wrap:wrap;align-items:center}' +
+  '.pr-mini{font-size:.64rem;letter-spacing:.07em;text-transform:uppercase;color:#8a7f72;display:flex;flex-direction:column;gap:.15rem}' +
+  '.pr-check{display:flex;align-items:center;gap:.35rem;font-size:.76rem;color:#6b6054;margin-top:.5rem}' +
+  '.pr-kv{display:flex;justify-content:space-between;gap:.6rem;padding:.25rem 0;border-bottom:1px dotted #e7e0d4;font-size:.79rem;color:#6b6054}' +
+  '.pr-kv strong{color:#4a3f35;font-family:"SF Mono",Monaco,Consolas,monospace;font-size:.77rem}' +
+  '.pr-warn{background:#f6ece7;border:1px solid #e6d2c7;color:#8a5b4a;border-radius:4px;padding:.4rem .5rem;font-size:.76rem;margin:.4rem 0;line-height:1.4}' +
+  '.pr-seq{width:100%;font-family:"SF Mono",Monaco,Consolas,monospace;font-size:.67rem;background:#f0ebe3;border:1px solid #d5cec0;border-radius:4px;padding:.4rem;color:#4a3f35;resize:vertical;word-break:break-all}' +
+  '.pr-file{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.35rem 0;border-bottom:1px solid #e7e0d4;font-size:.79rem}' +
+  '.pr-hits{display:flex;flex-direction:column;gap:.3rem;margin-top:.4rem}' +
+  '.pr-hit{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.35rem .45rem;background:#fff;border:1px solid #e7e0d4;border-radius:4px;font-size:.78rem}' +
+  '.pr-jobs{padding:1rem}' +
+  '.pr-table-wrap{overflow-x:auto}' +
+  '.pr-job-detail{display:none}.pr-job-detail.open{display:table-row}' +
+  '.pr-files{display:flex;flex-direction:column;gap:.15rem;padding:.4rem 0}' +
+  // Declared last so they override the --pr-cols count on small screens.
+  '@media(max-width:1200px){.pr-grid{grid-template-columns:repeat(min(var(--pr-cols,4),4),minmax(0,1fr))}}' +
+  '@media(max-width:900px){.pr-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}' +
+  '@media(max-width:600px){.pr-grid{grid-template-columns:1fr}}' +
+  '</style>';
+}
+
+registerView('protein', renderProtein);
+
+
+// ── boltz.js ──
+// Boltz feature — plain-run view + Cloning-tab highlight hook.
+// The runner itself lives in features/boltz/router.py (WoL -> SSH/scp ->
+// boltz predict -> SMB/local results). This file is UI only.
+(function () {
+  if (window.__boltzCloneHook) return;
+  window.__boltzCloneHook = true;
+
+  var BAR_ID = 'boltz-clone-bar';
+  var _lastSig = null;
+
+  function _currentSelection() {
+    if (typeof _cl === 'undefined' || !_cl || !_cl.parsed || !_cl.parsed.seq) return null;
+    var seq = _cl.parsed.seq;
+    var sel = _cl.lastSelection || {};
+    var start = parseInt(sel.start, 10), end = parseInt(sel.end, 10);
+    if (!isNaN(start) && !isNaN(end) && end > start && start >= 0 && end <= seq.length) {
+      return { start: start, end: end, seq: seq.slice(start, end), how: 'highlight' };
+    }
+    // Fallback: first forward-strand CDS annotation.
+    var anns = _cl.parsed.annotations || [];
+    for (var i = 0; i < anns.length; i++) {
+      var a = anns[i];
+      if (a && a.type === 'CDS' && (a.direction || 1) === 1 && typeof a.start === 'number' && typeof a.end === 'number' && a.end > a.start) {
+        return { start: a.start, end: a.end, seq: seq.slice(a.start, a.end), how: 'CDS: ' + (a.name || '') };
+      }
+    }
+    return null;
+  }
+
+  function _updateBar() {
+    var content = document.getElementById('content');
+    if (!content) return;
+    var inCloning = (typeof S !== 'undefined' && S && S.view === 'cloning');
+    var bar = document.getElementById(BAR_ID);
+    if (!inCloning) { if (bar) bar.remove(); _lastSig = null; return; }
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = BAR_ID;
+      content.insertBefore(bar, content.firstChild);
+      _lastSig = null;
+    }
+    var sel = _currentSelection();
+    var name = (typeof _cl !== 'undefined' && _cl && _cl.parsed && _cl.parsed.name) || 'sequence';
+    var sig = name + '|' + (sel ? sel.start + '-' + sel.end + '|' + sel.how : 'none');
+    if (sig === _lastSig) return;  // selection unchanged — leave result text alone
+    _lastSig = sig;
+    if (!sel) {
+      bar.style.cssText = 'padding:.6rem .8rem;margin-bottom:.8rem;background:#f5f1eb;border-radius:6px;font-size:.85rem;color:#8a7f72';
+      bar.textContent = 'Boltz: no highlighted region yet in ' + name + ' — drag on the map to select DNA, or annotate a CDS.';
+      return;
+    }
+    bar.style.cssText = 'padding:.6rem .8rem;margin-bottom:.8rem;background:#eef4ee;border-radius:6px;font-size:.85rem;display:flex;gap:.8rem;align-items:center;flex-wrap:wrap';
+    bar.innerHTML = '<span><strong>Boltz:</strong> ' + esc(name) + ' — ' + sel.start + '–' + sel.end + ' (' + sel.seq.length + ' bp, ' + esc(sel.how) + '). Server translates from the first start codon.</span>' +
+      '<button type="button" class="btn primary" style="padding:.3rem .7rem">Submit highlighted region to Boltz</button>' +
+      '<span class="boltz-clone-result muted"></span>';
+    bar.querySelector('button').onclick = function () { _submitSelection(sel); };
+  }
+
+  function _submitSelection(sel) {
+    var out = document.querySelector('#' + BAR_ID + ' .boltz-clone-result');
+    if (out) out.textContent = 'Submitting…';
+    api('POST', '/api/boltz/submit', {
+      dna_sequence: sel.seq, source: 'cloning',
+      source_ref: ((typeof _cl !== 'undefined' && _cl && _cl.parsed && _cl.parsed.name) || 'sequence') + ' ' + sel.start + '-' + sel.end,
+      parameters: { recycle: 3, diffusion_samples: 1, seed: 42, use_msa: true }
+    }).then(function (job) {
+      if (job.dispatched) {
+        if (out) out.textContent = 'Dispatched to the 3090 runner — job #' + job.id + ' (' + job.protein_sequence.length + ' aa).';
+        toast('Boltz job #' + job.id + ' dispatched to runner');
+      } else {
+        if (out) out.textContent = 'Queued as job #' + job.id + ' (pending, ' + job.protein_sequence.length + ' aa).';
+        toast('Boltz job #' + job.id + ' queued (pending)');
+      }
+    }).catch(function (e) {
+      if (out) out.textContent = 'Error: ' + (e.message || 'submit failed');
+      toast('Boltz submit failed: ' + (e.message || ''), true);
+    });
+  }
+
+  window._boltzSubmitFromCloning = function () {
+    var sel = _currentSelection();
+    if (!sel) { toast('No highlighted region to submit.'); return; }
+    _submitSelection(sel);
+  };
+
+  var T = null;
+  new MutationObserver(function () {
+    clearTimeout(T);
+    T = setTimeout(function () { try { _updateBar(); } catch (e) { /* cloning not ready */ } }, 40);
+  }).observe(document.getElementById('content') || document.body, { childList: true, subtree: false });
+  setInterval(function () { try { _updateBar(); } catch (e) { /* ignore */ } }, 1000);
+})();
+
+// ── Boltz plain-run view ──────────────────────────────────────────────────────
+// Single-protein runs: paste a sequence, set the prediction parameters,
+// submit. The server dispatches to the 3090 runner when configured and
+// serves results from the SMB share (or the local results dir).
+
+var _bz = { jobs: [], runner: null };
+
+async function renderBoltz(el) {
+  _bz.runner = null; _bz.jobs = [];
+  try { _bz.runner = await api('GET', '/api/boltz/runner'); } catch (e) { _bz.runner = null; }
+  try { _bz.jobs = (await api('GET', '/api/boltz/jobs')).items || []; } catch (e) { _bz.jobs = []; }
+
+  var banner;
+  if (_bz.runner && _bz.runner.configured) {
+    banner = '<div style="padding:.6rem .8rem;margin-bottom:.8rem;background:#eef4ee;border-radius:6px;font-size:.85rem">Runner configured' +
+      (_bz.runner.pc_ip ? ' (' + esc(_bz.runner.pc_ip) + ')' : '') +
+      ' — new jobs dispatch automatically. Results: ' + esc(_bz.runner.results_location) + '.</div>';
+  } else {
+    banner = '<div style="padding:.6rem .8rem;margin-bottom:.8rem;background:#f5f1eb;border-radius:6px;font-size:.85rem;color:#8a7f72">No runner configured — jobs queue as <em>pending</em> with downloadable YAML. Set BOLTZ_PC_MAC, BOLTZ_PC_IP and BOLTZ_PC_USER to dispatch to the 3090.</div>';
+  }
+
+  var html = '<div class="bz-page"><h2 style="margin:0 0 1.2rem;font-weight:600">Boltz</h2>' + banner;
+
+  html += '<div class="card" style="padding:1rem;margin-bottom:1rem">';
+  html += '<div class="pr-hdr">NEW PLAIN RUN</div>';
+  html += '<input id="bz-name" class="dna-input" placeholder="Job name (optional)" style="width:100%;margin-bottom:.5rem">';
+  html += '<label class="pr-label">Protein sequence</label>';
+  html += '<textarea id="bz-seq" class="dna-input" rows="5" placeholder="Paste a protein sequence (e.g. MKTA…)" style="width:100%"></textarea>';
+  html += '<div style="display:flex;gap:.8rem;flex-wrap:wrap;align-items:end;margin-top:.6rem">';
+  html += '<div><label class="pr-label">Recycle</label><input id="bz-recycle" class="dna-input" type="number" min="0" max="10" value="3" style="width:6rem"></div>';
+  html += '<div><label class="pr-label">Diffusion samples</label><input id="bz-samples" class="dna-input" type="number" min="1" max="20" value="1" style="width:6rem"></div>';
+  html += '<div><label class="pr-label">Seed</label><input id="bz-seed" class="dna-input" type="number" min="0" max="999999" value="42" style="width:7rem"></div>';
+  html += '<div><label class="pr-label">&nbsp;</label><label style="display:block;padding:.4rem 0"><input type="checkbox" id="bz-msa" checked> Use MSA (auto)</label></div>';
+  html += '<button class="btn primary" onclick="_bzSubmit()">Submit run</button></div>';
+  html += '<div id="bz-result" class="muted" style="margin-top:.5rem;font-size:.85rem"></div></div>';
+
+  html += '<div class="card" style="padding:1rem">';
+  html += '<div class="pr-hdr">JOBS</div><div style="margin-bottom:.6rem"><button class="btn" onclick="renderBoltz(document.getElementById(\'content\'))">Refresh</button></div>';
+  html += _bzRenderJobs() + '</div></div>';
+  el.innerHTML = html + _prStyles();
+}
+
+function _bzRenderJobs() {
+  if (!_bz.jobs.length) return '<div class="muted">No Boltz jobs yet.</div>';
+  var html = '<div class="pr-table-wrap"><table class="dna-table"><thead><tr><th>#</th><th>Name</th><th>Source</th><th>Length</th><th>Status</th><th></th></tr></thead><tbody>';
+  _bz.jobs.forEach(function (j) {
+    html += '<tr><td>' + j.id + '</td><td class="dna-cell-name">' + esc(j.name) + '</td>';
+    html += '<td>' + esc(j.source) + (j.source_ref ? ' — ' + esc(j.source_ref) : '') + '</td>';
+    html += '<td>' + (j.protein_sequence || '').length + ' aa</td><td>' + esc(j.status) + (j.error ? ' <span class="muted" title="' + esc(j.error.slice(0, 120)) + '">!</span>' : '') + '</td>';
+    html += '<td><a href="/api/boltz/jobs/' + j.id + '/yaml">YAML</a> <a href="/api/boltz/jobs/' + j.id + '/fasta">FASTA</a> ';
+    html += '<a href="#" onclick="_bzShowLog(' + j.id + ');return false;">Log</a> ';
+    if (j.status === 'done') html += '<a href="#" onclick="_bzShowResults(' + j.id + ');return false;">Results</a> ';
+    if (j.status === 'pending' || j.status === 'error') html += '<a href="#" onclick="_bzRerun(' + j.id + ');return false;">Re-run</a> ';
+    html += '<span class="dna-del" onclick="_bzDelete(' + j.id + ')" title="Delete">×</span></td></tr>';
+  });
+  return html + '</tbody></table></div><div id="bz-detail" style="margin-top:.8rem"></div>';
+}
+
+async function _bzSubmit() {
+  var seq = (document.getElementById('bz-seq') || {}).value || '';
+  if (!seq.trim()) { toast('Paste a protein sequence first.'); return; }
+  var out = document.getElementById('bz-result');
+  if (out) out.textContent = 'Submitting…';
+  try {
+    var job = await api('POST', '/api/boltz/submit', {
+      name: (document.getElementById('bz-name') || {}).value || null,
+      protein_sequence: seq, source: 'boltz',
+      parameters: {
+        recycle: parseInt((document.getElementById('bz-recycle') || {}).value, 10) || 3,
+        diffusion_samples: parseInt((document.getElementById('bz-samples') || {}).value, 10) || 1,
+        seed: parseInt((document.getElementById('bz-seed') || {}).value, 10) || 42,
+        use_msa: !!(document.getElementById('bz-msa') || {}).checked
+      }
+    });
+    if (out) out.textContent = job.dispatched
+      ? 'Dispatched to the 3090 runner — job #' + job.id + '.'
+      : 'Queued as job #' + job.id + ' (pending) — ' + (job.note || '');
+    toast(job.dispatched ? 'Boltz job #' + job.id + ' dispatched' : 'Boltz job #' + job.id + ' queued (pending)');
+    renderBoltz(document.getElementById('content'));
+  } catch (e) { toast('Error: ' + (e.message || 'Submit failed'), true); if (out) out.textContent = 'Error: ' + (e.message || 'Submit failed'); }
+}
+
+async function _bzShowLog(id) {
+  var el = document.getElementById('bz-detail');
+  if (!el) return;
+  try {
+    var d = await api('GET', '/api/boltz/jobs/' + id + '/log');
+    var items = d.items || [];
+    el.innerHTML = '<div class="pr-hdr">LOG — JOB #' + id + '</div>' +
+      (items.length ? '<pre class="pr-seq">' + esc(items.map(function (e) { return e.ts + ' [' + e.level + '] ' + e.message; }).join('\n')) + '</pre>'
+                    : '<div class="muted">No log events yet.</div>');
+  } catch (e) { el.innerHTML = '<div class="muted">Could not load log: ' + esc(e.message || '') + '</div>'; }
+}
+
+async function _bzShowResults(id) {
+  var el = document.getElementById('bz-detail');
+  if (!el) return;
+  try {
+    var d = await api('GET', '/api/boltz/jobs/' + id + '/results');
+    var items = d.items || [];
+    var html = '<div class="pr-hdr">RESULTS — JOB #' + id + ' (' + esc(d.location || '') + ')</div>';
+    if (!items.length) html += '<div class="muted">No result files yet.</div>';
+    else {
+      html += '<ul style="margin:.2rem 0;padding-left:1.2rem">';
+      items.forEach(function (f) {
+        html += '<li><a href="/api/boltz/jobs/' + id + '/results/' + encodeURI(f.path) + '">' + esc(f.path) + '</a> <span class="muted">(' + (f.size || 0) + ' B)</span></li>';
+      });
+      html += '</ul>';
+    }
+    el.innerHTML = html;
+  } catch (e) { el.innerHTML = '<div class="muted">Could not load results: ' + esc(e.message || '') + '</div>'; }
+}
+
+async function _bzRerun(id) {
+  try {
+    var job = await api('POST', '/api/boltz/jobs/' + id + '/rerun');
+    toast('Job #' + job.id + ' re-dispatched');
+    renderBoltz(document.getElementById('content'));
+  } catch (e) { toast('Error: ' + (e.message || 'Re-run failed'), true); }
+}
+
+async function _bzDelete(id) {
+  if (!confirm('Delete Boltz job #' + id + '? Result files are kept.')) return;
+  try {
+    await api('DELETE', '/api/boltz/jobs/' + id);
+    _bz.jobs = _bz.jobs.filter(function (j) { return j.id !== id; });
+    renderBoltz(document.getElementById('content'));
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+registerView('boltz', renderBoltz);
+
+
 // ── sanger.js ──
 /* Sanger Sequencing — Benchling-style stacked alignment viewer */
 
@@ -43268,10 +45045,80 @@ registerView('import', renderImport);
 // ── Enrichment ───────────────────────────────────────────────────────────────
 let _enrichPollTimer=null;
 
+function _enrichRemoveBanner(){
+  var b=document.getElementById('enrich-model-banner');
+  if(b) b.remove();
+}
+
+async function _enrichRefreshBannerGating(){
+  var startBtn=document.getElementById('enrich-start-btn');
+  if(!startBtn) return;
+  try{
+    var r=await fetch('/api/llm/status');
+    if(!r.ok) return;
+    var s=await r.json();
+    startBtn.disabled = !(s && s.host_up === true);
+  }catch(e){}
+}
+
+async function _enrichModelAction(action, btn){
+  if(btn) btn.disabled=true;
+  try{
+    var resp=await fetch('/api/llm/'+action,{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:'{}'
+    });
+    var data=null;
+    try{ data=await resp.json(); }catch(e){ data=null; }
+    if(!resp.ok){
+      toast((data && data.reason) || ('Request failed (HTTP '+resp.status+')'), true);
+    }else if(action==='wake'){
+      toast('Wake requested \u2014 workstation waking...');
+    }else{
+      toast('Model start requested \u2014 this can take minutes...');
+    }
+  }catch(e){
+    toast('Request failed: '+e.message, true);
+  }
+  setTimeout(_enrichRefreshBannerGating, 3000);
+  _enrichRefreshBannerGating();
+}
+
+function _enrichShowModelBanner(reason){
+  _enrichRemoveBanner();
+  var btn=document.getElementById('enrich-btn');
+  if(!btn || !btn.parentNode) return;
+  var banner=document.createElement('div');
+  banner.id='enrich-model-banner';
+  banner.style.cssText='margin-top:8px;padding:10px 12px;border:1px solid var(--amber,#c79a3b);border-radius:6px;font-size:.8rem;';
+  var msg=document.createElement('div');
+  msg.textContent='Model unavailable \u2014 '+reason;
+  banner.appendChild(msg);
+  var row=document.createElement('div');
+  row.style.cssText='display:flex;gap:8px;margin-top:8px;';
+  var wakeBtn=document.createElement('button');
+  wakeBtn.className='btn';
+  wakeBtn.textContent='Wake workstation';
+  wakeBtn.addEventListener('click', function(){ _enrichModelAction('wake', wakeBtn); });
+  var startBtn=document.createElement('button');
+  startBtn.className='btn primary';
+  startBtn.id='enrich-start-btn';
+  startBtn.textContent='Start model';
+  startBtn.disabled=true;
+  startBtn.addEventListener('click', function(){ _enrichModelAction('llm-start', startBtn); });
+  row.appendChild(wakeBtn);
+  row.appendChild(startBtn);
+  banner.appendChild(row);
+  btn.parentNode.insertBefore(banner, btn.nextSibling);
+  _enrichRefreshBannerGating();
+}
+
 async function triggerEnrichment(){
   var btn=document.getElementById('enrich-btn');
   var icon=document.getElementById('enrich-icon');
   var label=document.getElementById('enrich-label');
+  _enrichRemoveBanner();
   try{
     var resp=await fetch('/api/enrich',{method:'POST'});
     if(!resp.ok) throw new Error('Enrich endpoint not available');
@@ -43279,7 +45126,7 @@ async function triggerEnrichment(){
     btn.style.color='var(--amber)';
     icon.style.animation='spin .8s linear infinite';
     label.textContent='Running...';
-    toast('3090 waking up — enrichment started');
+    toast('Enrichment started');
     if(_enrichPollTimer) clearInterval(_enrichPollTimer);
     _enrichPollTimer=setInterval(async function(){
       try{
@@ -43296,7 +45143,12 @@ async function triggerEnrichment(){
           icon.style.animation='';
           icon.innerHTML='&#10003;';
           label.textContent='Done';
-          toast('Enrichment complete');
+          if(s.error){
+            toast('Model unavailable: '+s.error, true);
+            _enrichShowModelBanner(s.error);
+          }else{
+            toast('Enrichment complete');
+          }
           await load();
           setTimeout(function(){
             btn.style.borderColor='var(--border2)';
@@ -43314,6 +45166,1146 @@ async function triggerEnrichment(){
 
 // ── CSV ───────────────────────────────────────────────────────────────
 boot();
+
+
+// ── llm_status.js ──
+// ── LLM status ───────────────────────────────────────────────────────────────
+// Header chip (polls GET /api/llm/status) with a popover holding the
+// Wake workstation / Start model buttons, plus a full view with the
+// same buttons and more detail. Buttons live in the popover first:
+// the model has to be woken before Enrichment / Workflow / Plan
+// Converter can use it, so the action must be one click away from
+// every view, not buried in a view nobody opens. The full view is
+// for diagnostics (host/SSH/wake-reachable facts, wake-service
+// detail, reasons).
+//
+// Wake/start go to POST /api/llm/wake and POST /api/llm/llm-start,
+// proxied by features/llm_status/router.py. The wake service starts
+// each action in the background, so button clicks return immediately
+// and the UI keeps polling — a wake or model start can take minutes.
+
+var _llmStatusCache = null;
+var _llmStatusPollStarted = false;
+var _llmActionInFlight = false;
+
+var _LLM_STATE_LABELS = {
+  off: 'Model off',
+  waking: 'Waking…',
+  starting: 'Starting…',
+  ready: 'Ready',
+  busy: 'Busy',
+  refused: 'Refused',
+};
+
+function _injectLlmStatusStyles() {
+  if (document.getElementById('llm-status-css')) return;
+  var st = document.createElement('style');
+  st.id = 'llm-status-css';
+  st.textContent =
+    '.llm-chip-wrap{position:relative;display:flex;align-items:center}' +
+    '.llm-chip{display:flex;align-items:center;gap:6px;padding:6px 10px;' +
+    'background:transparent;border:1px solid var(--border2);border-radius:4px;' +
+    'color:var(--muted);font-family:var(--sans);font-size:12px;cursor:pointer;' +
+    'white-space:nowrap;transition:all .15s}' +
+    '.llm-chip:hover{border-color:var(--accent);color:var(--accent)}' +
+    '.llm-dot{width:9px;height:9px;border-radius:50%;background:var(--dim);flex-shrink:0}' +
+    '.llm-chip[data-state="ready"] .llm-dot{background:var(--accent)}' +
+    '.llm-chip[data-state="waking"] .llm-dot,.llm-chip[data-state="starting"] .llm-dot{background:var(--amber)}' +
+    '.llm-chip[data-state="busy"] .llm-dot{background:var(--blue)}' +
+    '.llm-chip[data-state="refused"] .llm-dot{background:var(--red)}' +
+    '.llm-popover{position:absolute;right:0;top:calc(100% + 8px);width:300px;' +
+    'max-width:calc(100vw - 24px);background:var(--surface);border:1px solid var(--border);' +
+    'border-radius:6px;box-shadow:0 8px 28px rgba(0,0,0,.14);padding:14px 16px;' +
+    'z-index:100;display:none}' +
+    '.llm-popover.open{display:block}' +
+    '.llm-popover .llm-state-line{font-size:16px}' +
+    '.llm-popover[data-state="ready"] .llm-state-line .llm-dot{background:var(--accent)}' +
+    '.llm-popover[data-state="waking"] .llm-state-line .llm-dot,' +
+    '.llm-popover[data-state="starting"] .llm-state-line .llm-dot{background:var(--amber)}' +
+    '.llm-popover[data-state="busy"] .llm-state-line .llm-dot{background:var(--blue)}' +
+    '.llm-popover[data-state="refused"] .llm-state-line .llm-dot{background:var(--red)}' +
+    '.llm-status-card{background:var(--surface);border:1px solid var(--border);' +
+    'border-radius:6px;padding:16px 18px;margin-bottom:16px;max-width:680px}' +
+    '.llm-state-line{display:flex;align-items:center;gap:10px;font-family:var(--serif);' +
+    'font-size:20px;font-weight:600}' +
+    '.llm-state-line .llm-dot{width:11px;height:11px}' +
+    '.llm-status-card[data-state="ready"] .llm-state-line .llm-dot{background:var(--accent)}' +
+    '.llm-status-card[data-state="waking"] .llm-state-line .llm-dot,' +
+    '.llm-status-card[data-state="starting"] .llm-state-line .llm-dot{background:var(--amber)}' +
+    '.llm-status-card[data-state="busy"] .llm-state-line .llm-dot{background:var(--blue)}' +
+    '.llm-status-card[data-state="refused"] .llm-state-line .llm-dot{background:var(--red)}' +
+    '.llm-reason{margin-top:8px;color:var(--red);font-size:13px;line-height:1.5}' +
+    '.llm-hint{margin-top:8px;color:var(--muted);font-size:13px;line-height:1.5}' +
+    '.llm-actions{display:flex;gap:10px;margin:16px 0;flex-wrap:wrap}' +
+    '.llm-actions .btn:disabled{opacity:.45;cursor:default}' +
+    '.llm-popover .llm-actions{margin:12px 0}' +
+    '.llm-facts{display:flex;flex-direction:column;gap:4px;font-size:13px}' +
+    '.llm-fact{display:flex;gap:12px}' +
+    '.llm-fact-name{color:var(--muted);font-family:var(--mono);font-size:11px;' +
+    'letter-spacing:1px;text-transform:uppercase;min-width:130px;padding-top:1px}' +
+    '.llm-fact-value{color:var(--text);word-break:break-word}';
+  document.head.appendChild(st);
+}
+
+function _llmYesNo(v) {
+  if (v === true) return 'Yes';
+  if (v === false) return 'No';
+  return 'Unknown';
+}
+
+function _llmHintFor(status, state) {
+  if (state === 'off' && status && status.host_up === false) {
+    return 'Workstation is off. Wake it, then start the model once the host is up.';
+  }
+  if (state === 'off' && status && status.host_up === true) {
+    return 'Workstation is up but the model is not running. Start the model.';
+  }
+  if (state === 'waking' || state === 'starting') {
+    return 'This can take minutes. Leave this open — the status keeps polling.';
+  }
+  if (state === 'refused') {
+    return 'Check the Cloudflare Access service token and that the wake app accepts it.';
+  }
+  if (state === 'busy') {
+    return 'A request is running on the model. Other requests queue.';
+  }
+  if (state === 'ready') {
+    return 'The model is ready to use.';
+  }
+  return '';
+}
+
+// Shared by the popover and the full view so both gate buttons the same way.
+// `prefix` makes the button ids unique per surface ('pop' / 'llm').
+function _llmActionsHtml(status, state, prefix) {
+  var canWake = state === 'off' && !_llmActionInFlight;
+  var canStart = state === 'off' && status && status.host_up === true && !_llmActionInFlight;
+  var html = '<div class="llm-actions">';
+  html += '<button class="btn" id="' + prefix + '-wake-btn"' + (canWake ? '' : ' disabled') + '>Wake workstation</button>';
+  html += '<button class="btn primary" id="' + prefix + '-start-btn"' + (canStart ? '' : ' disabled') + '>Start model</button>';
+  html += '</div>';
+  return html;
+}
+
+function _llmBindActionButtons(prefix) {
+  var wakeBtn = document.getElementById(prefix + '-wake-btn');
+  if (wakeBtn) wakeBtn.addEventListener('click', function() { _llmAction('wake', wakeBtn); });
+  var startBtn = document.getElementById(prefix + '-start-btn');
+  if (startBtn) startBtn.addEventListener('click', function() { _llmAction('llm-start', startBtn); });
+}
+
+function _llmFactsHtml(status) {
+  var html = '<div class="llm-facts">';
+  html += '<div class="llm-fact"><span class="llm-fact-name">Model ready</span><span class="llm-fact-value">' +
+    esc(_llmYesNo(status ? status.llm_ready : null)) + '</span></div>';
+  html += '<div class="llm-fact"><span class="llm-fact-name">Busy</span><span class="llm-fact-value">' +
+    esc(_llmYesNo(status ? status.busy : null)) + '</span></div>';
+  html += '<div class="llm-fact"><span class="llm-fact-name">Host up</span><span class="llm-fact-value">' +
+    esc(_llmYesNo(status ? status.host_up : null)) + '</span></div>';
+  html += '<div class="llm-fact"><span class="llm-fact-name">SSH ok</span><span class="llm-fact-value">' +
+    esc(_llmYesNo(status ? status.ssh_ok : null)) + '</span></div>';
+  html += '<div class="llm-fact"><span class="llm-fact-name">Wake reachable</span><span class="llm-fact-value">' +
+    esc(_llmYesNo(status ? status.wake_reachable : null)) + '</span></div>';
+  html += '</div>';
+  if (status && status.detail && typeof status.detail === 'object' &&
+      Object.keys(status.detail).length) {
+    html += '<div class="llm-facts" style="margin-top:14px">';
+    Object.keys(status.detail).forEach(function(k) {
+      var v = status.detail[k];
+      html += '<div class="llm-fact"><span class="llm-fact-name">' + esc(k) +
+        '</span><span class="llm-fact-value">' +
+        esc(typeof v === 'string' ? v : JSON.stringify(v)) + '</span></div>';
+    });
+    html += '</div>';
+  }
+  return html;
+}
+
+function _paintLlmChip(status) {
+  var chip = document.getElementById('llm-chip');
+  if (!chip) return;
+  var state = (status && status.state) || 'off';
+  chip.dataset.state = state;
+  var label = chip.querySelector('.llm-chip-label');
+  if (label) label.textContent = _LLM_STATE_LABELS[state] || 'Model off';
+}
+
+function _paintLlmPopover(status) {
+  var pop = document.getElementById('llm-popover');
+  if (!pop) return;
+  var state = (status && status.state) || 'off';
+  pop.dataset.state = state;
+  var html = '<div class="llm-state-line"><span class="llm-dot"></span>' +
+    esc(_LLM_STATE_LABELS[state] || 'Model off') + '</div>';
+  if (status && status.reason) {
+    html += '<div class="llm-reason">' + esc(status.reason) + '</div>';
+  }
+  var hint = _llmHintFor(status, state);
+  if (hint) {
+    html += '<div class="llm-hint">' + esc(hint) + '</div>';
+  }
+  html += _llmActionsHtml(status, state, 'pop');
+  html += '<button class="btn" id="pop-details-btn">Details…</button>';
+  pop.innerHTML = html;
+  _llmBindActionButtons('pop');
+  var detailsBtn = document.getElementById('pop-details-btn');
+  if (detailsBtn) detailsBtn.addEventListener('click', function() {
+    _closeLlmPopover();
+    setView('llm_status');
+  });
+}
+
+function _paintLlmStatusBody(status) {
+  var body = document.getElementById('llm-status-body');
+  if (!body) return;
+  var state = (status && status.state) || 'off';
+  var html = '<div class="llm-status-card" data-state="' + esc(state) + '">';
+  html += '<div class="llm-state-line"><span class="llm-dot"></span>' +
+    esc(_LLM_STATE_LABELS[state] || 'Model off') + '</div>';
+  if (status && status.reason) {
+    html += '<div class="llm-reason">' + esc(status.reason) + '</div>';
+  }
+  var hint = _llmHintFor(status, state);
+  if (hint) {
+    html += '<div class="llm-hint">' + esc(hint) + '</div>';
+  }
+  html += _llmActionsHtml(status, state, 'llm');
+  html += _llmFactsHtml(status);
+  html += '</div>';
+  body.innerHTML = html;
+  _llmBindActionButtons('llm');
+}
+
+async function _refreshLlmStatus() {
+  try {
+    var status = await api('GET', '/api/llm/status');
+    _llmStatusCache = status;
+  } catch (e) {
+    _llmStatusCache = {
+      state: 'off', llm_ready: false, busy: false,
+      host_up: null, ssh_ok: null, wake_reachable: false, detail: {},
+      reason: 'Could not reach status endpoint: ' + e.message,
+    };
+  }
+  _paintLlmChip(_llmStatusCache);
+  _paintLlmPopover(_llmStatusCache);
+  _paintLlmStatusBody(_llmStatusCache);
+}
+
+async function _llmAction(action, btn) {
+  if (_llmActionInFlight) return;
+  _llmActionInFlight = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Sending…';
+  }
+  try {
+    var resp = await fetch('/api/llm/' + action, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    var data = null;
+    try { data = await resp.json(); } catch (e) { data = null; }
+    if (!resp.ok) {
+      toast((data && data.reason) || ('Request failed (HTTP ' + resp.status + ')'), true);
+    } else if (action === 'wake') {
+      toast('Wake requested — workstation waking…');
+    } else {
+      toast('Model start requested — this can take minutes…');
+    }
+    setTimeout(_refreshLlmStatus, 3000);
+  } catch (e) {
+    toast('Request failed: ' + e.message, true);
+  } finally {
+    _llmActionInFlight = false;
+    _paintLlmPopover(_llmStatusCache);
+    _paintLlmStatusBody(_llmStatusCache);
+  }
+}
+
+function _closeLlmPopover() {
+  var pop = document.getElementById('llm-popover');
+  if (pop) pop.classList.remove('open');
+  var chip = document.getElementById('llm-chip');
+  if (chip) chip.setAttribute('aria-expanded', 'false');
+}
+
+function _injectLlmChip() {
+  if (document.getElementById('llm-chip')) return;
+  var host = document.querySelector('.header-right');
+  if (!host) {
+    // Script may run before the header is parsed in some embedding; retry once.
+    if (!window._llmChipRetried) {
+      window._llmChipRetried = true;
+      setTimeout(_injectLlmChip, 1000);
+    }
+    return;
+  }
+  var wrap = document.createElement('div');
+  wrap.className = 'llm-chip-wrap';
+  wrap.id = 'llm-chip-wrap';
+
+  var chip = document.createElement('button');
+  chip.type = 'button';
+  chip.id = 'llm-chip';
+  chip.className = 'llm-chip';
+  chip.dataset.state = 'off';
+  chip.setAttribute('aria-expanded', 'false');
+  chip.innerHTML = '<span class="llm-dot"></span><span class="llm-chip-label">Model off</span>';
+  chip.title = 'LLM status — click for wake / start';
+  chip.addEventListener('click', function() {
+    var pop = document.getElementById('llm-popover');
+    if (!pop) return;
+    var open = pop.classList.toggle('open');
+    chip.setAttribute('aria-expanded', open ? 'true' : 'false');
+  });
+  wrap.appendChild(chip);
+
+  var pop = document.createElement('div');
+  pop.id = 'llm-popover';
+  pop.className = 'llm-popover';
+  pop.dataset.state = 'off';
+  pop.innerHTML = '<div class="llm-state-line"><span class="llm-dot"></span>Checking…</div>';
+  wrap.appendChild(pop);
+
+  host.insertBefore(wrap, host.firstChild);
+
+  if (!window._llmPopOutsideBound) {
+    window._llmPopOutsideBound = true;
+    document.addEventListener('click', function(e) {
+      var w = document.getElementById('llm-chip-wrap');
+      if (w && !w.contains(e.target)) _closeLlmPopover();
+    });
+    document.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape') _closeLlmPopover();
+    });
+  }
+  _paintLlmPopover(_llmStatusCache);
+}
+
+function _startLlmStatusPoll() {
+  if (_llmStatusPollStarted) return;
+  _llmStatusPollStarted = true;
+  _injectLlmStatusStyles();
+  _injectLlmChip();
+  _refreshLlmStatus();
+  setInterval(_refreshLlmStatus, 20000);
+}
+
+async function renderLlmStatus(el) {
+  var title = document.getElementById('page-title');
+  if (title) title.textContent = 'LLM Status';
+  el.innerHTML =
+    '<div style="max-width:680px">' +
+    '<h2 style="font-family:var(--serif);font-size:24px;font-weight:600;margin-bottom:6px">LLM Status</h2>' +
+    '<div style="color:#8a7f72;font-size:13px;margin-bottom:24px">' +
+    'Glimmer model on the workstation. Status is polled every 20 seconds.</div>' +
+    '<div id="llm-status-body"><div class="llm-status-card">Checking…</div></div>' +
+    '</div>';
+  _startLlmStatusPoll();
+  if (_llmStatusCache) _paintLlmStatusBody(_llmStatusCache);
+  else _refreshLlmStatus();
+}
+
+registerView('llm_status', renderLlmStatus);
+
+_startLlmStatusPoll();
+
+
+// ── ask_llm.js ──
+// ── Ask LLM ─────────────────────────────────────────────────────────────────
+// Floating pill (like the protocol timer) that opens a draggable floating
+// box for asking the Glimmer model questions, optionally about highlighted
+// text or a whole project's lab history.
+let _askInFlight = false;
+let _askPanelOpen = false;
+let _askProjectsLoaded = false;
+
+function _askLoadGeom() {
+  try { return JSON.parse(localStorage.getItem('lab_ask_geom') || 'null') || null; }
+  catch (e) { return null; }
+}
+function _askSaveGeom(g) {
+  try { localStorage.setItem('lab_ask_geom', JSON.stringify(g)); } catch (e) {}
+}
+
+function _askInjectStyles() {
+  if (document.getElementById('ask-llm-css')) return;
+  var style = document.createElement('style');
+  style.id = 'ask-llm-css';
+  style.textContent =
+    '#ask-float{position:fixed;bottom:120px;right:16px;z-index:9900;pointer-events:auto}' +
+    '.ask-pill{background:#5b7a5e;color:#fff;border:none;border-radius:20px;padding:8px 16px;' +
+    'cursor:pointer;font-size:12px;font-weight:600;box-shadow:0 2px 12px rgba(60,52,42,.2);white-space:nowrap}' +
+    '.ask-pill:hover{background:#4a6b4d}' +
+    '#ask-panel{display:none;position:fixed;z-index:9901;width:min(640px,92vw);max-height:76vh;' +
+    'flex-direction:column;background:#faf8f4;border:1px solid #d5cec0;border-radius:10px;' +
+    'box-shadow:0 8px 28px rgba(60,52,42,.25);overflow:hidden}' +
+    '#ask-panel.open{display:flex}' +
+    '.ask-h{display:flex;align-items:center;gap:8px;padding:8px 12px;background:#f0ebe3;' +
+    'border-bottom:1px solid #d5cec0;cursor:move;user-select:none;flex:0 0 auto}' +
+    '.ask-h-title{font-size:13px;font-weight:700;color:#4a4139}' +
+    '.ask-h-key{font-size:11px;color:#8a7f72;flex:1}' +
+    '.ask-h-close{border:none;background:none;cursor:pointer;font-size:15px;color:#8a7f72;padding:2px 6px;line-height:1}' +
+    '.ask-h-close:hover{background:#e8e2d8;color:#4a4139}' +
+    '.ask-body{overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:8px}' +
+    '.ask-body label{display:block;font-size:.72rem;font-weight:700;letter-spacing:.08em;' +
+    'text-transform:uppercase;color:#8a7f72}' +
+    '.ask-body textarea{width:100%;box-sizing:border-box;font-family:inherit;font-size:.85rem;' +
+    'color:#4a4139;background:#fff;border:1px solid #d5cec0;border-radius:6px;padding:8px 10px;resize:vertical}' +
+    '.ask-projects{max-height:140px;overflow-y:auto;border:1px solid #d5cec0;border-radius:6px;background:#fff;padding:6px 8px}' +
+    '.ask-projects label{display:flex;gap:6px;align-items:center;font-size:.82rem;text-transform:none;letter-spacing:0;color:#4a4139;padding:2px 0;cursor:pointer}' +
+    '.ask-answer{white-space:pre-wrap;font-size:.86rem;line-height:1.55;color:#4a4139;' +
+    'background:#fff;border:1px solid #d5cec0;border-radius:6px;padding:10px;min-height:48px}' +
+    '.ask-actions{display:flex;gap:8px;flex-wrap:wrap}' +
+    '.ask-error{color:#c0796a;font-size:.84rem}' +
+    '.ask-model-actions{display:none;gap:8px}' +
+    '.ask-model-actions.show{display:flex}' +
+    '.ask-status{font-size:.8rem;color:#8a7f72}' +
+    '@media (max-width:640px){#ask-float{right:8px;bottom:136px}' +
+    '#ask-panel{left:8px!important;right:8px!important;top:auto!important;bottom:8px!important;' +
+    'width:auto!important;max-height:82vh}}';
+  document.head.appendChild(style);
+}
+
+function _askPlacePanel() {
+  var panel = document.getElementById('ask-panel');
+  if (!panel) return;
+  var g = _askLoadGeom();
+  if (g && typeof g.x === 'number' && typeof g.y === 'number') {
+    panel.style.left = Math.max(0, Math.min(g.x, Math.max(0, window.innerWidth - 140))) + 'px';
+    panel.style.top = Math.max(0, Math.min(g.y, Math.max(0, window.innerHeight - 80))) + 'px';
+    if (typeof g.w === 'number') panel.style.width = Math.max(320, Math.min(g.w, window.innerWidth - 16)) + 'px';
+    return;
+  }
+  panel.style.left = Math.max(8, window.innerWidth - 640 - 16) + 'px';
+  panel.style.top = Math.max(8, window.innerHeight - 760) + 'px';
+}
+
+function _askClosePanel() {
+  var panel = document.getElementById('ask-panel');
+  if (panel) panel.classList.remove('open');
+  _askPanelOpen = false;
+}
+
+async function _askTogglePanel() {
+  var panel = document.getElementById('ask-panel');
+  if (!panel) return;
+  var open = panel.classList.toggle('open');
+  _askPanelOpen = open;
+  if (open) {
+    _askPlacePanel();
+    // Capture whatever is highlighted right now, as the context \u2014
+    // but never overwrite a context loaded from projects.
+    var sel = (window.getSelection && window.getSelection().toString()) || '';
+    var ctx = document.getElementById('ask-context');
+    if (sel.trim() && ctx && !ctx.value.trim()) ctx.value = sel.trim();
+    if (!_askProjectsLoaded) _askLoadProjects();
+    var q = document.getElementById('ask-question');
+    if (q) q.focus();
+  }
+}
+
+async function _askLoadProjects() {
+  var list = document.getElementById('ask-projects-list');
+  if (!list) return;
+  try {
+    var r = await fetch('/api/workflow/projects');
+    if (!r.ok) return;
+    var data = await r.json();
+    var projects = (data && data.projects) || [];
+    list.innerHTML = '';
+    if (!projects.length) {
+      var empty = document.createElement('div');
+      empty.className = 'ask-status';
+      empty.textContent = 'No projects found yet.';
+      list.appendChild(empty);
+      return;
+    }
+    projects.forEach(function(p) {
+      var label = document.createElement('label');
+      var cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.value = p.name;
+      var text = document.createElement('span');
+      text.textContent = p.name + (p.day_count ? ' (' + p.day_count + ' days)' : '');
+      label.appendChild(cb);
+      label.appendChild(text);
+      list.appendChild(label);
+    });
+    _askProjectsLoaded = true;
+  } catch (e) {}
+}
+
+async function _askLoadProjectContext() {
+  var list = document.getElementById('ask-projects-list');
+  var status = document.getElementById('ask-projects-status');
+  var ctx = document.getElementById('ask-context');
+  var btn = document.getElementById('ask-load-projects-btn');
+  if (!list) return;
+  var checked = Array.prototype.filter.call(
+    list.querySelectorAll('input[type="checkbox"]:checked'),
+    function(cb) { return cb.checked; }
+  ).map(function(cb) { return cb.value; });
+  if (!checked.length) {
+    if (status) status.textContent = 'Tick at least one project first.';
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = 'Loading...'; }
+  try {
+    var r = await fetch('/api/ask-llm/project-context?projects=' + encodeURIComponent(checked.join(',')));
+    var data = null;
+    try { data = await r.json(); } catch (e) { data = null; }
+    if (!r.ok) {
+      if (status) status.textContent = (data && typeof data.detail === 'string' && data.detail) || ('Load failed (HTTP ' + r.status + ')');
+      return;
+    }
+    if (ctx) ctx.value = data.context || '';
+    if (status) {
+      status.textContent = 'Loaded ' + data.entries + ' entries, ' + data.days + ' workflow days' +
+        (data.truncated ? ' \u2014 truncated at ' + data.chars + ' characters' : '') + '.';
+    }
+  } catch (e) {
+    if (status) status.textContent = 'Load failed: ' + e.message;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Load selected projects'; }
+  }
+}
+
+async function _askRefreshModelGating() {
+  var startBtn = document.getElementById('ask-start-btn');
+  if (!startBtn) return;
+  try {
+    var r = await fetch('/api/llm/status');
+    if (!r.ok) return;
+    var s = await r.json();
+    startBtn.disabled = !(s && s.host_up === true);
+  } catch (e) {}
+}
+
+async function _askModelAction(action, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    var resp = await fetch('/api/llm/' + action, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    var data = null;
+    try { data = await resp.json(); } catch (e) { data = null; }
+    if (!resp.ok) {
+      toast((data && data.reason) || ('Request failed (HTTP ' + resp.status + ')'), true);
+    } else if (action === 'wake') {
+      toast('Wake requested \u2014 workstation waking...');
+    } else {
+      toast('Model start requested \u2014 this can take minutes...');
+    }
+  } catch (e) {
+    toast('Request failed: ' + e.message, true);
+  }
+  setTimeout(_askRefreshModelGating, 3000);
+  _askRefreshModelGating();
+}
+
+async function _askSend() {
+  if (_askInFlight) return;
+  var q = document.getElementById('ask-question');
+  var ctx = document.getElementById('ask-context');
+  var answer = document.getElementById('ask-answer');
+  var err = document.getElementById('ask-error');
+  var modelActions = document.getElementById('ask-model-actions');
+  var sendBtn = document.getElementById('ask-send-btn');
+  var question = q ? q.value.trim() : '';
+  if (!question) {
+    if (err) { err.textContent = 'Type a question first.'; err.style.display = 'block'; }
+    return;
+  }
+  _askInFlight = true;
+  if (sendBtn) { sendBtn.disabled = true; sendBtn.textContent = 'Thinking...'; }
+  if (err) { err.textContent = ''; err.style.display = 'none'; }
+  if (modelActions) modelActions.classList.remove('show');
+  if (answer) answer.textContent = 'Thinking...';
+  try {
+    var resp = await fetch('/api/ask-llm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        question: question,
+        context: ctx ? ctx.value.trim() : ''
+      })
+    });
+    var data = null;
+    try { data = await resp.json(); } catch (e) { data = null; }
+    if (!resp.ok) {
+      var reason = (data && typeof data.detail === 'string' && data.detail) ||
+        ('Request failed (HTTP ' + resp.status + ')');
+      if (answer) answer.textContent = '';
+      if (err) { err.textContent = reason; err.style.display = 'block'; }
+      if (resp.status === 503 && modelActions) {
+        modelActions.classList.add('show');
+        _askRefreshModelGating();
+      }
+      return;
+    }
+    if (answer) answer.textContent = (data && data.answer) || '';
+  } catch (e) {
+    if (answer) answer.textContent = '';
+    if (err) { err.textContent = 'Request failed: ' + e.message; err.style.display = 'block'; }
+  } finally {
+    _askInFlight = false;
+    if (sendBtn) { sendBtn.disabled = false; sendBtn.textContent = 'Ask'; }
+  }
+}
+
+function _askBindDrag(handle, panel) {
+  handle.addEventListener('pointerdown', function(e) {
+    if (e.button !== undefined && e.button !== 0) return;
+    if (e.target.closest && e.target.closest('button')) return;
+    e.preventDefault();
+    try { handle.setPointerCapture(e.pointerId); } catch (x) {}
+    var startX = e.clientX, startY = e.clientY;
+    var rect = panel.getBoundingClientRect();
+    var origX = rect.left, origY = rect.top;
+    var done = false;
+    var mv = function(ev) {
+      if (ev.pointerType === 'mouse' && ev.buttons === 0) { up(); return; }
+      panel.style.left = Math.max(0, Math.min(origX + (ev.clientX - startX), window.innerWidth - 140)) + 'px';
+      panel.style.top = Math.max(0, Math.min(origY + (ev.clientY - startY), window.innerHeight - 60)) + 'px';
+    };
+    var up = function() {
+      if (done) return; done = true;
+      try { handle.releasePointerCapture(e.pointerId); } catch (x) {}
+      ['pointermove', 'pointerup', 'pointercancel', 'lostpointercapture'].forEach(function(n) {
+        handle.removeEventListener(n, n === 'pointermove' ? mv : up);
+      });
+      _askSaveGeom({ x: panel.offsetLeft, y: panel.offsetTop, w: panel.offsetWidth });
+    };
+    handle.addEventListener('pointermove', mv);
+    handle.addEventListener('pointerup', up);
+    handle.addEventListener('pointercancel', up);
+    handle.addEventListener('lostpointercapture', up);
+  });
+}
+
+function _askInjectPill() {
+  if (document.getElementById('ask-float')) return;
+  var float = document.createElement('div');
+  float.id = 'ask-float';
+  var pill = document.createElement('button');
+  pill.type = 'button';
+  pill.className = 'ask-pill';
+  pill.id = 'ask-pill';
+  pill.textContent = 'Ask LLM';
+  pill.title = 'Ask the model a question \u2014 highlight text first to ask about it';
+  pill.addEventListener('click', _askTogglePanel);
+  float.appendChild(pill);
+  document.body.appendChild(float);
+
+  var panel = document.createElement('div');
+  panel.id = 'ask-panel';
+  panel.setAttribute('role', 'dialog');
+  panel.setAttribute('aria-label', 'Ask LLM');
+
+  var header = document.createElement('div');
+  header.className = 'ask-h';
+  header.title = 'Drag to move';
+  var title = document.createElement('span');
+  title.className = 'ask-h-title';
+  title.textContent = 'Ask LLM';
+  var keyHint = document.createElement('span');
+  keyHint.className = 'ask-h-key';
+  keyHint.id = 'ask-key-hint';
+  keyHint.textContent = '';
+  var closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'ask-h-close';
+  closeBtn.textContent = '\u2715';
+  closeBtn.title = 'Close (Esc)';
+  closeBtn.setAttribute('aria-label', 'Close');
+  closeBtn.addEventListener('click', _askClosePanel);
+  header.appendChild(title);
+  header.appendChild(keyHint);
+  header.appendChild(closeBtn);
+  panel.appendChild(header);
+
+  var body = document.createElement('div');
+  body.className = 'ask-body';
+
+  var projLabel = document.createElement('label');
+  projLabel.textContent = 'Projects (whole lab history)';
+  var projList = document.createElement('div');
+  projList.className = 'ask-projects';
+  projList.id = 'ask-projects-list';
+  var projRow = document.createElement('div');
+  projRow.className = 'ask-actions';
+  var loadBtn = document.createElement('button');
+  loadBtn.className = 'btn';
+  loadBtn.id = 'ask-load-projects-btn';
+  loadBtn.textContent = 'Load selected projects';
+  loadBtn.addEventListener('click', _askLoadProjectContext);
+  var projStatus = document.createElement('span');
+  projStatus.className = 'ask-status';
+  projStatus.id = 'ask-projects-status';
+  projRow.appendChild(loadBtn);
+  projRow.appendChild(projStatus);
+
+  var ctxLabel = document.createElement('label');
+  ctxLabel.textContent = 'Context (highlighted text or loaded projects)';
+  var ctx = document.createElement('textarea');
+  ctx.id = 'ask-context';
+  ctx.rows = 4;
+  ctx.placeholder = 'Highlight text anywhere, then open this box \u2014 it lands here. Or load whole projects above.';
+
+  var qLabel = document.createElement('label');
+  qLabel.textContent = 'Question';
+  var q = document.createElement('textarea');
+  q.id = 'ask-question';
+  q.rows = 2;
+  q.placeholder = 'Ask about the context above, or anything else...';
+  q.addEventListener('keydown', function(e) {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); _askSend(); }
+  });
+
+  var actions = document.createElement('div');
+  actions.className = 'ask-actions';
+  var sendBtn = document.createElement('button');
+  sendBtn.className = 'btn primary';
+  sendBtn.id = 'ask-send-btn';
+  sendBtn.textContent = 'Ask';
+  sendBtn.addEventListener('click', _askSend);
+  var useSelBtn = document.createElement('button');
+  useSelBtn.className = 'btn';
+  useSelBtn.textContent = 'Use selection';
+  useSelBtn.addEventListener('click', function() {
+    var sel = (window.getSelection && window.getSelection().toString()) || '';
+    if (sel.trim()) ctx.value = sel.trim();
+  });
+  var clearCtxBtn = document.createElement('button');
+  clearCtxBtn.className = 'btn';
+  clearCtxBtn.textContent = 'Clear context';
+  clearCtxBtn.addEventListener('click', function() { ctx.value = ''; });
+  var copyBtn = document.createElement('button');
+  copyBtn.className = 'btn';
+  copyBtn.textContent = 'Copy answer';
+  copyBtn.addEventListener('click', function() {
+    var a = document.getElementById('ask-answer');
+    if (a && a.textContent && navigator.clipboard) {
+      navigator.clipboard.writeText(a.textContent);
+      toast('Answer copied');
+    }
+  });
+  actions.appendChild(sendBtn);
+  actions.appendChild(useSelBtn);
+  actions.appendChild(clearCtxBtn);
+  actions.appendChild(copyBtn);
+
+  var answerLabel = document.createElement('label');
+  answerLabel.textContent = 'Answer';
+  var answer = document.createElement('div');
+  answer.className = 'ask-answer';
+  answer.id = 'ask-answer';
+
+  var err = document.createElement('div');
+  err.className = 'ask-error';
+  err.id = 'ask-error';
+  err.style.display = 'none';
+
+  var modelActions = document.createElement('div');
+  modelActions.className = 'ask-model-actions';
+  modelActions.id = 'ask-model-actions';
+  var wakeBtn = document.createElement('button');
+  wakeBtn.className = 'btn';
+  wakeBtn.textContent = 'Wake workstation';
+  wakeBtn.addEventListener('click', function() { _askModelAction('wake', wakeBtn); });
+  var startBtn = document.createElement('button');
+  startBtn.className = 'btn primary';
+  startBtn.id = 'ask-start-btn';
+  startBtn.textContent = 'Start model';
+  startBtn.disabled = true;
+  startBtn.addEventListener('click', function() { _askModelAction('llm-start', startBtn); });
+  modelActions.appendChild(wakeBtn);
+  modelActions.appendChild(startBtn);
+
+  body.appendChild(projLabel);
+  body.appendChild(projList);
+  body.appendChild(projRow);
+  body.appendChild(ctxLabel);
+  body.appendChild(ctx);
+  body.appendChild(qLabel);
+  body.appendChild(q);
+  body.appendChild(actions);
+  body.appendChild(answerLabel);
+  body.appendChild(answer);
+  body.appendChild(err);
+  body.appendChild(modelActions);
+  panel.appendChild(body);
+  document.body.appendChild(panel);
+
+  _askBindDrag(header, panel);
+  if (!window._askKeysBound) {
+    window._askKeysBound = true;
+    document.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape' && _askPanelOpen) { _askClosePanel(); return; }
+      if (e.defaultPrevented) return;
+      var handled = false;
+      if (window._sc && typeof _sc.match === 'function') {
+        try { handled = _sc.match(e, 'askllm'); } catch (x) { handled = false; }
+      }
+      if (!handled) {
+        handled = e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey &&
+          (e.key === 'A' || e.key === 'a');
+      }
+      if (handled) { e.preventDefault(); e.stopPropagation(); _askTogglePanel(); }
+    }, true);
+    document.addEventListener('click', function(e) {
+      if (!_askPanelOpen) return;
+      var p = document.getElementById('ask-panel');
+      var f = document.getElementById('ask-float');
+      if (p && f && !p.contains(e.target) && !f.contains(e.target)) _askClosePanel();
+    });
+    window.addEventListener('resize', function() { if (_askPanelOpen) _askPlacePanel(); });
+  }
+}
+
+_askInjectStyles();
+_askInjectPill();
+
+
+// ── llm_chat.js ──
+// ── LLM Chat ────────────────────────────────────────────────────────────────
+// Landing page for longer, multi-turn conversations with the Glimmer model.
+// Chats are persisted server-side; whole projects can be pulled into a chat
+// as context blocks. The floating Ask LLM pill stays for quick questions.
+var _lcState = { chatId: null, inFlight: false, projectsLoaded: false };
+
+function _lcInjectStyles() {
+  if (document.getElementById('llm-chat-css')) return;
+  var style = document.createElement('style');
+  style.id = 'llm-chat-css';
+  style.textContent =
+    /* Two-pane, full-height layout like .nb-layout: the chat list rail on
+       the left, the conversation filling the rest. The view is registered
+       wide, so .content uses --wide-cap (Settings) instead of the 1100px
+       default. */
+    '.lc-wrap{display:flex;gap:20px;height:calc(100vh - 120px);min-height:520px;align-items:stretch}' +
+    '.lc-side{width:260px;min-width:260px;display:flex;flex-direction:column;gap:12px;overflow:hidden}' +
+    '.lc-chat-list{flex:1;min-height:0;overflow-y:auto}' +
+    '.lc-chat-item{display:flex;justify-content:space-between;align-items:center;gap:8px;' +
+    'width:100%;box-sizing:border-box;padding:10px 12px;margin-bottom:2px;border:none;border-left:3px solid transparent;' +
+    'background:transparent;cursor:pointer;font-size:13px;color:var(--muted);text-align:left;transition:background .1s}' +
+    '.lc-chat-item:hover{background:var(--surface2)}' +
+    '.lc-chat-item.active{background:var(--tag-bg);border-left-color:var(--accent);color:var(--text);font-weight:500}' +
+    '.lc-chat-item .lc-del{border:none;background:none;cursor:pointer;color:var(--dim);padding:2px 4px;line-height:1}' +
+    '.lc-chat-item .lc-del:hover{color:var(--red)}' +
+    '.lc-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:12px}' +
+    '.lc-projects{background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:14px 16px}' +
+    '.lc-section-label{font-size:11px;letter-spacing:2px;text-transform:uppercase;color:var(--muted);' +
+    'font-family:var(--mono);display:flex;align-items:center;gap:8px;margin-bottom:8px}' +
+    '.lc-section-label::after{content:\'\';flex:1;height:1px;background:var(--border)}' +
+    '.lc-projects-list{max-height:130px;overflow-y:auto;margin-bottom:10px;border:1px solid var(--border);border-radius:4px;padding:6px 10px}' +
+    '.lc-projects-list label{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--text);padding:3px 0;cursor:pointer}' +
+    '.lc-messages{flex:1;min-height:0;overflow-y:auto;background:var(--surface);border:1px solid var(--border);' +
+    'border-radius:6px;padding:16px;display:flex;flex-direction:column;gap:12px}' +
+    '.lc-msg{padding:10px 14px;border-radius:8px;max-width:85%;white-space:pre-wrap;font-size:14px;line-height:1.55;color:var(--text)}' +
+    '.lc-msg.user{align-self:flex-end;background:var(--tag-bg);border-left:3px solid var(--accent)}' +
+    '.lc-msg.assistant{align-self:flex-start;background:var(--surface);border:1px solid var(--border)}' +
+    '.lc-msg .lc-role{display:block;font-family:var(--mono);font-size:10.5px;letter-spacing:1px;' +
+    'text-transform:uppercase;color:var(--dim);margin-bottom:4px}' +
+    '.lc-context{align-self:center;background:var(--surface2);border:1px dashed var(--amber);border-radius:6px;' +
+    'padding:6px 12px;font-size:12.5px;color:var(--amber);font-family:var(--mono)}' +
+    '.lc-error{color:var(--red);font-size:13px}' +
+    '.lc-model-actions{display:none;gap:10px}' +
+    '.lc-model-actions.show{display:flex}' +
+    '.lc-model-actions .btn:disabled{opacity:.45;cursor:default}' +
+    '.lc-composer{display:flex;gap:10px;align-items:flex-end;background:var(--surface);' +
+    'border:1px solid var(--border);border-radius:6px;padding:10px}' +
+    '.lc-composer textarea{flex:1;width:auto;box-sizing:border-box;font-family:inherit;font-size:14px;' +
+    'color:var(--text);background:var(--surface);border:1px solid var(--border2);border-radius:4px;padding:8px 10px;resize:vertical}' +
+    '.lc-composer textarea:focus{outline:none;border-color:var(--accent)}' +
+    '.lc-composer .btn:disabled{opacity:.45;cursor:default}' +
+    '.lc-empty{color:var(--muted);font-size:13px;line-height:1.5}' +
+    '@media (max-width:640px){.lc-wrap{flex-direction:column;height:auto;min-height:0}.lc-side{width:100%;min-width:0}.lc-chat-list{max-height:200px}.lc-messages{max-height:55vh}}';
+  document.head.appendChild(style);
+}
+
+function _lcEl(tag, cls, text) {
+  var el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text != null) el.textContent = text;
+  return el;
+}
+
+function _lcChatListEl() { return document.getElementById('lc-chat-list'); }
+function _lcMessagesEl() { return document.getElementById('lc-messages'); }
+
+async function _lcLoadChats() {
+  var list = _lcChatListEl();
+  if (!list) return;
+  list.innerHTML = '';
+  try {
+    var data = await api('GET', '/api/llm-chat/chats');
+    (data.chats || []).forEach(function(chat) {
+      var item = _lcEl('button', 'lc-chat-item' + (chat.id === _lcState.chatId ? ' active' : ''));
+      item.type = 'button';
+      var title = _lcEl('span', '', chat.title || 'New chat');
+      title.style.overflow = 'hidden';
+      title.style.textOverflow = 'ellipsis';
+      title.style.whiteSpace = 'nowrap';
+      title.style.flex = '1';
+      title.style.minWidth = '0';
+      var del = _lcEl('span', 'lc-del', '\u2715');
+      del.title = 'Delete this chat';
+      del.addEventListener('click', async function(e) {
+        e.stopPropagation();
+        if (!confirm('Delete this chat and all its messages?')) return;
+        try { await api('DELETE', '/api/llm-chat/chats/' + chat.id); } catch (err) { toast('Delete failed: ' + err.message, true); return; }
+        if (_lcState.chatId === chat.id) { _lcState.chatId = null; var m = _lcMessagesEl(); if (m) m.innerHTML = ''; }
+        _lcLoadChats();
+      });
+      item.appendChild(title);
+      item.appendChild(del);
+      item.addEventListener('click', function() { _lcSelectChat(chat.id); });
+      list.appendChild(item);
+    });
+  } catch (e) {
+    list.appendChild(_lcEl('div', 'lc-empty', 'Could not load chats: ' + e.message));
+  }
+}
+
+async function _lcSelectChat(chatId) {
+  _lcState.chatId = chatId;
+  _lcLoadChats();
+  _lcLoadMessages();
+}
+
+async function _lcLoadMessages() {
+  var area = _lcMessagesEl();
+  if (!area || _lcState.chatId == null) return;
+  area.innerHTML = '';
+  try {
+    var data = await api('GET', '/api/llm-chat/chats/' + _lcState.chatId);
+    if (!data.messages || !data.messages.length) {
+      area.appendChild(_lcEl('div', 'lc-empty', 'No messages yet. Pull some projects into context, then ask away.'));
+      return;
+    }
+    data.messages.forEach(function(m) {
+      if (m.role === 'context') {
+        var meta = m.meta || {};
+        var names = (meta.projects || []).join(', ');
+        var text = '\uD83D\uDCE2 Context: ' + names +
+          ' \u2014 ' + (meta.entries || 0) + ' entries, ' + (meta.days || 0) + ' workflow days' +
+          (meta.truncated ? ' (truncated)' : '');
+        area.appendChild(_lcEl('div', 'lc-context', text));
+        return;
+      }
+      var bubble = _lcEl('div', 'lc-msg ' + m.role);
+      bubble.appendChild(_lcEl('span', 'lc-role', m.role === 'user' ? 'You' : 'Assistant'));
+      bubble.appendChild(document.createTextNode(m.content || ''));
+      area.appendChild(bubble);
+    });
+    area.scrollTop = area.scrollHeight;
+  } catch (e) {
+    area.appendChild(_lcEl('div', 'lc-empty', 'Could not load messages: ' + e.message));
+  }
+}
+
+async function _lcLoadProjects() {
+  var list = document.getElementById('lc-projects-list');
+  if (!list) return;
+  try {
+    var data = await api('GET', '/api/workflow/projects');
+    var projects = (data && data.projects) || [];
+    list.innerHTML = '';
+    if (!projects.length) {
+      list.appendChild(_lcEl('div', 'lc-empty', 'No projects found yet.'));
+      return;
+    }
+    projects.forEach(function(p) {
+      var label = _lcEl('label');
+      var cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.value = p.name;
+      label.appendChild(cb);
+      label.appendChild(document.createTextNode(p.name + (p.day_count ? ' (' + p.day_count + ' days)' : '')));
+      list.appendChild(label);
+    });
+    _lcState.projectsLoaded = true;
+  } catch (e) {}
+}
+
+async function _lcPullContext() {
+  var list = document.getElementById('lc-projects-list');
+  var status = document.getElementById('lc-pull-status');
+  var btn = document.getElementById('lc-pull-btn');
+  if (_lcState.chatId == null) {
+    if (status) status.textContent = 'Start a chat first.';
+    return;
+  }
+  if (!list) return;
+  var checked = Array.prototype.filter.call(
+    list.querySelectorAll('input[type="checkbox"]:checked'),
+    function(cb) { return cb.checked; }
+  ).map(function(cb) { return cb.value; });
+  if (!checked.length) {
+    if (status) status.textContent = 'Tick at least one project first.';
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = 'Pulling...'; }
+  try {
+    var data = await api('POST', '/api/llm-chat/chats/' + _lcState.chatId + '/context', { projects: checked });
+    if (status) {
+      status.textContent = 'Pulled ' + data.entries + ' entries, ' + data.days + ' workflow days' +
+        (data.truncated ? ' \u2014 truncated at ' + data.chars + ' characters' : '') + '.';
+    }
+    _lcLoadMessages();
+    _lcLoadChats();
+  } catch (e) {
+    if (status) status.textContent = 'Pull failed: ' + e.message;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Pull into context'; }
+  }
+}
+
+async function _lcRefreshModelGating() {
+  var startBtn = document.getElementById('lc-start-btn');
+  if (!startBtn) return;
+  try {
+    var s = await api('GET', '/api/llm/status');
+    startBtn.disabled = !(s && s.host_up === true);
+  } catch (e) {}
+}
+
+async function _lcModelAction(action, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    var resp = await fetch('/api/llm/' + action, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    });
+    var data = null;
+    try { data = await resp.json(); } catch (e) { data = null; }
+    if (!resp.ok) {
+      toast((data && data.reason) || ('Request failed (HTTP ' + resp.status + ')'), true);
+    } else if (action === 'wake') {
+      toast('Wake requested \u2014 workstation waking...');
+    } else {
+      toast('Model start requested \u2014 this can take minutes...');
+    }
+  } catch (e) {
+    toast('Request failed: ' + e.message, true);
+  }
+  _lcRefreshModelGating();
+}
+
+async function _lcSend() {
+  if (_lcState.inFlight) return;
+  var input = document.getElementById('lc-input');
+  var err = document.getElementById('lc-error');
+  var modelActions = document.getElementById('lc-model-actions');
+  var sendBtn = document.getElementById('lc-send');
+  if (_lcState.chatId == null) {
+    if (err) { err.textContent = 'Start a chat first.'; err.style.display = 'block'; }
+    return;
+  }
+  var content = input ? input.value.trim() : '';
+  if (!content) return;
+  _lcState.inFlight = true;
+  if (sendBtn) { sendBtn.disabled = true; sendBtn.textContent = 'Thinking...'; }
+  if (err) { err.textContent = ''; err.style.display = 'none'; }
+  if (modelActions) modelActions.classList.remove('show');
+  try {
+    var resp = await fetch('/api/llm-chat/chats/' + _lcState.chatId + '/messages', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: content })
+    });
+    var data = null;
+    try { data = await resp.json(); } catch (e) { data = null; }
+    if (!resp.ok) {
+      if (err) {
+        err.textContent = (data && typeof data.detail === 'string' && data.detail) || ('Request failed (HTTP ' + resp.status + ')');
+        err.style.display = 'block';
+      }
+      if (resp.status === 503 && modelActions) {
+        modelActions.classList.add('show');
+        _lcRefreshModelGating();
+      }
+      return;
+    }
+    if (input) input.value = '';
+    _lcLoadMessages();
+    _lcLoadChats();
+  } catch (e) {
+    if (err) { err.textContent = 'Request failed: ' + e.message; err.style.display = 'block'; }
+  } finally {
+    _lcState.inFlight = false;
+    if (sendBtn) { sendBtn.disabled = false; sendBtn.textContent = 'Send'; }
+  }
+}
+
+async function _lcNewChat() {
+  try {
+    var chat = await api('POST', '/api/llm-chat/chats', {});
+    _lcSelectChat(chat.id);
+  } catch (e) {
+    toast('Could not start a chat: ' + e.message, true);
+  }
+}
+
+async function renderLLMChat(el) {
+  var title = document.getElementById('page-title');
+  if (title) title.textContent = 'LLM Chat';
+  _lcInjectStyles();
+  el.innerHTML =
+    '<div class="lc-wrap">' +
+    '  <div class="lc-side">' +
+    '    <button class="btn primary" id="lc-new" style="width:100%">+ New chat</button>' +
+    '    <div class="lc-chat-list" id="lc-chat-list"></div>' +
+    '  </div>' +
+    '  <div class="lc-main">' +
+    '    <div class="lc-projects">' +
+    '      <div class="lc-section-label">Projects (whole lab history)</div>' +
+    '      <div class="lc-projects-list" id="lc-projects-list"></div>' +
+    '      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+    '        <button class="btn" id="lc-pull-btn">Pull into context</button>' +
+    '        <span class="lc-empty" id="lc-pull-status"></span>' +
+    '      </div>' +
+    '    </div>' +
+    '    <div class="lc-messages" id="lc-messages"></div>' +
+    '    <div class="lc-error" id="lc-error" style="display:none"></div>' +
+    '    <div class="lc-model-actions" id="lc-model-actions">' +
+    '      <button class="btn" id="lc-wake-btn">Wake workstation</button>' +
+    '      <button class="btn primary" id="lc-start-btn" disabled>Start model</button>' +
+    '    </div>' +
+    '    <div class="lc-composer">' +
+    '      <textarea id="lc-input" rows="3" placeholder="Ask a follow-up... (Enter to send, Shift+Enter for a new line)"></textarea>' +
+    '      <button class="btn primary" id="lc-send">Send</button>' +
+    '    </div>' +
+    '  </div>' +
+    '</div>';
+
+  document.getElementById('lc-new').addEventListener('click', _lcNewChat);
+  document.getElementById('lc-pull-btn').addEventListener('click', _lcPullContext);
+  document.getElementById('lc-send').addEventListener('click', _lcSend);
+  var wakeBtn = document.getElementById('lc-wake-btn');
+  wakeBtn.addEventListener('click', function() { _lcModelAction('wake', wakeBtn); });
+  var startBtn = document.getElementById('lc-start-btn');
+  startBtn.addEventListener('click', function() { _lcModelAction('llm-start', startBtn); });
+  var input = document.getElementById('lc-input');
+  input.addEventListener('keydown', function(e) {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); _lcSend(); }
+  });
+
+  if (!_lcState.projectsLoaded) _lcLoadProjects();
+  await _lcLoadChats();
+  if (_lcState.chatId == null) {
+    var area = _lcMessagesEl();
+    if (area) area.appendChild(_lcEl('div', 'lc-empty', 'Pick a chat on the left, or start a new one. Pull projects into context first if you want the model to know your lab history.'));
+  } else {
+    _lcLoadMessages();
+  }
+}
+
+registerView('llm_chat', renderLLMChat, { wide: true });
 
 
 // ── settings.js ──
@@ -43557,6 +46549,7 @@ registerView('settings', renderSettings);
   var LS = 'lab_shortcuts';
   var ACTIONS = [
     { id: 'search',   label: 'Search everything',                           where: 'Everywhere',                              ctx: 'global', def: 'Mod+K',           mod: true  },
+    { id: 'askllm',   label: 'Ask the LLM',                                 where: 'Everywhere',                              ctx: 'global', def: 'Ctrl+Shift+A',    mod: true  },
     { id: 'primers',  label: 'Primer list (in the DNA manager: options bar)', where: 'Everywhere',                            ctx: 'global', def: 'Alt+P',           mod: true  },
     { id: 'popwf',   label: 'Workflow popup',   where: 'Everywhere: the Workflow page in a movable popup',     ctx: 'global', def: 'Alt+W',           mod: true  },
     { id: 'popcirc', label: 'Circuits popup',   where: 'Everywhere: the Circuit designer in a movable popup',  ctx: 'global', def: 'Alt+C',           mod: true  },
@@ -43807,7 +46800,7 @@ registerView('settings', renderSettings);
   function refreshAll() {
     try { if (typeof _refreshGlobalProjects === 'function') _refreshGlobalProjects(); } catch (e) { /* next boot */ }
     try { if (typeof _wfLoadKnownProjects === 'function') _wfLoadKnownProjects(); } catch (e) { /* next visit */ }
-    try { if (typeof loadView === 'function') loadView(); } catch (e) { /* next visit */ }
+    try { if (typeof loadView === 'function') loadView(); } catch (e) { /* the page works without the buttons */ }
   }
   function setShow(on) { try { localStorage.setItem(LS, on ? '1' : '0'); } catch (e) { /* this visit only */ } refreshAll(); }
 
@@ -44010,7 +47003,7 @@ registerView('settings', renderSettings);
   window.addEventListener('message', function (e) {                    // a popup's frame passing a shortcut up
     if (e.origin !== location.origin || !e.data || e.data.lab !== 'shortcut') return;
     if (e.data.id === 'primers') { if (typeof window._pfToggle === 'function') window._pfToggle(); return; }
-    POPS.forEach(function (p) { if (p.id === e.data.id) toggle(p.key); });
+    POPS.forEach(function (p) { if (e.data.id === p.id) toggle(p.key); });
   });
   var oSet = window.setView;
   window.setView = function () { var r = oSet.apply(this, arguments); try { syncPause(); } catch (e) { /* the popup works without it */ } return r; };
