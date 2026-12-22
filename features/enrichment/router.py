@@ -5,16 +5,22 @@ import json, re, concurrent.futures, asyncio
 
 from core.database import get_db
 from core.ssh import elog, title_similarity
-from core.llm import call_llm_3090
+from core.llm import call_llm_3090, LLMUnavailable
 import core.ssh as _ssh
 
 router = APIRouter(prefix="/api", tags=["enrichment"])
 
+# Last LLMUnavailable reason from a run, surfaced via /api/enrich-status
+# so the UI can offer Wake / Start model instead of just a toast.
+_enrich_error: str = ""
+
 
 async def run_enrichment():
+    global _enrich_error
     if _ssh.enrich_running:
         return
     _ssh.enrich_running = True
+    _enrich_error = ""
     try:
         elog("Starting lab notes enrichment...")
 
@@ -53,6 +59,8 @@ async def run_enrichment():
                             (result, datetime.utcnow().isoformat(), entry["id"]))
                         conn.commit()
                     filled += 1
+            except LLMUnavailable:
+                raise
             except Exception as e:
                 elog(f"  Entry {entry['id']} failed: {e}")
         elog(f"Filled {filled}/{len(empty_entries)} entries")
@@ -83,6 +91,8 @@ async def run_enrichment():
                             (summary, datetime.utcnow().isoformat(), entry["id"]))
                         conn.commit()
                     summarised += 1
+            except LLMUnavailable:
+                raise
             except Exception as e:
                 elog(f"  Summary {entry['id']} failed: {e}")
         elog(f"Summarised {summarised}/{len(unsummarised)} entries")
@@ -111,7 +121,7 @@ async def run_enrichment():
                 if match:
                     data = json.loads(match.group())
                     result_type = data.get("result_type", "note")
-                    result_group = data.get("group", "")
+                    result_group = data.get("result_group", "")
                     analysis = data.get("analysis", content)
                     title = data.get("title", content[:60])
                     now = datetime.utcnow().isoformat()
@@ -124,7 +134,7 @@ async def run_enrichment():
                                 (title, result_group, "Notes", date, analysis, now, now))
                             conn.commit()
                             entry_id = cur.lastrowid
-                    if result_type == "reminder":
+                    elif result_type == "reminder":
                         with get_db() as conn:
                             conn.execute(
                                 "INSERT INTO reminders (text,due_date,done,source,created) VALUES (?,?,?,?,?)",
@@ -136,6 +146,8 @@ async def run_enrichment():
                             (result_type, result_group, entry_id, analysis, item["id"]))
                         conn.commit()
                     processed += 1
+            except LLMUnavailable:
+                raise
             except Exception as e:
                 elog(f"  Scratch {item['id']} failed: {e}")
         elog(f"Processed {processed}/{len(pending_scratch)} scratch items")
@@ -179,6 +191,8 @@ async def run_enrichment():
                                 "INSERT INTO project_summaries (group_name,summary,next_steps,updated) VALUES (?,?,?,?)",
                                 (group, data.get("summary", ""), json.dumps(data.get("next_steps", [])), now))
                         conn.commit()
+            except LLMUnavailable:
+                raise
             except Exception as e:
                 elog(f"  Summary for {group} failed: {e}")
         elog("Project summaries done")
@@ -241,12 +255,17 @@ async def run_enrichment():
                         new_protocols += 1
                         elog(f"  New protocol: {ptitle}")
                     elog(f"Extracted {new_protocols} new protocols")
+            except LLMUnavailable:
+                raise
             except Exception as e:
                 elog(f"  Protocol extraction failed: {e}")
         else:
             elog("No candidate entries for protocol extraction")
 
         elog("Enrichment complete!")
+    except LLMUnavailable as e:
+        _enrich_error = str(e)
+        elog(f"Enrichment stopped \u2014 model unavailable: {e}")
     except Exception as e:
         elog(f"Enrichment failed: {e}")
     finally:
@@ -275,6 +294,7 @@ async def enrich_status():
     return {
         "enrichment_running": _ssh.enrich_running,
         "recent_log": _ssh.enrich_log,
+        "error": _enrich_error,
     }
 
 @router.get("/enrich-log")
