@@ -1,0 +1,466 @@
+"""CDS scanning across the DNA manager, with amino-acid-level matching.
+
+Two stages:
+
+1. **Scan.** Every plasmid (or whatever sources are asked for) is read for
+   coding sequences, two independent ways:
+     - CDS features annotated in its .gb file, and
+     - a de novo ATG-to-stop scan in all six frames (cloning's `find_orfs`,
+       which already handles circular wrap-around).
+   The two are reconciled, so each result says whether it is annotated, found
+   only by the ORF scan, or both. That disagreement is the interesting part:
+   an unannotated ORF is something not yet labelled, and an annotation whose
+   ORF does not close cleanly is a frameshift or a wrong boundary.
+
+2. **Match.** Each CDS is compared against every coding sequence found
+   anywhere else in the DNA manager **at the amino acid level**, not the
+   nucleotide level. That is the whole trick: a codon-optimised gBlock has a
+   completely different nucleotide sequence but an identical protein, so it
+   falls out of an exact AA comparison with no alignment and no fuzzy
+   threshold to tune. Nucleotides are then used only to separate "the same
+   clone" from "the same protein, different codons".
+
+Deliberate limit: comparisons are position-for-position, so same-length
+variants (point mutants, alanine scans) and clean truncations are classified,
+while an internal indel that shifts every downstream residue is not. Catching
+those needs a real alignment, which is a bigger job and a lot more false
+positives on short CDSs.
+"""
+
+# Relations, ordered most to least specific. The UI groups by these.
+RELATIONS = [
+    "identical",        # same protein AND same DNA — the same sequence
+    "codon_optimised",  # same protein, different DNA
+    "alanine_scan",     # same length, every difference is a substitution TO Ala
+    "alanine_revert",   # same length, every difference is FROM Ala
+    "point_mutant",     # same length, a handful of substitutions
+    "truncation",       # candidate is a clean prefix/suffix of the reference
+    "extension",        # reference is a clean prefix/suffix of the candidate
+    "fragment",         # candidate sits wholly inside the reference
+]
+
+
+def _lazy_cloning():
+    """Imported lazily: features/cloning/router.py is heavy, and this module
+    is also imported by tooling that has no need for it."""
+    from features.cloning.router import find_orfs, _reverse_complement, _translate_seq
+    return find_orfs, _reverse_complement, _translate_seq
+
+
+def revcomp(seq):
+    _, rc, _ = _lazy_cloning()
+    return rc(seq)
+
+
+# ── stage 1: collecting coding sequences ─────────────────────────────────────
+
+def annotated_cds(path):
+    """Every CDS feature in a .gb file, with its name, nucleotides and strand.
+
+    Unlike the router's `_parse_gb_file`, which stops at the first CDS, this
+    returns all of them — a plasmid routinely carries a marker, an origin and
+    the insert, and the insert is rarely first.
+    """
+    out = []
+    try:
+        from Bio import SeqIO
+    except ImportError:
+        return out
+    import os
+    if not path or not os.path.isfile(path):
+        return out
+    try:
+        records = list(SeqIO.parse(path, "genbank"))
+    except Exception:
+        return out
+    if not records:
+        return out
+    rec = records[0]
+    for feat in rec.features:
+        if feat.type != "CDS":
+            continue
+        try:
+            nt = str(feat.location.extract(rec.seq)).upper()
+        except Exception:
+            continue
+        if len(nt) < 6:
+            continue
+        name = ""
+        for key in ("gene", "label", "product", "note"):
+            vals = feat.qualifiers.get(key)
+            if vals:
+                name = str(vals[0])
+                break
+        strand = -1 if getattr(feat.location, "strand", 1) == -1 else 1
+        out.append({
+            "name": name or "unnamed CDS",
+            "nt": nt,
+            "strand": strand,
+            "start": int(feat.location.start) + 1,   # 1-based inclusive
+            "end": int(feat.location.end),
+        })
+    return out
+
+
+def translate_nt(nt):
+    """Translate to the first stop; returns ('' , False) if nothing usable."""
+    _, _, translate = _lazy_cloning()
+    nt = (nt or "").upper()
+    nt = nt[:len(nt) - len(nt) % 3]
+    if not nt:
+        return "", False
+    prot = translate(nt)
+    had_stop = "*" in prot
+    # Everything up to the first stop. An internal stop means the annotation
+    # is wrong or the frame is off; the caller is told via had_stop.
+    prot = prot.split("*")[0]
+    return prot, had_stop
+
+
+def _overlaps(a0, a1, b0, b1):
+    return max(0, min(a1, b1) - max(a0, b0))
+
+
+def collect_cds(record, min_aa=50, include_unannotated=True, max_orfs=200,
+                suppress_overlapping=True):
+    """All coding sequences in one DNA record.
+
+    `record` needs: kind, id, name, sequence, circular, gb_path.
+    Returns a list of CDS dicts keyed for later matching.
+    """
+    find_orfs, rc, _ = _lazy_cloning()
+    seq = (record.get("sequence") or "").upper()
+    results = []
+    seen = {}      # protein -> index in results, to merge the two sources
+
+    def add(entry):
+        prot = entry["protein"]
+        if len(prot) < min_aa:
+            return
+        if prot in seen:
+            # Same protein found by both routes: keep the annotation's name
+            # and coordinates, but record that the ORF scan agrees.
+            prior = results[seen[prot]]
+            prior["sources"] = sorted(set(prior["sources"]) | set(entry["sources"]))
+            if entry.get("name") and not prior.get("name"):
+                prior["name"] = entry["name"]
+            return
+        seen[prot] = len(results)
+        results.append(entry)
+
+    # --- annotated CDS features
+    for feat in annotated_cds(record.get("gb_path")):
+        prot, had_stop = translate_nt(feat["nt"])
+        if not prot:
+            continue
+        issues = []
+        if len(feat["nt"]) % 3:
+            issues.append("Length %d nt is not a multiple of 3." % len(feat["nt"]))
+        if not had_stop:
+            issues.append("No stop codon inside the annotated feature.")
+        # An internal stop shows up as a translation shorter than the feature.
+        if had_stop and len(prot) * 3 + 3 < len(feat["nt"]) - 2:
+            issues.append("Internal stop codon — frame or boundary looks wrong.")
+        add({
+            "name": feat["name"],
+            "protein": prot,
+            "nt": feat["nt"],
+            "strand": feat["strand"],
+            "start": feat["start"],
+            "end": feat["end"],
+            "aa_len": len(prot),
+            "sources": ["annotation"],
+            "issues": issues,
+        })
+
+    # Spans of the CDSs the file already annotates. An ORF-scan hit lying
+    # across one of these is almost always an artefact of reading the same
+    # DNA in another frame or on the other strand, so it is dropped rather
+    # than listed as a discovery.
+    annotated_spans = [(r["start"] - 1, r["end"]) for r in results if r.get("start")]
+
+    # --- de novo ATG -> stop scan
+    if include_unannotated and seq:
+        try:
+            orfs = find_orfs(seq, min_length=max(min_aa * 3, 60),
+                             circular=bool(record.get("circular")))
+        except Exception:
+            orfs = []
+        for orf in orfs[:max_orfs]:
+            prot = (orf.get("protein") or "").rstrip("*")
+            if not prot:
+                continue
+            strand = -1 if orf.get("direction") == -1 else 1
+            start, end = orf.get("start"), orf.get("end")
+            if start is None or end is None:
+                continue
+            # find_orfs maps reverse frames back with % len, so an ORF that
+            # crosses position 1 of a circular sequence comes back with
+            # start > end. That is a real ORF, not a bug, but it occupies two
+            # disjoint spans on the top strand and cannot be stored as one
+            # linear coding region.
+            wraps = end <= start
+            try:
+                fwd = (seq[start:] + seq[:end]) if wraps else seq[start:end]
+                nt = fwd if strand == 1 else rc(fwd)
+            except Exception:
+                nt = ""
+            if suppress_overlapping and prot not in seen:
+                if wraps:
+                    segs = [(start, len(seq)), (0, end)]
+                else:
+                    segs = [(start, end)]
+                span = max(1, sum(b - a for a, b in segs))
+                hit = sum(_overlaps(a, b, a0, a1)
+                          for a, b in segs for a0, a1 in annotated_spans)
+                if hit >= 0.5 * span:
+                    continue
+            add({
+                "name": "",
+                "protein": prot,
+                "nt": nt,
+                "strand": strand,
+                "start": (start or 0) + 1,
+                "end": end,
+                "aa_len": len(prot),
+                "sources": ["orf_scan"],
+                "wraps": wraps,
+                "issues": (["Spans the origin of the circular sequence, so it covers two "
+                            "separate spans on the top strand."] if wraps else []),
+            })
+
+    for i, r in enumerate(results):
+        r["cds_index"] = i
+        r["source_kind"] = record.get("kind")
+        r["source_id"] = record.get("id")
+        r["source_name"] = record.get("name") or ""
+        r["source_project"] = record.get("project") or ""
+        r["key"] = "%s:%s:%d" % (record.get("kind"), record.get("id"), i)
+    return results
+
+
+# ── stage 2: amino-acid-level classification ─────────────────────────────────
+
+def classify(ref_protein, ref_nt, cand_protein, cand_nt, max_subs=25,
+             min_fragment_aa=40, min_identity=70.0):
+    """How a candidate protein relates to a reference protein.
+
+    Returns (relation, substitutions, identity_percent) or (None, None, None)
+    when the two are unrelated by these rules.
+
+    Substitutions are 1-based [{position, from, to}].
+    """
+    if not ref_protein or not cand_protein:
+        return None, None, None
+
+    if ref_protein == cand_protein:
+        # Same protein. Nucleotides decide whether it is the same sequence or
+        # a re-coded version of it — this is the codon-optimisation case.
+        same_dna = bool(ref_nt) and bool(cand_nt) and ref_nt.upper() == cand_nt.upper()
+        return ("identical" if same_dna else "codon_optimised"), [], 100.0
+
+    if len(ref_protein) == len(cand_protein):
+        diffs = [{"position": i + 1, "from": a, "to": b}
+                 for i, (a, b) in enumerate(zip(ref_protein, cand_protein)) if a != b]
+        if not diffs or len(diffs) > max_subs:
+            return None, None, None
+        identity = round(100.0 * (len(ref_protein) - len(diffs)) / len(ref_protein), 2)
+        if identity < min_identity:
+            return None, None, None
+        # Alanine scanning: every change is TO alanine. Checked before the
+        # generic point-mutant case because it is the more specific claim.
+        if all(d["to"] == "A" for d in diffs):
+            return "alanine_scan", diffs, identity
+        if all(d["from"] == "A" for d in diffs):
+            return "alanine_revert", diffs, identity
+        return "point_mutant", diffs, identity
+
+    # Different lengths: only clean containment is classified. An internal
+    # indel would shift every downstream residue and needs real alignment.
+    short, long_ = sorted((cand_protein, ref_protein), key=len)
+    if len(short) < min_fragment_aa:
+        return None, None, None
+    # For containment the "identity" is really coverage: how much of the
+    # longer protein the shorter one accounts for. A short peptide sitting
+    # inside a 900 aa ORF scores ~20% and means nothing, so the floor
+    # matters more here than for substitution relations.
+    identity = round(100.0 * len(short) / len(long_), 2)
+    if identity < min_identity:
+        return None, None, None
+    if long_.startswith(short) or long_.endswith(short):
+        rel = "truncation" if len(cand_protein) < len(ref_protein) else "extension"
+        return rel, [], identity
+    if short in long_:
+        return "fragment", [], identity
+    return None, None, None
+
+
+# ── standard parts ───────────────────────────────────────────────────────────
+
+_std_cache = {"mtime": None, "index": {}}
+
+
+def standard_part_index():
+    """Protein sequence -> name, for the CDSs in cloning's bundled feature
+    library (AmpR, KanR, lacI, araC, EGFP, rop ...).
+
+    Used only to NAME a recognised part. It is a short curated list and does
+    not include, say, lacZ, so it is not reliable as the filter — occurrence
+    count across the user's own records is. A fluorescent protein living in
+    this same list is another reason not to filter on it.
+    """
+    import os, json
+    try:
+        from features.cloning.autoannotate import LIB_PATH
+    except Exception:
+        return {}
+    try:
+        m = os.path.getmtime(LIB_PATH)
+    except OSError:
+        return {}
+    if _std_cache["mtime"] == m:
+        return _std_cache["index"]
+    index = {}
+    try:
+        with open(LIB_PATH, "r", encoding="utf-8") as fh:
+            feats = json.load(fh).get("features", [])
+    except Exception:
+        feats = []
+    for feat in feats:
+        if (feat.get("type") or "") != "CDS":
+            continue
+        prot, _ = translate_nt(feat.get("seq") or "")
+        if len(prot) >= 20:
+            index[prot] = feat.get("name") or "standard part"
+    _std_cache.update(mtime=m, index=index)
+    return index
+
+
+def _std_name(protein, index):
+    """Exact hit, else a containment check — a library CDS may carry a few
+    extra codons, or the user's copy may be tagged."""
+    if protein in index:
+        return index[protein]
+    for seq, name in index.items():
+        if len(protein) >= 20 and (protein in seq or seq in protein):
+            shorter, longer = sorted((protein, seq), key=len)
+            if len(shorter) >= 0.8 * len(longer):
+                return name
+    return ""
+
+
+# ── grouping ─────────────────────────────────────────────────────────────────
+
+def group_by_protein(entries):
+    """Collapse CDS entries that are the same protein into one.
+
+    The same marker sitting in twenty plasmids was previously twenty rows,
+    each with its own near-identical match list. One row with twenty
+    occurrences is both shorter and more informative, because the occurrence
+    count is itself the signal that it is backbone.
+    """
+    groups = {}
+    order = []
+    for e in entries:
+        prot = e["protein"]
+        g = groups.get(prot)
+        if g is None:
+            g = {
+                "protein": prot,
+                "aa_len": e["aa_len"],
+                "nt": e.get("nt") or "",
+                "name": e.get("name") or "",
+                "strand": e.get("strand", 1),
+                "start": e.get("start"),
+                "end": e.get("end"),
+                "key": e["key"],
+                "wraps": bool(e.get("wraps")),
+                "sources": list(e.get("sources") or []),
+                "issues": list(e.get("issues") or []),
+                "occurrences": [],
+                "record_keys": set(),
+            }
+            groups[prot] = g
+            order.append(prot)
+        if not g["name"] and e.get("name"):
+            # Prefer a real annotation name over the first unnamed ORF.
+            g["name"] = e["name"]
+            g["key"], g["start"], g["end"] = e["key"], e.get("start"), e.get("end")
+            g["strand"] = e.get("strand", 1)
+            g["wraps"] = bool(e.get("wraps"))
+        g["sources"] = sorted(set(g["sources"]) | set(e.get("sources") or []))
+        for msg in (e.get("issues") or []):
+            if msg not in g["issues"]:
+                g["issues"].append(msg)
+        g["record_keys"].add((e["source_kind"], e["source_id"]))
+        g["occurrences"].append({
+            "kind": e["source_kind"], "id": e["source_id"],
+            "name": e["source_name"], "project": e["source_project"],
+            "cds_name": e.get("name") or "", "start": e.get("start"),
+            "end": e.get("end"), "strand": e.get("strand", 1),
+        })
+    out = []
+    for prot in order:
+        g = groups[prot]
+        g["occurrence_count"] = len(g["record_keys"])
+        out.append(g)
+    return out
+
+
+def match_cds(reference, catalogue, max_subs=25, max_matches=40, min_identity=70.0):
+    """Related coding sequences elsewhere in the library, grouped by protein.
+
+    `reference` is a group from `group_by_protein`. Records the reference
+    itself occupies are skipped, and candidates sharing a protein are merged
+    into ONE match listing every record it sits in — otherwise a marker
+    present in twenty plasmids produced twenty identical match rows.
+    """
+    ref_prot = reference["protein"]
+    ref_nt = reference.get("nt") or ""
+    own = reference.get("record_keys") or set()
+    by_protein = {}
+    for cand in catalogue:
+        if cand["protein"] == ref_prot and (cand["source_kind"], cand["source_id"]) in own:
+            continue
+        if (cand["source_kind"], cand["source_id"]) in own:
+            continue
+        rel, diffs, identity = classify(ref_prot, ref_nt, cand["protein"],
+                                        cand.get("nt") or "", max_subs=max_subs,
+                                        min_identity=min_identity)
+        if not rel:
+            continue
+        g = by_protein.get(cand["protein"])
+        if g is None:
+            g = {
+                "relation": rel,
+                "identity_percent": identity,
+                "substitutions": diffs or [],
+                "substitution_count": len(diffs or []),
+                "aa_len": cand["aa_len"],
+                "cds_name": cand.get("name") or "",
+                "records": [],
+                "_seen": set(),
+            }
+            by_protein[cand["protein"]] = g
+        elif rel == "identical" and g["relation"] == "codon_optimised":
+            # Same protein reached by two routes: prefer the stronger claim.
+            g["relation"] = "identical"
+        rk = (cand["source_kind"], cand["source_id"])
+        if rk in g["_seen"]:
+            continue
+        g["_seen"].add(rk)
+        g["records"].append({
+            "kind": cand["source_kind"], "id": cand["source_id"],
+            "name": cand["source_name"], "project": cand["source_project"],
+            "cds_name": cand.get("name") or "", "key": cand["key"],
+        })
+    out = []
+    for g in by_protein.values():
+        g.pop("_seen", None)
+        g["record_count"] = len(g["records"])
+        g["name"] = g["records"][0]["name"] if g["records"] else ""
+        out.append(g)
+    order = {r: i for i, r in enumerate(RELATIONS)}
+    out.sort(key=lambda m: (order.get(m["relation"], 99), m["substitution_count"],
+                            -m["record_count"]))
+    return out[:max_matches]

@@ -456,6 +456,10 @@ def _validate_protein(seq):
     return seq
 
 
+CHAIN_IDS = "ABCDEFGH"
+MAX_COPIES = len(CHAIN_IDS)
+
+
 def _int_param(value, default, lo, hi):
     try:
         return max(lo, min(hi, int(value)))
@@ -468,13 +472,20 @@ def _make_yaml(name, sequence, settings):
     samples = _int_param(settings.get("diffusion_samples"), 1, 1, 20)
     seed = _int_param(settings.get("seed"), 42, 0, 999999)
     msa = "auto" if settings.get("use_msa", True) else "single_sequence"
-    lines = [
-        "version: 1",
-        "sequences:",
-        "  - protein:",
-        "      id: A",
-        "      sequence: " + sequence,
-        "      msa: " + msa,
+    # `copies` drives homo-oligomer runs: a dimer is literally the same
+    # sequence written twice under two chain ids. Boltz has no "count"
+    # key, so the block is repeated. copies=1 reproduces the old output
+    # byte-for-byte, so existing jobs are unaffected.
+    copies = _int_param(settings.get("copies"), 1, 1, MAX_COPIES)
+    lines = ["version: 1", "sequences:"]
+    for i in range(copies):
+        lines += [
+            "  - protein:",
+            "      id: " + CHAIN_IDS[i],
+            "      sequence: " + sequence,
+            "      msa: " + msa,
+        ]
+    lines += [
         "settings:",
         "  recycle: %d" % recycle,
         "  diffusion_samples: %d" % samples,

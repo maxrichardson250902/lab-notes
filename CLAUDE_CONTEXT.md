@@ -809,3 +809,249 @@ Don't rewrite the whole file — do surgical `str_replace` edits.
 - static/features/pipeline.js block (pipeline-strands), inside the page closure like pipeline-plus: lanes drawn as soft bands with a vertical label behind the nodes (#pl-lanes, class pl-lane, computed from the node positions so they follow drags; toolbar toggle "Lanes", PL.lanes), plFit wrapped: with strands it uses the lane layout (same numbers as the backend) and zooms to fit; plImpDraw wrapped: a one-line note in the preview instead of a strand list. plImpGo sends strand.
 - Not done: the strand of a step cannot be edited in the step form after import (re-import, or tell the next chat to add a field); "Make linear" ignores strands.
 <!-- END (pipeline-strands) -->
+
+<!-- BEGIN (protein-library) -->
+## Protein library: cards, floating panels, 3D viewer, RCSB pull (added)
+
+**Backend — features/boltz/router.py**
+- `CHAIN_IDS = "ABCDEFGH"`, `MAX_COPIES = 8` (module constants).
+- `_make_yaml` now reads `settings["copies"]` and writes that many
+  `- protein:` blocks with ids A, B, C… Boltz has no `count:` key, so a
+  homo-oligomer is literally the same sequence repeated under new chain
+  ids. **`copies=1` reproduces the old output byte-for-byte**, so
+  existing jobs are unaffected. Clamped 1–8 by `_int_param`.
+- `parameters` on a job may now carry `copies` (int) and `intent`
+  (`monomer` | `aggregation` | `multimer`). `intent` is display-only —
+  the protein page uses it to label the run type in the jobs table.
+
+**Backend — features/protein/router.py**
+- `_protein_stats` gained `gravy`, `instability_index`,
+  `instability_verdict` via `_biopython_extras()` (Bio.SeqUtils
+  ProtParam). Biopython raises on non-standard residues including the
+  `X` our own translator emits, so those are stripped first and the
+  fields come back `None` with a warning rather than failing the call.
+- **Cached card stats** — `_STAT_COLUMNS` added to `proteins` by
+  `ensure_column`: `protein_seq, seq_hash, seq_len, kda, pi, ext_coeff,
+  aromaticity, gravy, instability, charge_pos, charge_neg, colour,
+  stats_updated, stats_note`. Needed because the library view shows
+  kDa/pI for every protein at once and computing live would re-read a
+  .gb file and re-translate per card per page load.
+  - `GET /api/protein/proteins` fills them **on first sight only**
+    (empty `stats_updated`), then serves the cache. Editing the
+    underlying DNA does NOT invalidate — that's deliberate.
+  - `POST /api/protein/stats/refresh` `{protein_id?}` recomputes one or
+    all. This is the only invalidation path. `seq_hash` is stored for a
+    future auto-invalidation but is not currently compared.
+  - `colour` is assigned round-robin from `CARD_COLOURS` by row id, so
+    a protein keeps its colour across reloads.
+- **RCSB bridge** (httpx, already a dependency; container needs
+  outbound HTTPS):
+  - `GET /api/protein/proteins/{id}/pdb-suggest?identity=&rows=` — runs
+    the cached translated sequence through RCSB's sequence-search
+    service. **`results_verbosity: "verbose"` is required** — the
+    default response has only `identifier` and `score`, no
+    `sequence_identity`. Returns `identity_percent`, `coverage_percent`
+    (alignment_length / query length), `evalue`, `title`, `total_hits`.
+  - `POST /api/protein/proteins/{id}/pdb-fetch` `{pdb_id}` — downloads
+    the mmCIF into `protein_structures` with source `RCSB <id>`.
+    Validates the body starts with `data_`, else a 200 carrying an HTML
+    error page would be stored and only fail later in the viewer.
+
+**Frontend — static/features/protein.js (full rewrite, ~1100 lines)**
+- Card library (`.pr-grid`): colour-striped "top trumps" tiles with a
+  6-cell stat grid, chips (stable/unstable, net charge, structure
+  count), search / project filter / sort, inline new-edit form.
+- **Event delegation, not inline onclick.** Controls carry
+  `data-act` / `data-id`; `_prRootClick` and `_prPanelClick` dispatch.
+  This sidesteps the `\x27` quoting rule in the gotchas above — there
+  are no handler attributes built from JS strings on this page.
+- Expanding a card opens a 3Dmol viewer inline (card goes
+  `grid-column:1/-1`). 3Dmol loads lazily from a 3-URL CDN fallback
+  chain (unpkg → jsdelivr → 3Dmol.org); it is ~1 MB and most visits
+  never expand a card.
+- Colour modes: entry colour, pLDDT, B-factor, chain, N→C.
+  **pLDDT and B-factor are the same column with opposite meanings** —
+  predicted models carry pLDDT 0–100 (high = good), experimental PDB
+  entries carry crystallographic B-factors (low = good). `_pvInspect`
+  picks the default from the source string and the B range, and the
+  legend warns when pLDDT colouring is applied to an RCSB file.
+- Three draggable floating panels (`#pr-panel-host`, position:fixed,
+  z-index 1200), acting on `_pr.activeId`: Boltz (monomer / self-dock
+  ×2 / dimer / trimer / tetramer / custom N / recycle-samples-seed-MSA),
+  Analyze (full stats + A280 of 1 mg/mL + sequence + Recompute),
+  Structures (list, upload, PDB fetch + suggest).
+- **The self-dock button is not an aggregation predictor.** Boltz has
+  no aggregation output. It submits `copies=2` and the panel tells the
+  user to read interchain ipTM as a self-association *proxy*. Don't
+  relabel it "aggregation score".
+- `_pv.text[sid]` caches fetched structure files and
+  `_prMountViewer` calls `viewer.clear()` before creating another —
+  a grid re-render destroys the canvas and forces a remount, so without
+  both, each search keystroke re-downloaded the file and leaked a WebGL
+  context (browsers cap live contexts around 16). Search is also
+  debounced 220 ms.
+
+**Not done / known limits**
+- Stats do not auto-invalidate when the linked DNA changes; `seq_hash`
+  is stored but unused. Recompute is manual.
+- 3Dmol comes from a CDN like SeqViz, so the viewer needs internet.
+  Self-hosting it under `static/` would remove that.
+- `pdb-suggest` returns at most 25 rows of what can be thousands of
+  hits, sorted by score, and ties are common (2000 exact hits for
+  ubiquitin).
+- The self-dock run does not parse ipTM out of the results for you —
+  you still open the confidence JSON yourself.
+<!-- END (protein-library) -->
+
+<!-- BEGIN (cds-scan) -->
+## CDS scan and AA-level variant matching (added)
+
+**features/protein/cds_scan.py** (new module)
+- `annotated_cds(path)` returns **every** CDS feature in a .gb with name,
+  nt, strand and 1-based coords. Note `_parse_gb_file` in router.py stops
+  at the first CDS — a plasmid usually carries a marker and an origin
+  before the insert, so don't reuse it here.
+- `collect_cds(record, ...)` gathers coding sequences two ways and merges
+  them by protein: annotated CDS features, and a de novo ATG→stop scan via
+  cloning's `find_orfs` (6 frames, circular-aware). Each result carries
+  `sources: ["annotation"]`, `["orf_scan"]` or both. The disagreement is
+  the point — an ORF with no annotation is unlabelled, and an annotation
+  the scan can't confirm is a frameshift or bad boundary (`issues`).
+- `classify(ref_protein, ref_nt, cand_protein, cand_nt)` — **matching is on
+  the PROTEIN, not nucleotides.** That is deliberate: a codon-optimised
+  gBlock has completely different DNA but an identical protein, so it is an
+  exact hit with no alignment and no fuzzy threshold. Nucleotides are then
+  used only to split `identical` (same DNA too) from `codon_optimised`.
+  Relations, most to least specific: identical, codon_optimised,
+  alanine_scan (every diff is a substitution TO Ala — checked before
+  point_mutant because it is the more specific claim), alanine_revert,
+  point_mutant, truncation, extension, fragment.
+- **Limit:** comparisons are position-for-position, so same-length variants
+  and clean prefix/suffix containment classify, but an internal indel
+  (which shifts every downstream residue) does not. That needs real
+  alignment.
+
+**features/protein/router.py**
+- `_SCAN_KINDS` (plasmid, kitpart, gblock, part) adds the circular flag and
+  .gb path that the ORF scan needs; `_scan_records` loads sequence from the
+  column, else the .gb file.
+- `POST /api/protein/cds-scan` `{sources?, targets?, min_aa?,
+  include_unannotated?, max_substitutions?, only_with_matches?}` → items
+  with matches, `relation_counts`, `skipped`, `catalogue_size`. The
+  catalogue is built ONCE over all kinds, then source CDSs are pulled from
+  it — scanning each record separately as source and target would double
+  the ORF work.
+- `POST /api/protein/from-cds` creates a protein row straight from a hit.
+- **`strand` column on `proteins`** (ensure_column, default 1). Needed
+  because `_translate_from_start` is forward-only, and roughly half the
+  ORFs in a plasmid are on the minus strand — without this they could not
+  be stored at all.
+  - **coding_start/coding_end are ALWAYS stored in forward coordinates**,
+    so they line up with a sequence viewer. `_translation_for_row` mirrors
+    the span onto the reverse complement when strand = -1:
+    forward `[s, e]` becomes `[L-e+1, L-s+1]`. Getting this wrong
+    translates a short junk peptide instead of the real CDS — it was a
+    real bug during the build, caught by a round-trip test.
+  - `_revcomp_dna` / `_COMPLEMENT` are local to this router so it does not
+    depend on the cloning router for revcomp.
+
+**static/features/protein.js**
+- Page now has two modes, `_prMode` = `library` | `cds`, as tabs in the
+  header. Kept as a mode rather than a nav item so core.js and
+  index.dev.html stay untouched.
+- CDS scan view: source toggles, min length, include-unannotated,
+  only-with-matches, results as cards with relation chips, substitution
+  lists (`P13A K41A M78A`), per-CDS "Create protein" / "Copy sequence".
+- **Grid density**: `_prCols` (default 6) drives
+  `grid-template-columns: repeat(var(--pr-cols), minmax(0,1fr))`, set as an
+  inline custom property on `.pr-page`. Persisted to `localStorage`
+  (`pr-cols`, wrapped in try/catch). `.pr-grid.dense` at ≥5 across trims
+  padding/type and hides the description. Media queries are declared LAST
+  in `_prStyles` so they override the column count on narrow screens.
+
+**Boltz straight from a scan hit**
+- `_prBoltzCds` binds the Boltz panel to a CDS scan item instead of a saved
+  protein row. `/api/boltz/submit` already accepts a raw `protein_sequence`,
+  so no backend change was needed and nothing is written to the library.
+- `_prCdsTarget` / `_prProteinTarget` normalise both into one shape the
+  panel renders from. Provenance goes into `source_ref`, e.g.
+  `plasmid #901 pTEST-sfGFP - sfGFP 401-883 (+)`, because there is no
+  protein row for the job to point at.
+- Opening Boltz from a library card, or closing the panel, clears the
+  binding — otherwise the panel would silently keep submitting the CDS.
+- **`AA_LETTERS` in the boltz router is the standard 20 and rejects `X`**,
+  which our translator emits for an ambiguous codon. The panel checks for
+  non-standard residues up front and shows a warning with no submit
+  buttons, rather than letting the POST fail with a vague error.
+- A CDS submit refreshes the jobs list but does NOT call `_prReload()`,
+  which would re-render the page and throw away the scan results.
+
+**Noise control (added after first real run — it surfaced every backbone
+part once per plasmid)**
+- `group_by_protein(entries)` collapses CDS entries with the SAME protein
+  into one row carrying `occurrences` + `occurrence_count`. Previously a
+  marker in twenty plasmids was twenty rows with twenty near-identical
+  match lists.
+- `match_cds` now groups candidates by protein too, so one match lists
+  every record it sits in (`records`, `record_count`) instead of one match
+  row per record. It skips every record the reference itself occupies.
+- **`common_threshold` (default 4) + `hide_common` (default on)** is the
+  real backbone filter: a protein in that many source records or more is
+  treated as vector backbone and hidden. Occurrence count is used rather
+  than a curated list because it adapts to whatever vectors are in use —
+  `feature_library.json` holds only 16 features / 8 CDSs (AmpR, TetR,
+  KanR, NeoR/KanR, EGFP, lacI, araC, rop) and has **no lacZ**.
+- `standard_part_index()` / `_std_name()` match against that bundled
+  library to NAME a recognised part (shown as a chip). `hide_standard_parts`
+  exists but defaults OFF, because EGFP is in that same library and
+  reporters should stay visible — filtering on it would hide GFP.
+- `suppress_overlapping` (default on) drops ORF-scan hits overlapping an
+  annotated CDS by >=50% of their span. Those are the same DNA read in
+  another frame or on the other strand, not discoveries. On a test set this
+  took 13 unique proteins down to 7.
+- Ordering is now by `occurrence_count` ascending — the one-off insert you
+  care about sorts above anything that looks like backbone.
+
+**Origin-spanning ORFs (bug found in real use)**
+- `find_orfs` maps reverse frames back with `% slen`, so an ORF crossing
+  position 1 of a circular sequence returns **start > end** (e.g. 739 to
+  138). That is a real ORF, not a coordinate bug, but it occupies two
+  disjoint spans on the top strand.
+- Symptom before the fix: "Create protein" failed with the cryptic
+  `coding_end must be after coding_start` from `_validate_coding`, and the
+  CDS's nucleotides were silently dropped (the old extraction required
+  `end > start`), so identical-vs-codon_optimised could not be told apart
+  for those entries.
+- Now: `collect_cds` sets `wraps` and extracts the nt as
+  `seq[start:] + seq[:end]` (then revcomp on the minus strand); overlap
+  suppression tests both segments; the item carries an `issues` note and a
+  "spans origin" chip; "Create protein" is disabled for them with a reason
+  in the tooltip, and `from-cds` returns a message explaining why rather
+  than the validator's wording.
+- **A protein row stores ONE linear coding span**, so these genuinely
+  cannot be saved. Boltz still works on them, because that path takes the
+  sequence itself. The alternative fix is rotating the stored sequence so
+  the CDS does not cross position 1.
+
+**Match quality (tightened after a real scan showed 23% hits)**
+- `min_identity` (default **70**) floors every reported match. It matters
+  most for the containment relations, where "identity" is really coverage:
+  a 210 aa peptide inside a 900 aa ORF is a clean prefix and scored 23%,
+  which is a coincidence, not a relationship.
+- **`targets` now defaults to `["plasmid", "gblock"]`**, not every kind.
+  Kit parts are shared backbone fragments, so they weakly match almost
+  anything. Sources and targets are independent: a kind can be scanned
+  without being matched against, and only target kinds are added to the
+  catalogue that matches are drawn from.
+- Both are exposed in the scan UI ("Match against" toggles, "Min identity
+  %"), so a deliberately loose search is still possible.
+
+**Not done**
+- Internal indels are not classified (see limit above).
+- The scan is synchronous and re-reads everything each run; no caching. On
+  a large library expect it to take a few seconds.
+- A spurious ORF in random/filler sequence will appear if `min_aa` is low —
+  the minimum length is the only noise control.
+- `prompt()` is used to name a protein on creation, matching the existing
+  `confirm()` usage on this page; there is no modal here yet.
+<!-- END (cds-scan) -->
