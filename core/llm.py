@@ -13,6 +13,10 @@ Entry points
 every existing feature already uses. Raises LLMUnavailable when the
 model is off, loading, refused, or unreachable, so callers can treat
 "off" as a normal state.
+* call_llm_tools(messages, tools, max_tokens, timeout, tool_choice) —
+synchronous multi-message call with an OpenAI-style `tools` array.
+Returns {content, finish_reason, tool_calls}; raises LLMUnavailable
+on failure. Used by tool-use harnesses (features/lab_agent).
 * llm(prompt, system, max_tokens) — async version, returns "" on any
 failure (callers treat that as 'LLM unavailable').
 * get_llm_status() — combines GET $LLM_BASE_URL/health with the wake
@@ -175,6 +179,73 @@ def call_llm_3090(system: str, prompt: str, max_tokens: int = 2000,
     return content
 
 
+def _chat_tools_sync(messages: list, tools: list, max_tokens: int,
+                     timeout: float | None = None,
+                     tool_choice: str = "auto") -> dict:
+    """One chat call with tools. Returns the parsed first choice as
+    {content, finish_reason, tool_calls}. Raises LLMUnavailable on any
+    failure. Empty content with tool_calls is a normal tool turn, so
+    (unlike _chat_sync) there is no empty-answer retry here."""
+    effective_timeout = timeout if timeout is not None else _timeout_seconds()
+    body = {
+        "model": _model(),
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": tool_choice,
+        "max_tokens": max_tokens,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "stream": False,
+    }
+    try:
+        with httpx.Client(timeout=effective_timeout) as client:
+            resp = client.post(
+                f"{_base_url()}/v1/chat/completions",
+                json=body,
+                headers=_cf_headers(),
+            )
+    except httpx.TimeoutException:
+        raise LLMUnavailable(
+            f"Model timed out after {effective_timeout:g}s — "
+            "it may be waking or loading"
+        )
+    except httpx.HTTPError as e:
+        raise LLMUnavailable(f"Model unreachable: {e}")
+    _raise_for_status(resp, "Model call")
+    try:
+        data = resp.json()
+    except ValueError:
+        raise LLMUnavailable("Model returned invalid JSON")
+    try:
+        choice = data["choices"][0]
+        message = choice["message"]
+    except (KeyError, IndexError, TypeError, AttributeError):
+        raise LLMUnavailable("Model returned no choices")
+    return {
+        "content": message.get("content")
+        if isinstance(message.get("content"), str) else None,
+        "finish_reason": choice.get("finish_reason"),
+        "tool_calls": message.get("tool_calls")
+        if isinstance(message.get("tool_calls"), list) else None,
+    }
+
+
+def call_llm_tools(messages: list, tools: list, max_tokens: int = 8000,
+                   timeout: float | None = None,
+                   tool_choice: str = "auto") -> dict:
+    """Synchronous multi-message chat call with an OpenAI-style tools array.
+
+    Returns {content, finish_reason, tool_calls} for the first choice:
+    `content` is a string or None (None when the model only called tools),
+    `tool_calls` is the list of requested calls or None. Raises
+    LLMUnavailable when the model is off, loading, refused, or
+    unreachable, so callers can treat "off" as a normal state.
+    """
+    return _chat_tools_sync(messages, tools, max_tokens, timeout=timeout,
+                            tool_choice=tool_choice)
+
+
 async def llm(prompt: str, system: str = "", max_tokens: int = 2000) -> str:
     """Async chat call. Returns "" on any failure (callers treat that as
     'LLM unavailable')."""
@@ -291,7 +362,7 @@ async def fetch_url_text(url: str) -> str:
     """Fetch a URL and return cleaned text (HTML stripped)."""
     try:
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=True,
-                                     headers={"User-Agent": "Mozilla/5.0"}) as client:
+                                      headers={"User-Agent": "Mozilla/5.0"}) as client:
             resp = await client.get(url)
             if resp.status_code == 200:
                 text = resp.text
