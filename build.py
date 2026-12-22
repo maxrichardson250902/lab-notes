@@ -23,6 +23,7 @@ FEATURE_ORDER = [
     "plan_converter","circuits","cloning","codon","sanger", "papers", "dilution","import_data", "datalab_core", "datalab", "datalab_plate_core", "datalab_plate", "sanger_link","backup","tm_calc",  "import", "enrichment",
     "llm_status",
     "ask_llm",
+    "llm_chat",
     "settings",
     "projects",
 ]

@@ -7,8 +7,8 @@ when they opened the Ask pill.
 
 GET /api/ask-llm/project-context?projects=A,B builds the whole lab
 history for the selected projects — notebook entries plus workflow
-day documents tagged with the project — so the user can load a
-project into the context before asking a question.
+day documents tagged with the project. The builder is shared with
+the LLM Chat landing page (features.llm_chat).
 """
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -57,14 +57,13 @@ def ask_llm(body: AskRequest):
     return {"answer": answer}
 
 
-@router.get("/ask-llm/project-context")
-def project_context(projects: str = ""):
-    names = [p.strip() for p in projects.split(",") if p.strip()]
-    if not names:
-        raise HTTPException(400, "projects is required")
-    if len(names) > MAX_PROJECTS:
-        raise HTTPException(400, f"too many projects (max {MAX_PROJECTS})")
+def build_project_context(names: list[str]) -> dict:
+    """Build the whole lab history for `names` (validated by callers).
 
+    Returns {projects, context, entries, days, truncated, chars}, with
+    `context` capped at MAX_CONTEXT_CHARS and `truncated` set when the
+    cap was hit.
+    """
     # Lazy import: the workflow router owns the block/tag helpers, and
     # importing it at module load would couple feature startup order.
     from features.workflow.router import (
@@ -131,3 +130,13 @@ def project_context(projects: str = ""):
         "truncated": truncated,
         "chars": total,
     }
+
+
+@router.get("/ask-llm/project-context")
+def project_context(projects: str = ""):
+    names = [p.strip() for p in projects.split(",") if p.strip()]
+    if not names:
+        raise HTTPException(400, "projects is required")
+    if len(names) > MAX_PROJECTS:
+        raise HTTPException(400, f"too many projects (max {MAX_PROJECTS})")
+    return build_project_context(names)
