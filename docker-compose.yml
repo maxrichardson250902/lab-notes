@@ -5,23 +5,35 @@ services:
     restart: unless-stopped
     network_mode: host
     volumes:
-    - lab-data:/data
-    - ~/.ssh/boltz_key:/root/.ssh/boltz_key:ro
-    - /home/max/.config/rclone:/root/.config/rclone:ro
-    - ./static:/app/static
+      - lab-data:/data
+      - ~/.ssh/boltz_key:/root/.ssh/boltz_key:ro
+      - /home/max/.config/rclone:/root/.config/rclone:ro
+      - ./static:/app/static
     environment:
-    - PC_IP=192.168.1.144
-    - PC_USER=max
-    - PC_MAC=d8:43:ae:91:2f:9b
-    - TODO_API_URL=http://todo:3000
-    - OPENCLONING_URL=https://cloning.maxemanuelrichardson.beer
+      # Legacy 3090 SSH settings. Unused since PR 1 (the model is reached
+      # over HTTP via Cloudflare); removed in the PR that drops core/ssh.py.
+      - PC_IP=192.168.1.144
+      - PC_USER=max
+      - PC_MAC=d8:43:ae:91:2f:9b
+      # Glimmer / llama-server via Cloudflare. Defaults match core/llm.py;
+      # set in .env (see .env.example) to override. The CF_* values are
+      # secrets — they come from the host environment, never from git.
+      - LLM_BASE_URL=${LLM_BASE_URL:-https://llm.maxemanuelrichardson.beer}
+      - LLM_MODEL=${LLM_MODEL:-muse-glimmer-1.5-30b}
+      - WAKE_BASE_URL=${WAKE_BASE_URL:-https://wake.maxemanuelrichardson.beer}
+      - LLM_TIMEOUT_SECONDS=${LLM_TIMEOUT_SECONDS:-300}
+      - CF_ACCESS_CLIENT_ID=${CF_ACCESS_CLIENT_ID}
+      - CF_ACCESS_CLIENT_SECRET=${CF_ACCESS_CLIENT_SECRET}
+      - TODO_API_URL=http://todo:3000
+      - OPENCLONING_URL=https://cloning.maxemanuelrichardson.beer
   opencloning:
     image: manulera/opencloning:latest
     container_name: opencloning
     ports:
-    - 8001:8000
+      - 8001:8000
     environment:
-    - ALLOWED_ORIGINS=https://lab-notes.maxemanuelrichardson.beer,https://cloning.maxemanuelrichardson.beer
+      - ALLOWED_ORIGINS=https://lab-notes.maxemanuelrichardson.beer,https://cloning.maxemanuelrichardson.beer
     restart: unless-stopped
+
 volumes:
   lab-data: null
