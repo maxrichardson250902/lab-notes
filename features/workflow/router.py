@@ -1174,7 +1174,7 @@ def workflow_task_done(body: dict):
     # interleave with the user's typing.
     safe_text = html_lib.escape(text)
     groups_attr = f' data-groups="{html_lib.escape(group)}"' if group else ''
-    time_chip = f'<span class="wf-time" contenteditable="false">{html_lib.escape(text_ or "")}</span> ' if False else f'<span class="wf-time" contenteditable="false">{html_lib.escape(time_)}</span> '
+    time_chip = f'<span class="wf-time" contenteditable="false">{html_lib.escape(time_)}</span> '
     block = (
         f'<p class="wf-block wf-task-done"{groups_attr}>'
         f'{time_chip}<strong>\u2713 Task done:</strong> {safe_text}'
