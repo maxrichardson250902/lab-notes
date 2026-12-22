@@ -245,7 +245,8 @@ def test_base_tools(fx):
                   {"pipeline_id": fx["pipeline"]["id"]})
     expect_ok("ready_steps", "ready_steps", {})
     expect_ok("search_library_papers", "search_library_papers", {"query": "a", "limit": 5})
-    expect_error("search_library_papers (empty query)", "search_library_papers", {"query": ""})
+    expect_ok("search_library_papers (empty query returns all)", "search_library_papers",
+              {"query": "", "limit": 3})
     expect_soft("search_papers (Europe PMC)", "search_papers",
                 {"query": "CRISPR Cas9", "max_results": 2})
     expect_soft("lookup_doi (Crossref)", "lookup_doi", {"doi": "10.1038/nature12373"})
@@ -256,18 +257,21 @@ def test_base_tools(fx):
 
 def _find_binding_partner(fx):
     """Return (primer_name, plasmid_name, partner_name) for a real
-    primer/plasmid/partner triple, or None if the library has none."""
+    primer/plasmid/partner triple, or None if the library has none.
+    Partner entries carry the plasmid, so take both names from the
+    partner record (primer_bindings uses key 'plasmid', partners use
+    'plasmid_name' / 'partner_name')."""
     if not fx.get("primer"):
         return None
-    _ok, _text, bindings = run_tool("primer_bindings", {"primer": fx["primer"]["name"]})
-    if not isinstance(bindings, dict) or not bindings.get("bindings"):
-        return None
-    plasmid = bindings["bindings"][0].get("name")
     _ok, _text, partners = run_tool(
         "primer_pair_partners", {"primer": fx["primer"]["name"], "max_results": 3})
     if not isinstance(partners, dict) or not partners.get("partners"):
         return None
-    return fx["primer"]["name"], plasmid, partners["partners"][0].get("name")
+    first = partners["partners"][0]
+    plasmid, partner = first.get("plasmid_name"), first.get("partner_name")
+    if not plasmid or not partner:
+        return None
+    return fx["primer"]["name"], plasmid, partner
 
 
 def test_primer_tools(fx):
