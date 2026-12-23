@@ -1356,7 +1356,7 @@ function _prCdsItemHTML(it) {
         pieces.push({ s: sg.aa_start - 1, kind: sg.is_core ? 'poi' : 'segment',
                       name: sg.is_core ? ('POI \u00b7 ' + sg.length + ' aa') :
                            ((sg.preceded_by ? ('after ' + sg.preceded_by + ' \u00b7 ') : '') + sg.length + ' aa') });
-        if (sg.scar) pieces.push({ s: sg.aa_end, kind: 'scar', name: 'AR scar' });
+        if (sg.scar) pieces.push({ s: sg.aa_end, kind: 'scar', name: 'RS scar' });
       });
     } else if (it.core_len) {
       pieces.push({ s: (it.core_start || 1) - 1, kind: 'poi', name: 'POI \u00b7 ' + it.core_len + ' aa' });
@@ -1472,8 +1472,8 @@ function _prCdsItemHTML(it) {
   // Each unclaimed segment on its own: show it alone on the map (no tag
   // annotations), or add just that stretch to the library. This is how a
   // POI after a TEV site gets in when a longer carrier sits in front of it.
-  // A segment whose trailing AR was trimmed as a cloning scar shows the
-  // hierarchy instead of one number: clean protein, then +AR scar, then
+  // A segment whose trailing RS was trimmed as a cloning scar shows the
+  // hierarchy instead of one number: clean protein, then +RS scar, then
   // +affinity tag — each level foldable, showable and addable on its own.
   if ((it.segments || []).length) {
     h += '<div class="pr-segs"><div class="pr-sec">Segments in this CDS</div>';
@@ -1482,7 +1482,7 @@ function _prCdsItemHTML(it) {
       h += '<div class="pr-seg"><span class="pr-chip">' + sseg.aa_start + '\u2013' + sseg.aa_end + ' aa</span>';
       h += '<span class="pr-chip">' + sseg.length + ' aa</span>';
       if (sseg.is_core) h += '<span class="pr-chip ok">POI</span>';
-      if (scarred) h += '<span class="pr-chip warn">AR scar</span>';
+      if (scarred) h += '<span class="pr-chip warn">RS scar</span>';
       if (sseg.downstream_of_protease) h += '<span class="pr-chip warn">after ' + esc(sseg.preceded_by || 'protease') + '</span>';
       else if (sseg.preceded_by) h += '<span class="pr-chip">after ' + esc(sseg.preceded_by) + '</span>';
       h += '<span class="pr-spacer"></span>';
@@ -1499,7 +1499,7 @@ function _prCdsItemHTML(it) {
       h += '</div>';
       if (scarred) {
         var withScar = (sseg.raw_end || sseg.aa_end) - sseg.aa_start + 1;
-        var hier = 'Clean ' + sseg.length + ' aa \u2192 + AR scar ' + withScar + ' aa';
+        var hier = 'Clean ' + sseg.length + ' aa \u2192 + RS scar ' + withScar + ' aa';
         if (sseg.next_module) hier += ' \u2192 + ' + esc(sseg.next_module) + ' ' + (withScar + (sseg.next_module_len || 0)) + ' aa';
         h += '<div class="muted pr-hint" style="padding:.1rem 0 .3rem">' + hier + '</div>';
       }
@@ -1539,7 +1539,7 @@ function _prCdsFind(key) {
 // Draw the CDS in SeqViz. By default a single segment (the core, or the one
 // picked from the segment list) is shown on its own, with no tag
 // annotations; "whole" shows the full CDS with its tags, as before.
-// A segment picked with ':scar' keeps its trailing AR scar: the codons are
+// A segment picked with ':scar' keeps its trailing RS scar: the codons are
 // sliced from the full CDS nt right after the trimmed segment, mirroring
 // nt_for_aa on the server.
 async function _prCdsMountSeqViz() {
@@ -1578,7 +1578,7 @@ async function _prCdsMountSeqViz() {
       if (scarNt) {
         nt += scarNt;
         label = (seg.is_core ? 'POI' : 'Segment') + ' \u00b7 ' + (seg.length + (seg.scar_len || 2)) +
-                ' aa (aa ' + seg.aa_start + '\u2013' + (seg.raw_end || seg.aa_end) + ', with AR scar)';
+                ' aa (aa ' + seg.aa_start + '\u2013' + (seg.raw_end || seg.aa_end) + ', with RS scar)';
         anns = [{ name: label, start: 0, end: nt.length, direction: 1, color: '#5b7a5e' }];
       }
     }
@@ -1654,12 +1654,12 @@ async function _prCreateFromCds(key, what, aaStart) {
       return;
     }
     if (scar) {
-      // Extend the clean span by the 6 nt of the AR scar, in the CDS's
+      // Extend the clean span by the 6 nt of the RS scar, in the CDS's
       // direction: forward end grows, minus-strand start shrinks.
       if (it.strand === -1) { start = sseg.genomic_start - 6; end = sseg.genomic_end; }
       else { start = sseg.genomic_start; end = sseg.genomic_end + 6; }
-      labelPart = ' (aa ' + sseg.aa_start + '\u2013' + (sseg.raw_end || sseg.aa_end) + ', with AR scar)';
-      descSuffix = 'Segment aa ' + sseg.aa_start + '\u2013' + (sseg.raw_end || sseg.aa_end) + ' of the CDS (with AR scar)' +
+      labelPart = ' (aa ' + sseg.aa_start + '\u2013' + (sseg.raw_end || sseg.aa_end) + ', with RS scar)';
+      descSuffix = 'Segment aa ' + sseg.aa_start + '\u2013' + (sseg.raw_end || sseg.aa_end) + ' of the CDS (with RS scar)' +
                    (sseg.preceded_by ? ' (after ' + sseg.preceded_by + ')' : '');
     } else {
       start = sseg.genomic_start; end = sseg.genomic_end;
@@ -2066,9 +2066,9 @@ function _prRootClick(ev) {
       var fseg = (fsit.segments || []).filter(function(s) { return String(s.aa_start) === String(btn.getAttribute('data-aa')).split(':')[0]; })[0];
       if (fseg) {
         var withScar = String(btn.getAttribute('data-aa')).indexOf(':scar') >= 0;
-        openFoldLauncher({ sequence: withScar ? (fseg.protein + 'AR') : fseg.protein,
+        openFoldLauncher({ sequence: withScar ? (fseg.protein + (fseg.scar || '')) : fseg.protein,
           label: (fsit.suggested_name || fsit.cds_name || 'CDS') + ' (aa ' + fseg.aa_start + '\u2013' +
-                 (withScar ? (fseg.raw_end || fseg.aa_end) : fseg.aa_end) + (withScar ? ', with AR scar' : ', clean') + ')' });
+                 (withScar ? (fseg.raw_end || fseg.aa_end) : fseg.aa_end) + (withScar ? ', with RS scar' : ', clean') + ')' });
       }
     }
   }
