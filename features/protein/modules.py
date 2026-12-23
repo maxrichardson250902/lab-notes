@@ -26,7 +26,7 @@ recognised everywhere.
 """
 
 import re
-from core.database import register_table, get_db
+from core.database import register_table, get_db, ensure_column
 
 register_table("protein_modules", """CREATE TABLE IF NOT EXISTS protein_modules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -162,6 +162,10 @@ def seed_vector_components(conn, now=""):
 
 def seed_builtins(conn, now=""):
     """Insert the built-in modules once. Never overwrites a user's edits."""
+    # A table created by an earlier version lacks columns added since. Add
+    # them first: the vector seeding below writes `aliases`, and a missing
+    # column there failed EVERY scan with a 500.
+    ensure_column(conn, "protein_modules", "aliases", "TEXT NOT NULL DEFAULT ''")
     have = {r[0] for r in conn.execute(
         "SELECT name FROM protein_modules WHERE builtin=1").fetchall()}
     for name, cat, seq, foldable, notes in BUILTIN:
@@ -173,7 +177,11 @@ def seed_builtins(conn, now=""):
             "VALUES (?,?,?,?,?,?,1,?,?,?)",
             (name, cat, seq, "exact", 100.0, int(foldable),
              ALIASES.get(name, ""), notes, now))
-    seed_vector_components(conn, now)
+    # Seeding optional vector parts must never be able to break a scan.
+    try:
+        seed_vector_components(conn, now)
+    except Exception:
+        pass
 
 
 def load_modules(conn):
