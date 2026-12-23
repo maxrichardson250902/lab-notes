@@ -37,6 +37,11 @@ services:
       - BOLTZ_JOB_TIMEOUT=${BOLTZ_JOB_TIMEOUT:-3600}
       - BOLTZ_RESULTS_DIR=${BOLTZ_RESULTS_DIR:-}
       - BOLTZ_SMB_PATH=${BOLTZ_SMB_PATH:-boltz_results}
+      - BOLTZ_REMOTE_BIN=${BOLTZ_REMOTE_BIN:-boltz}
+      - BOLTZ_EXTRA_ARGS=${BOLTZ_EXTRA_ARGS:-}
+      - BOLTZ_ENV_UNSET=${BOLTZ_ENV_UNSET:-OMP_STACKSIZE}
+      - BOLTZ_GPU_FREE_MIB=${BOLTZ_GPU_FREE_MIB:-3000}
+      - BOLTZ_GPU_WAIT=${BOLTZ_GPU_WAIT:-1800}
   opencloning:
     image: manulera/opencloning:latest
     container_name: opencloning

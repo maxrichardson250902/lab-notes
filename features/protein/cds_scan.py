@@ -121,6 +121,34 @@ def _overlaps(a0, a1, b0, b1):
     return max(0, min(a1, b1) - max(a0, b0))
 
 
+def open_orfs(seq, min_aa):
+    """ATG runs that reach the end of a LINEAR sequence without a stop.
+
+    Golden Gate inserts routinely have no stop codon — the construct reads
+    through into a vector-encoded affinity tag — so find_orfs, which needs
+    a stop, misses the very thing the gBlock is for. Only used for linear
+    records; on a circular one an open frame just wraps.
+    """
+    _, _, translate = _lazy_cloning()
+    out = []
+    seq = (seq or "").upper()
+    for frame in range(3):
+        i = frame
+        while i < len(seq) - 2:
+            if seq[i:i + 3] == "ATG":
+                tail = seq[i:]
+                tail = tail[:len(tail) - len(tail) % 3]
+                prot = translate(tail)
+                if "*" in prot:          # closes properly; find_orfs has it
+                    break
+                if len(prot) >= min_aa:
+                    out.append({"protein": prot, "start": i, "end": len(seq),
+                                "direction": 1, "open_end": True})
+                break                     # first ATG in the frame only
+            i += 3
+    return out
+
+
 def collect_cds(record, min_aa=50, include_unannotated=True, max_orfs=200,
                 suppress_overlapping=True):
     """All coding sequences in one DNA record.
@@ -228,6 +256,18 @@ def collect_cds(record, min_aa=50, include_unannotated=True, max_orfs=200,
                 "issues": (["Spans the origin of the circular sequence, so it covers two "
                             "separate spans on the top strand."] if wraps else []),
             })
+
+    # Open reading frames that run off the end of a linear record.
+    if include_unannotated and seq and not record.get("circular"):
+        for orf in open_orfs(seq, min_aa):
+            add({"name": "", "protein": orf["protein"],
+                 "nt": seq[orf["start"]:orf["end"]], "strand": 1,
+                 "start": orf["start"] + 1, "end": orf["end"],
+                 "aa_len": len(orf["protein"]), "sources": ["open_orf"],
+                 "wraps": False,
+                 "issues": ["No stop codon — reads through to the end of the "
+                            "record, which is normal for a Golden Gate insert "
+                            "that continues into a vector-encoded tag."]})
 
     for i, r in enumerate(results):
         r["cds_index"] = i
@@ -351,7 +391,7 @@ def _std_name(protein, index):
 
 # ── grouping ─────────────────────────────────────────────────────────────────
 
-def group_by_protein(entries):
+def group_by_protein(entries, key_fn=None):
     """Collapse CDS entries that are the same protein into one.
 
     The same marker sitting in twenty plasmids was previously twenty rows,
@@ -362,11 +402,17 @@ def group_by_protein(entries):
     groups = {}
     order = []
     for e in entries:
-        prot = e["protein"]
+        # The grouping key is normally the protein itself, but the scan
+        # passes the POI core so a construct and its tagged sibling land in
+        # ONE row. Without that, POI and POI+His6 are different strings and
+        # show up as two near-identical listings.
+        prot = (key_fn(e) if key_fn else e["protein"]) or e["protein"]
         g = groups.get(prot)
         if g is None:
             g = {
-                "protein": prot,
+                "protein": e["protein"],
+                "group_key": prot,
+                "variants": [],
                 "aa_len": e["aa_len"],
                 "nt": e.get("nt") or "",
                 "name": e.get("name") or "",
@@ -393,6 +439,21 @@ def group_by_protein(entries):
             if msg not in g["issues"]:
                 g["issues"].append(msg)
         g["record_keys"].add((e["source_kind"], e["source_id"]))
+        # Keep each distinct full-length form, so a row can say "this POI
+        # appears bare and with a C-terminal His6".
+        if not any(v["protein"] == e["protein"] for v in g["variants"]):
+            g["variants"].append({"protein": e["protein"], "aa_len": e["aa_len"],
+                                  "name": e.get("name") or "",
+                                  "start": e.get("start"), "end": e.get("end"),
+                                  "strand": e.get("strand", 1),
+                                  "source_kind": e["source_kind"], "source_id": e["source_id"],
+                                  "key": e["key"]})
+        # The shortest form is the cleanest representative: it is the one
+        # carrying the fewest extra tags.
+        if e["aa_len"] < g["aa_len"]:
+            g["protein"], g["aa_len"] = e["protein"], e["aa_len"]
+            g["nt"], g["strand"] = e.get("nt") or "", e.get("strand", 1)
+            g["start"], g["end"], g["key"] = e.get("start"), e.get("end"), e["key"]
         g["occurrences"].append({
             "kind": e["source_kind"], "id": e["source_id"],
             "name": e["source_name"], "project": e["source_project"],
@@ -407,7 +468,8 @@ def group_by_protein(entries):
     return out
 
 
-def match_cds(reference, catalogue, max_subs=25, max_matches=40, min_identity=70.0):
+def match_cds(reference, catalogue, max_subs=25, max_matches=40, min_identity=70.0,
+              ignore_tags=False):
     """Related coding sequences elsewhere in the library, grouped by protein.
 
     `reference` is a group from `group_by_protein`. Records the reference
@@ -418,18 +480,28 @@ def match_cds(reference, catalogue, max_subs=25, max_matches=40, min_identity=70
     ref_prot = reference["protein"]
     ref_nt = reference.get("nt") or ""
     own = reference.get("record_keys") or set()
+    # With ignore_tags, a His-tagged construct and its untagged parent are
+    # compared on their cores, so "same protein, now tagged" reads as
+    # identical instead of unrelated. The nucleotide comparison is dropped
+    # in that mode, since stripped cores no longer line up with the DNA.
+    if ignore_tags:
+        ref_prot = strip_tags(ref_prot) or ref_prot
+        ref_nt = ""
     by_protein = {}
     for cand in catalogue:
-        if cand["protein"] == ref_prot and (cand["source_kind"], cand["source_id"]) in own:
-            continue
         if (cand["source_kind"], cand["source_id"]) in own:
             continue
-        rel, diffs, identity = classify(ref_prot, ref_nt, cand["protein"],
-                                        cand.get("nt") or "", max_subs=max_subs,
+        cand_prot = cand["protein"]
+        cand_nt = cand.get("nt") or ""
+        if ignore_tags:
+            cand_prot = strip_tags(cand_prot) or cand_prot
+            cand_nt = ""
+        rel, diffs, identity = classify(ref_prot, ref_nt, cand_prot,
+                                        cand_nt, max_subs=max_subs,
                                         min_identity=min_identity)
         if not rel:
             continue
-        g = by_protein.get(cand["protein"])
+        g = by_protein.get(cand_prot)
         if g is None:
             g = {
                 "relation": rel,
@@ -441,7 +513,7 @@ def match_cds(reference, catalogue, max_subs=25, max_matches=40, min_identity=70
                 "records": [],
                 "_seen": set(),
             }
-            by_protein[cand["protein"]] = g
+            by_protein[cand_prot] = g
         elif rel == "identical" and g["relation"] == "codon_optimised":
             # Same protein reached by two routes: prefer the stronger claim.
             g["relation"] = "identical"
@@ -464,3 +536,85 @@ def match_cds(reference, catalogue, max_subs=25, max_matches=40, min_identity=70
     out.sort(key=lambda m: (order.get(m["relation"], 99), m["substitution_count"],
                             -m["record_count"]))
     return out[:max_matches]
+
+
+# ── Affinity / purification tags ─────────────────────────────────────────────
+# Matching on protein means a tagged construct and its untagged parent are
+# different sequences and will not match. Detecting the tags lets the scan
+# strip them before comparing, so "same protein, now with a His tag" shows up
+# as identical rather than as an unrelated sequence.
+#
+# Ordered longest-first so a greedy strip removes the specific tag before a
+# shorter one that sits inside it.
+
+TAGS = [
+    ("His10",      "HHHHHHHHHH"),
+    ("His8",       "HHHHHHHH"),
+    ("His6",       "HHHHHH"),
+    ("Strep-II",   "WSHPQFEK"),
+    ("FLAG",       "DYKDDDDK"),
+    ("Myc",        "EQKLISEEDL"),
+    ("HA",         "YPYDVPDYA"),
+    ("V5",         "GKPIPNPLLGLDST"),
+    ("S-tag",      "KETAAAKFERQHMDS"),
+    ("TEV site",   "ENLYFQ"),
+    ("3C/PreSc.",  "LEVLFQGP"),
+    ("Thrombin",   "LVPRGS"),
+    ("Sortase",    "LPETGG"),
+    ("Avi",        "GLNDIFEAQKIEWHE"),
+]
+
+
+def find_tags(protein):
+    """Tags present in a protein, with 1-based position and which end.
+
+    `terminus` is N when the tag sits in the first 10% of the chain, C when
+    in the last 10%, otherwise internal — an internal "tag" is usually a
+    coincidence in a long protein, so the caller can treat it differently.
+    """
+    out, n = [], len(protein or "")
+    if not n:
+        return out
+    for name, motif in TAGS:
+        start = protein.find(motif)
+        while start != -1:
+            frac = start / float(n)
+            end = (start + len(motif)) / float(n)
+            terminus = "N" if frac <= 0.12 else ("C" if end >= 0.88 else "internal")
+            out.append({"name": name, "motif": motif, "position": start + 1,
+                        "length": len(motif), "terminus": terminus})
+            start = protein.find(motif, start + 1)
+    # A His8 hit also matches His6; keep only the longest at each position.
+    out.sort(key=lambda t: (t["position"], -t["length"]))
+    kept, covered = [], set()
+    for t in out:
+        span = set(range(t["position"], t["position"] + t["length"]))
+        if span & covered:
+            continue
+        covered |= span
+        kept.append(t)
+    return kept
+
+
+def strip_tags(protein, tags=None):
+    """Remove detected tags and the short linkers that flank them.
+
+    Only N- and C-terminal tags are stripped; an internal match is far more
+    likely to be coincidence than a real tag, and cutting it out would
+    silently join two unrelated halves.
+    """
+    if not protein:
+        return protein
+    tags = tags if tags is not None else find_tags(protein)
+    keep = [True] * len(protein)
+    for t in tags:
+        if t["terminus"] == "internal":
+            continue
+        for i in range(t["position"] - 1, t["position"] - 1 + t["length"]):
+            if 0 <= i < len(keep):
+                keep[i] = False
+    out = "".join(c for c, k in zip(protein, keep) if k)
+    # Trim a leading Met left stranded by an N-terminal tag, and the short
+    # GS/SG linkers that almost always flank one.
+    out = out.strip("GS")
+    return out

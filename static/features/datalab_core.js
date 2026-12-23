@@ -135,8 +135,25 @@
     return e == null ? null : [e, e];
   }
 
+  /* ---------- significance brackets (column and grouped graphs) ----------
+     spec.brackets = [{a: {group, cat?}, b: {group, cat?}, text}]: a column graph names the two groups; a grouped graph names a category (row) and a group. */
+  function bracketPlan(S, kind, spec) {
+    var ng = S.groups.length, items = [];
+    function ordOf(e) {
+      if (!e) return null; var gi = -1, cj = 0, want = e.group == null ? (S.groups[0] && S.groups[0].name) : e.group;
+      S.groups.forEach(function (g, i) { if (g.name === want) gi = i; }); if (gi < 0) return null;
+      if (kind === 'column') return gi;
+      cj = S.categories.indexOf(e.cat); return cj < 0 ? null : cj * ng + gi;
+    }
+    (spec.brackets || []).forEach(function (b) { var oa = ordOf(b && b.a), ob = ordOf(b && b.b); if (oa == null || ob == null || oa === ob) return; items.push({ b: b, lo: Math.min(oa, ob), hi: Math.max(oa, ob) }); });
+    items.sort(function (p, q) { return (p.hi - p.lo) - (q.hi - q.lo) || p.lo - q.lo; });
+    var placed = [], levels = 0;
+    items.forEach(function (it) { var lvl = 1; placed.forEach(function (p) { if (p.lo <= it.hi && it.lo <= p.hi) lvl = Math.max(lvl, p.level + 1); }); it.level = lvl; levels = Math.max(levels, lvl); placed.push(it); });
+    return { items: items, levels: levels, wanted: (spec.brackets || []).length };
+  }
+
   /* ---------- the renderer ---------- */
-  function render(sheet, specIn) {
+  function render(sheet, specIn, hb, tries) {
     var spec = Object.assign(defaultSpec(sheet), specIn || {}); spec.x = Object.assign({ title: '', min: null, max: null, scale: 'linear' }, spec.x || {}); spec.y = Object.assign({ title: '', min: null, max: null, scale: 'linear' }, spec.y || {});
     var fs = spec.fontSize || 13, W = Math.max(200, spec.width || 520), H = Math.max(160, spec.height || 380), notes = [], S = series(sheet), kind = S.kind, ylog = spec.y.scale === 'log10', xlog = kind === 'xy' && spec.x.scale === 'log10';
     var hasData = S.groups.some(function (g) { return kind === 'xy' ? g.points.length : kind === 'column' ? g.values.length : g.cells.some(function (c) { return c.ys.length; }); });
@@ -150,6 +167,7 @@
       else if (kind === 'column') { if (g.st.n) { ys.push(g.st.mean); var e = errOf(g.st, spec.errorBars); if (e) { ys.push(g.st.mean - e[0]); ys.push(g.st.mean + e[1]); } if (spec.showReplicates || spec.columnStyle === 'dots') g.values.forEach(function (v) { ys.push(v); }); } }
       else g.cells.forEach(function (c) { if (c.st.n) { ys.push(c.st.mean); var e = errOf(c.st, spec.errorBars); if (e) { ys.push(c.st.mean - e[0]); ys.push(c.st.mean + e[1]); } if (spec.showReplicates) c.ys.forEach(function (v) { ys.push(v); }); } });
     });
+    if (kind === 'xy') (spec.curves || []).forEach(function (c) { if (c && c.x && c.y) c.y.forEach(function (v, i) { if (isNum(v) && isNum(c.x[i])) { ys.push(v); xs.push(c.x[i]); } }); });
     if (ylog) { var before = ys.length; ys = ys.filter(function (v) { return v > 0; }); if (ys.length < before) notes.push('Values <= 0 are not shown on a log axis'); }
     if (xlog) { var bx = xs.length; xs = xs.filter(function (v) { return v > 0; }); if (xs.length < bx) notes.push('X values <= 0 are not shown on a log axis'); }
     if (!ys.length) return { svg: wrapSvg('<text x="' + W / 2 + '" y="' + H / 2 + '" text-anchor="middle" fill="#8a7f72">Nothing to show on this axis</text>'), width: W, height: H, notes: notes };
@@ -157,6 +175,11 @@
     var ymin = Math.min.apply(null, ys), ymax = Math.max.apply(null, ys), ya;
     if (spec.y.min != null && isNum(spec.y.min)) ymin = spec.y.min; else if (!ylog && (bars || (ymin >= 0 && ymin < 0.6 * ymax))) ymin = Math.min(0, ymin);
     if (spec.y.max != null && isNum(spec.y.max)) ymax = spec.y.max;
+    var BR = bars ? bracketPlan(S, kind, spec) : { items: [], levels: 0, wanted: (spec.brackets || []).length }, hbpx = hb != null ? hb : BR.levels * (fs + 14);
+    if (BR.levels && !(spec.y.max != null && isNum(spec.y.max))) {   /* leave room above the bars for the brackets */
+      var Hp = Math.max(60, H - 70 - (spec.title ? fs + 14 : 0) - (spec.x.title ? fs + 8 : 0)), frac = hbpx / Math.max(20, Hp - hbpx);
+      if (ylog) { if (ymin > 0) ymax = Math.pow(10, Math.log10(ymax) + (Math.log10(ymax) - Math.log10(ymin)) * frac); } else ymax = ymax + (ymax - ymin) * frac;
+    }
     if (ylog) ya = logTicks(spec.y.min > 0 ? spec.y.min : ymin, spec.y.max > 0 ? spec.y.max : ymax);
     else { ya = niceTicks(ymin, ymax, 6); if (spec.y.min != null && isNum(spec.y.min)) ya.min = spec.y.min; if (spec.y.max != null && isNum(spec.y.max)) ya.max = spec.y.max; ya.ticks = ya.ticks.filter(function (t) { return t >= ya.min - 1e-9 && t <= ya.max + 1e-9; }); }
     var xa = null;
@@ -179,7 +202,7 @@
     if (px1 - px0 < 40 || py1 - py0 < 40) notes.push('The graph is too small for its labels');
     function sy(v) { if (ylog) { var l = Math.log10(Math.max(v, 1e-300)); return py1 - (l - Math.log10(ya.min)) / (Math.log10(ya.max) - Math.log10(ya.min)) * (py1 - py0); } return py1 - (v - ya.min) / (ya.max - ya.min) * (py1 - py0); }
     function sx(v) { if (xlog) return px0 + (Math.log10(Math.max(v, 1e-300)) - Math.log10(xa.min)) / (Math.log10(xa.max) - Math.log10(xa.min)) * (px1 - px0); return px0 + (v - xa.min) / (xa.max - xa.min) * (px1 - px0); }
-    var o = [];
+    var o = [], slots = [];
     if (spec.title) o.push('<text x="' + f2((px0 + px1) / 2) + '" y="' + (14 + fs) + '" text-anchor="middle" font-weight="bold" font-size="' + (fs + 2) + '" class="dl-title">' + esc(spec.title) + '</text>');
 
     /* axes */
@@ -212,6 +235,25 @@
       if (!v || !isNum(v.x) || v.x < xa.min || v.x > xa.max || (xlog && v.x <= 0)) return;
       var vx = sx(v.x); o.push('<g class="dl-vline"><path d="M' + f2(vx) + ' ' + f2(py0) + 'V' + f2(py1) + '" stroke="' + (v.color || '#555') + '" stroke-width="1.2" stroke-dasharray="' + (v.dash || '5 4') + '" fill="none"/>' + (v.label ? '<text x="' + f2(vx) + '" y="' + f2(py0 - 5) + '" text-anchor="middle" font-size="' + f2(fs * 0.85) + '" fill="' + (v.color || '#555') + '">' + esc(v.label) + '</text>' : '') + '</g>');
     });
+    if (kind === 'xy') (spec.hlines || []).forEach(function (h) {   /* a horizontal reference line, e.g. zero on a residual plot */
+      if (!h || !isNum(h.y) || h.y < ya.min || h.y > ya.max || (ylog && h.y <= 0)) return;
+      o.push('<g class="dl-hline"><path d="M' + f2(px0) + ' ' + f2(sy(h.y)) + 'H' + f2(px1) + '" stroke="' + (h.color || '#555') + '" stroke-width="1.2" stroke-dasharray="' + (h.dash || '5 4') + '" fill="none"/></g>');
+    });
+    if (kind === 'xy' && (spec.curves || []).length) {   /* fitted curves {group, x[], y[], lo[], hi[]}: a band and a line, clipped to the plot */
+      var cid = 'dl-clip-' + W + 'x' + H; o.push('<clipPath id="' + cid + '"><rect x="' + f2(px0) + '" y="' + f2(py0) + '" width="' + f2(px1 - px0) + '" height="' + f2(py1 - py0) + '"/></clipPath><g class="dl-fits" clip-path="url(#' + cid + ')">');
+      spec.curves.forEach(function (c) {
+        if (!c || !c.x || !c.y) return; var gi = -1; S.groups.forEach(function (g, i) { if (g.name === c.group) gi = i; });
+        var color = c.color || styleFor(spec, c.group, Math.max(gi, 0)).color;
+        function okp(i, a) { var X = c.x[i], Y = (a || c.y)[i]; return isNum(X) && isNum(Y) && (!xlog || X > 0) && (!ylog || Y > 0); }
+        if (c.band !== false && c.lo && c.hi) {
+          var up = [], dn = []; c.x.forEach(function (X, i) { if (okp(i, c.lo) && okp(i, c.hi)) { up.push(f2(sx(X)) + ' ' + f2(sy(c.hi[i]))); dn.push(f2(sx(X)) + ' ' + f2(sy(c.lo[i]))); } });
+          if (up.length > 1) o.push('<path class="dl-band" d="M' + up.join('L') + 'L' + dn.reverse().join('L') + 'Z" fill="' + color + '" fill-opacity="0.15" stroke="none"/>');
+        }
+        var d = '', pen = false; c.x.forEach(function (X, i) { if (okp(i)) { d += (pen ? 'L' : 'M') + f2(sx(X)) + ' ' + f2(sy(c.y[i])); pen = true; } else pen = false; });
+        if (d) o.push('<path class="dl-fit" data-group="' + esc(c.group) + '" d="' + d + '" stroke="' + color + '" stroke-width="' + (c.width || 2) + '" fill="none" stroke-linejoin="round"' + (c.dash ? ' stroke-dasharray="' + esc(c.dash) + '"' : '') + '/>');
+      });
+      o.push('</g>');
+    }
     o.push('<g class="dl-data">');
     if (kind === 'xy') {
       S.groups.forEach(function (g, i) {
@@ -226,22 +268,24 @@
     } else {
       var ng = S.groups.length, ncat = kind === 'column' ? ng : S.categories.length, slot = (px1 - px0) / Math.max(1, ncat), inner = kind === 'column' ? slot * 0.62 : slot * 0.78, bw = kind === 'column' ? inner : inner / Math.max(1, ng), base = ylog ? py1 : sy(Math.max(ya.min, Math.min(0, ya.max)));
       var catLab = [];
-      function oneBar(cx, bwid, st, stats, vals, gname) {
+      function oneBar(cx, bwid, st, stats, vals, gname, catName) {
+        var slot = { cx: cx, top: base, cat: catName, group: gname }; slots.push(slot);
         if (!stats || !stats.n) return;
         var top = sy(stats.mean), e = errOf(stats, spec.errorBars), dots = (kind === 'column' && spec.columnStyle === 'dots');
         if (ylog && stats.mean <= 0) return;
+        var tp = top; if (e) tp = Math.min(tp, sy(stats.mean + e[1])); if (spec.showReplicates || dots) vals.forEach(function (v) { if (!ylog || v > 0) tp = Math.min(tp, sy(v)); }); slot.top = tp;
         if (!dots) o.push('<rect class="dl-bar" x="' + f2(cx - bwid / 2) + '" y="' + f2(Math.min(top, base)) + '" width="' + f2(bwid) + '" height="' + f2(Math.abs(base - top)) + '" fill="' + st.color + '" fill-opacity="' + (st.filled ? 0.25 : 0) + '" stroke="' + st.color + '" stroke-width="1.5"/>');
         else o.push('<path class="dl-mean" d="M' + f2(cx - bwid * 0.35) + ' ' + f2(top) + 'H' + f2(cx + bwid * 0.35) + '" stroke="' + st.color + '" stroke-width="2"/>');
         if (spec.showReplicates || dots) vals.forEach(function (v, k) { if (ylog && v <= 0) return; var jit = vals.length > 1 ? ((k / (vals.length - 1)) - 0.5) * bwid * 0.5 : 0; o.push(symbolEl('circle', cx + jit, sy(v), Math.max(2.5, st.size * 0.6), st.color, true, ' class="dl-rep" fill-opacity="0.75"')); });
         if (e) o.push(errBar(cx, stats.mean, e, st.color, Math.max(3, bwid * 0.18)));
       }
       if (kind === 'column') {
-        S.groups.forEach(function (g, i) { var st = styleFor(spec, g.name, i), cx = px0 + slot * (i + 0.5); o.push('<g class="dl-series" data-group="' + esc(g.name) + '">'); oneBar(cx, bw, st, g.st, g.values, g.name); o.push('</g>'); catLab.push({ x: cx, t: g.name }); });
+        S.groups.forEach(function (g, i) { var st = styleFor(spec, g.name, i), cx = px0 + slot * (i + 0.5); o.push('<g class="dl-series" data-group="' + esc(g.name) + '">'); oneBar(cx, bw, st, g.st, g.values, g.name, null); o.push('</g>'); catLab.push({ x: cx, t: g.name }); });
       } else {
         S.categories.forEach(function (c, ci) { catLab.push({ x: px0 + slot * (ci + 0.5), t: c }); });
         S.groups.forEach(function (g, gi) {
           var st = styleFor(spec, g.name, gi); o.push('<g class="dl-series" data-group="' + esc(g.name) + '">');
-          g.cells.forEach(function (cell, ci) { var cx = px0 + slot * (ci + 0.5) - inner / 2 + bw * (gi + 0.5); oneBar(cx, bw * 0.92, st, cell.st, cell.ys, g.name); });
+          g.cells.forEach(function (cell, ci) { var cx = px0 + slot * (ci + 0.5) - inner / 2 + bw * (gi + 0.5); oneBar(cx, bw * 0.92, st, cell.st, cell.ys, g.name, S.categories[ci]); });
           o.push('</g>');
         });
       }
@@ -249,6 +293,24 @@
       o.push('</g><g>'); o.push('<path class="dl-xtick" d="' + catLab.map(function (c) { return 'M' + f2(c.x) + ' ' + f2(py1) + 'V' + f2(py1 + 5); }).join('') + '" stroke="#000" stroke-width="1.5"/>');
     }
     o.push('</g>');
+
+    /* significance brackets */
+    if (BR.wanted && !bars) notes.push('Significance brackets are drawn on column and grouped graphs only');
+    if (BR.items.length) {
+      var placedB = [], minY = Infinity, fsB = fs;
+      function slotOf(e) { var want = e.group == null ? S.groups[0].name : e.group, r = null; slots.forEach(function (sl) { if (sl.group === want && (kind === 'column' || sl.cat === e.cat)) r = sl; }); return r; }
+      BR.items.forEach(function (it) {
+        var sa = slotOf(it.b.a), sb = slotOf(it.b.b); if (!sa || !sb) return;
+        var xa = Math.min(sa.cx, sb.cx), xb = Math.max(sa.cx, sb.cx), yb = Infinity;
+        slots.forEach(function (sl) { if (sl.cx >= xa - 0.5 && sl.cx <= xb + 0.5) yb = Math.min(yb, sl.top); }); yb -= 9;
+        placedB.forEach(function (q) { if (q.xa <= xb && xa <= q.xb) yb = Math.min(yb, q.y - (fsB + 10)); });
+        var txt = it.b.text == null ? '' : String(it.b.text), star = /^\*+$/.test(txt), tsz = star ? fsB * 1.25 : fsB * 0.9;
+        placedB.push({ xa: xa, xb: xb, y: yb }); minY = Math.min(minY, yb - (star ? tsz * 0.7 : tsz + 3));
+        o.push('<g class="dl-bracket"><path d="M' + f2(xa) + ' ' + f2(yb + 5) + 'V' + f2(yb) + 'H' + f2(xb) + 'V' + f2(yb + 5) + '" stroke="#000" stroke-width="1.3" fill="none"/>' + (txt ? '<text x="' + f2((xa + xb) / 2) + '" y="' + f2(star ? yb + tsz * 0.12 : yb - 3) + '" text-anchor="middle" font-size="' + f2(tsz) + '"' + (star ? ' font-weight="bold"' : '') + '>' + esc(txt) + '</text>' : '') + '</g>');
+      });
+      if (minY < 2 && (tries || 0) < 3) return render(sheet, specIn, hbpx + (2 - minY) * 1.15 + 2, (tries || 0) + 1);   /* not enough headroom: try again with more */
+    }
+    if (bars && BR.wanted && slots.length && o.join('').split('class="dl-bracket"').length - 1 < BR.wanted) notes.push('A bracket refers to a group or row that is no longer in the table and was left out');
 
     /* legend */
     if (showLegend) {

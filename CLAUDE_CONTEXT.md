@@ -1055,3 +1055,609 @@ part once per plasmid)**
 - `prompt()` is used to name a protein on creation, matching the existing
   `confirm()` usage on this page; there is no modal here yet.
 <!-- END (cds-scan) -->
+
+<!-- BEGIN (boltz-runner) -->
+## Boltz runner: real dispatch, GPU mutex with the LLM (added)
+
+**Pre-existing bug fixed first:** `submit_job`'s INSERT had
+`VALUES (?,?,?,?,?,?,?,?,?,'pending','',?,?)` — 13 values for 12 columns,
+so **every** Boltz submission 500'd with
+`sqlite3.OperationalError`. One `?` removed. This was in the code before
+any of this session's work; the submit path had simply never been run.
+
+**Environment**
+- `BOLTZ_WORKDIR` is the name compose passes. `.env` had
+  `BOLTZ_PC_WORKDIR`, which never reached the container and left the
+  placeholder `/home/your_username/boltz-jobs`. `_runner_config` now
+  accepts BOTH names.
+- `BOLTZ_REMOTE_BIN` (new) — **an SSH command runs a non-interactive
+  shell, which does not source .bashrc, so conda is NOT on PATH and a
+  bare `boltz` fails.** Set to
+  `/home/max/anaconda3/envs/boltz_env/bin/boltz`.
+- `BOLTZ_GPU_FREE_MIB` (default 3000) and `BOLTZ_GPU_WAIT` (default 1800).
+- `_runner_configured()` now needs only `BOLTZ_PC_IP` + `BOLTZ_PC_USER`.
+  MAC is optional — it is used only for the WoL fallback, and a broadcast
+  cannot cross a bridge network or a subnet anyway.
+- Workstation moved to **192.168.0.174** (was 192.168.1.144) — a different
+  subnet from the home server, which is why WoL is now the fallback and
+  not the primary route.
+
+**Waking**
+- Primary: the wake service (`WAKE_BASE_URL`, Cloudflare Access service
+  token). `GET /api/status` returns `host_up`, `ssh_ok`, `llm_ready`,
+  `busy` and a `detail` dict with `gpu_temp`, `mem_used_mib`, `glimmer`.
+  `POST /api/wake`, `/api/llm-start`, `/api/llm-stop`.
+- **`busy` is an empty string when false, not a boolean.** `_truthy()`
+  handles strings; do not use plain `bool()` on these fields
+  (`core/llm.py` still does — harmless today because "" is falsy, but it
+  would read "false" as True).
+- Fallback: the original WoL magic packet, only when a MAC is set.
+
+**GPU mutex (the LLM and Boltz cannot share the 3090)**
+- New job status `waiting-gpu`. `_wait_for_gpu()` polls every 15 s until
+  `llm_ready` is false AND VRAM <= `BOLTZ_GPU_FREE_MIB`, then proceeds.
+- VRAM is read with `nvidia-smi` **over SSH**, not from the wake
+  service's cached `detail`, so the number is current.
+- **Policy is wait, never stop.** `/api/llm-stop` exists and is NOT
+  called — killing the model could drop a request in flight. Bounded by
+  `BOLTZ_GPU_WAIT` so a job cannot sit in `waiting-gpu` forever; on
+  timeout it errors naming the VRAM in use and tells the user to stop the
+  LLM from the status panel.
+- Idle desktop sits ~1.3-1.4 GB of 24 GB, hence the 3 GB default.
+
+**scp port flag bug (pre-existing, found on the first real dispatch)**
+- `_ssh_opts()` was shared by `_ssh_run`, `_scp_to` and `_scp_from`, but
+  **ssh takes the port as `-p` and scp as `-P`**. scp therefore read the
+  port number as a source FILE and every transfer died with exit 255.
+  Split into `_ssh_opts()` / `_scp_opts()`.
+- `_scp_to` also used `check=True`, so the failure surfaced as a
+  `CalledProcessError` showing the whole argv but **not stderr**. It now
+  raises with the stderr tail instead.
+
+**Job statuses**: pending, waking, waiting-gpu, running, done, error.
+**`boltz_job_events` columns are (id, job_id, ts, level, message)** —
+there is no `created` column.
+
+**Two more bugs found on the first real run**
+- **`msa: single_sequence` is not a Boltz 2 value.** Boltz processed the
+  input, wrote `processed/manifest.json` and **exited 0 without
+  predicting** — the job reported `done` with no structures, in ~3 s.
+  Correct values: omit the `msa` key and pass `--use_msa_server` for a
+  real MSA; `msa: empty` for single-sequence mode.
+- **`OMP_STACKSIZE` poisons torch on the workstation.** Set in `.bashrc`
+  for ORCA, it breaks torch's import-time stack walk with nonsense such
+  as `AttributeError: 'DispatchKey' object has no attribute 'setdefault'`.
+  The remote command is now prefixed with `env -u OMP_STACKSIZE`
+  (configurable via `BOLTZ_ENV_UNSET`, comma-separated). Setting the
+  variable to empty does NOT unset it — `-u` is required. This is the
+  env-leak class documented in the guac-home-ops skill.
+- A **no-structures guard** now fails the job instead of reporting done
+  when no .cif/.pdb/.mmcif came back.
+
+**The workstation's boltz_env is BROKEN — use base instead**
+- `boltz_env` (py3.10) has **torch 2.10.0**; boltz 2.2.1 declares `torch`
+  with no upper bound, so pip installed one far too new. Symptom:
+  errors that MOVE between runs inside `torch/nn/modules/module.py`
+  (`'DispatchKey' object has no attribute 'setdefault'`,
+  `KeyError: None`, `NameError: name '__dict__' is not defined`). An
+  error that wanders around stdlib/torch internals on identical reruns
+  means a broken install, not a logic bug.
+- **base** (py3.12) has **torch 2.5.1** and works. Its boltz is an
+  EDITABLE install from `/home/max/HSteel_project/modules/boltz/src/`,
+  not site-packages.
+- base still needs **`--no_kernels`**: without it, prediction dies with
+  `ImportError: Error importing triangle_multiplicative_update from
+  cuequivariance_ops_torch`, and `cuequivariance-ops-torch` is NOT on
+  PyPI. `--no_kernels` uses the pure-torch path; a 238 aa monomer takes
+  ~10 s on the 3090.
+- Working settings:
+  `BOLTZ_REMOTE_BIN=/home/max/anaconda3/bin/boltz`,
+  `BOLTZ_EXTRA_ARGS=--no_kernels`.
+- `BOLTZ_ENV_UNSET` (default OMP_STACKSIZE) turned out NOT to matter
+  here: a non-interactive ssh session has none of those variables set,
+  and torch imports fine with the inherited environment. Kept as a
+  harmless safety valve.
+
+**Verified**: container -> workstation SSH works, the absolute boltz path
+runs, `nvidia-smi` readable, remote job dirs are created, `~/.boltz`
+weights cache already populated (7.6 GB, so no first-run download). The
+predict step itself has still NOT completed end to end.
+<!-- END (boltz-runner) -->
+
+<!-- BEGIN (boltz-attach) -->
+## Boltz results attach to proteins (added)
+
+A finished job wrote to `/data/boltz_results/<job_id>` but nothing ever
+inserted a `protein_structures` row, so the 3D viewer could not see it.
+
+- `_attach_to_protein(job_id, protein_id, local_dir)` copies the best
+  model into `PROTEIN_FILES_DIR` (lazy import from
+  `features.protein.router`) and inserts a `protein_structures` row.
+  Boltz ranks models, so `*_model_0.cif` is chosen; the rest stay
+  reachable through the job's Results view rather than cluttering the
+  structure list.
+- Called automatically at the end of `_run_job` when the job has a
+  `protein_id`. Attaches from the published results dir, NOT staging,
+  which is deleted immediately after.
+- The note on the row records that **the B-factor column holds pLDDT
+  (0-100), not crystallographic B** — the viewer uses the source string
+  to pick its default colouring.
+- `POST /api/boltz/jobs/{id}/attach {protein_id}` for the manual case:
+  jobs submitted straight from a CDS scan hit carry a raw sequence and
+  no `protein_id`, and jobs that finished before this existed. Requires
+  status `done`. The jobs table shows an **Attach** button only for
+  finished jobs with no `protein_id`.
+- `uuid` was missing from the boltz router's imports; added.
+<!-- END (boltz-attach) -->
+
+<!-- BEGIN (protein-ui-v2) -->
+## Protein UI v2: full width, click-through detail, bottom dock (added)
+
+**Replaces the floating panels.** `protein.js` was rewritten; the earlier
+`_prPanels` / `#pr-panel-host` draggable windows are GONE.
+
+- Three states, not routes: `_prMode` = library | cds, plus `_pr.openId`
+  which, when set, replaces the grid with the full-screen detail view.
+- **Full width**: `.pr-page{max-width:none}`. It used to cap at 1400 px
+  and waste most of a wide screen.
+- **Cards** show a structure thumbnail (4:3) above the title, or a tinted
+  placeholder. The whole thumbnail and the name are both `data-act="open"`.
+- **Detail view**: header with Back / Edit / Recompute, big 3D viewer
+  sized `calc(100vh - var(--pr-dock-h) - 330px)`, then a wide
+  auto-fit values table (11 cells).
+- **Bottom dock** (`#pr-dock`, position:fixed, right:34px to clear the
+  existing right-edge tab rail), mirroring Cloning's dock mode: coloured
+  tabs Analyze / Boltz / Structures / Informatics, ONE panel at a time,
+  clicking the open tab closes it, drag the grip to resize
+  (160 px to 75vh, `localStorage pr-dock-h`). `--pr-dock-h` on
+  `documentElement` pads the page and shrinks the viewer so nothing is
+  covered. **Informatics is a deliberate placeholder.**
+- A CDS scan hit's Boltz button reuses the same dock via
+  `_prRenderCdsDock()` rather than the detail dock.
+
+**Thumbnails**
+- `POST/GET/DELETE /api/protein/proteins/{id}/thumbnail`; PNG saved to
+  `/data/protein_files/thumbs/protein_<id>.png`; `has_thumbnail` on the
+  list rows. Validates base64 + PNG magic, 2 MB cap.
+- Captured browser-side from 3Dmol's `viewer.pngURI()` — no headless GL
+  in the container. Taken automatically ~700 ms after first rendering a
+  structure that has no picture yet, or on demand via "Set card image"
+  (which uses the CURRENT camera angle).
+
+**CDS scanner**
+- `find_tags()` / `strip_tags()` in cds_scan.py: His10/8/6, Strep-II,
+  FLAG, Myc, HA, V5, S-tag, TEV, 3C, thrombin, sortase, Avi. Longest-first
+  so His8 isn't reported as His6. `terminus` is N / C / internal by
+  position; **only N- and C-terminal tags are stripped**, because an
+  internal match in a long protein is usually coincidence and cutting it
+  would join two unrelated halves.
+- `ignore_tags` (default ON) strips tags from both sides before
+  comparing, so a His-tagged construct matches its untagged parent as
+  identical. Nucleotide comparison is dropped in that mode, since
+  stripped cores no longer align with the DNA — so identical vs
+  codon_optimised cannot be distinguished while it is on.
+- Options are now a 4-column grid; relations are colour-coded
+  (`.pr-rel.ok/.opt/.ala/.mut/.cut`); tags show as blue chips.
+- **SeqViz map** per CDS ("Show map"): reuses cloning.js's
+  `_loadSeqVizDeps()` and `window.seqviz.Viewer` — same bundle scope, and
+  cloning loads before protein in FEATURE_ORDER. Tag positions are
+  residues, so they are multiplied by 3 for the nucleotide map.
+
+**Not done**
+- Auto-queuing Boltz for confirmed CDSs (asked for, deliberately held).
+- Informatics panel content.
+- The dock is desktop-shaped; on a phone it covers a lot of a small
+  screen.
+<!-- END (protein-ui-v2) -->
+
+<!-- BEGIN (protein-ui-v3) -->
+## Protein UI v3: inline analysis, real tool windows, sequence-structure link
+
+**What moved out of the dock.** Analyze and Structures are now PAGE
+sections, not windows — they are reference content you read while looking
+at the structure. Only **Boltz** and **Informatics** remain as windows.
+
+**Windows now match the Cloning page.** `_prw` in protein.js; classes
+`#prw-tabs` / `.prw` / `.prw-h` / `.prw-b` / `.prw-r` / `.prw-dh` mirror
+cloning's `cldw-*`, including the `color-mix` tinted header and the
+corner resize gradient. Three modes cycled by the Layout tab (and the
+per-window `.prw-md` button): **dock** (bottom, full width, right edge
+34 px short of the rail, one window at a time, others wait with a dimmed
+tab), **side** (right edge, full height, `min(460px,46vw)`, pushes
+`.main` over — like the DNA panel) and **float** (movable, resizable,
+several at once, geometry in `localStorage pr-win-geom`).
+`localStorage pr-win-mode` / `pr-dock-h`.
+
+**Alt+B** toggles the Boltz window, matching the DNA panel's Alt+P.
+Ignored while typing and only while `#pr-root` exists. Alt+P is taken by
+features/import_data.js, so don't reuse it.
+
+**Sequence box ↔ 3D viewer.** `_prSeqBoxHTML` renders one `<span
+class="pr-aa" data-i="N">` per residue; `_prBindSeqBox` does
+mousedown/mousemove/mouseup drag selection; `_pvHighlight` re-applies the
+base style then overlays `{resi: "from-to"}` in red and re-renders.
+**Assumes the model numbers residues from 1**, which Boltz output does —
+an RCSB entry with author numbering will highlight the wrong span.
+
+**Prediction log** per protein (`_prJobLogHTML`): every Boltz job with
+`protein_id` = this protein, newest first, with an **Attach model**
+button on finished jobs.
+
+**Attach button bug (mine).** The jobs table only offered Attach when
+`protein_id` was NULL. A job submitted from a protein card HAS one, so if
+it finished before auto-attach existed there was no way to attach it at
+all. Now offered on every `done` job.
+
+**No-structure prompt** on the detail page: Fold with Boltz (one-click
+monomer with defaults), Boltz options, Find in PDB.
+
+**Not done — asked for, deliberately deferred**
+- The global fold launcher: selecting a region in Cloning and opening it
+  in Boltz to translate+fold in one step; a picker that accepts raw DNA or
+  protein, or a DNA-manager region via SeqViz, or a protein list tab.
+  This is cross-feature (cloning + import_data + protein) and wants its
+  own pass.
+- Refolds / cofolds as distinct run types.
+- Auto-queuing Boltz for confirmed CDSs.
+- Making the protein page a full DNA-manager-style searchable manager.
+<!-- END (protein-ui-v3) -->
+
+<!-- BEGIN (fold-launcher) -->
+## Global fold launcher — the DNA/protein manager join
+
+**static/features/fold_launcher.js** (new feature, must be added to
+`FEATURE_ORDER` in build.py, after "protein" and before "boltz").
+
+`window.openFoldLauncher(opts)` opens one overlay from anywhere:
+- `{sequence, label}` — a sequence the caller already has
+- `{dnaKind, dnaId, start, end, strand}` — a DNA record and optional region
+
+**The chain tray is the whole design.** Everything picked lands in a tray,
+and the run type follows from its contents rather than from a mode switch:
+one chain ×1 is a monomer, one chain ×N a homo-oligomer (so a self-dock is
+just ×2), and two or more distinct chains a cofold. That is why joining the
+two managers matters — once a sequence is in the tray, nothing cares which
+side it came from.
+
+Sources: paste (DNA auto-detected by >90% ACGTUN and translated, with an
+explicit override), a DNA record (whole sequence, one of its annotated
+CDSs, or a hand-entered region on either strand), or a saved protein.
+
+**Backend already present** (written earlier in this session):
+- `GET /api/protein/fold-targets?q=` — proteins + DNA records in one call.
+- `GET /api/protein/dna/{kind}/{id}/sequence` — sequence, `circular`, and
+  annotated CDSs with their translations, for the region picker. NOTE: a
+  second endpoint of the same path was briefly added and removed — FastAPI
+  serves the FIRST match, so a duplicate path silently shadows.
+- `GET /api/protein/dna/{kind}/{id}/translate?coding_start=&coding_end=&strand=`
+  — forward coordinates, mirrored for the minus strand.
+- `_make_yaml_chains(chains, settings)` in the boltz router emits one
+  `- protein:` block per copy across distinct chains, so cofolds work.
+  `SubmitJob.chains` = `[{sequence, copies?, label?}]`, capped at 8 total.
+  `_make_yaml` now delegates to it, so monomer output is unchanged.
+- A single-chain job from a saved protein keeps `protein_id`, so its model
+  auto-attaches on completion.
+
+**Cloning hook**: `_clFoldSelection()` adds a **⚘ Fold** button to the
+selection bar (`_clRenderSelBar`). It passes the record and coordinates
+only — the region is translated server-side. Cloning calls kit parts
+"kit-part"; DNA_KINDS calls them "kitpart", hence the rename in the hook.
+
+**Fixed after first real use**: the scan response carried `nt_len` but not
+`nt`, so the SeqViz map fell back to its `'ATG'` placeholder and drew three
+bases. `nt` is now returned per CDS (it makes the response larger — roughly
+1 kB per CDS — which is the trade for being able to draw a map without a
+second request). The map also shows a translation track now, scales its
+height with the sequence, and match rows name the matching CDS so two hits
+on the same record are distinguishable.
+
+**Not done**
+- No Fold button on DNA manager rows yet; reach it via the launcher's own
+  DNA tab or from Cloning.
+- Refold (re-run an existing job with new parameters) is not a distinct
+  action; resubmit from the launcher instead.
+- Ligands/nucleic-acid chains in a cofold — protein chains only.
+<!-- END (fold-launcher) -->
+
+<!-- BEGIN (fold-launcher-v2) -->
+## Fold launcher v2: floating window, AlphaFold-style entity list
+
+**It was rendering as a banner across the top of the page.** It is now a
+real floating window (`#fl-win`, position:fixed, draggable header, corner
+resize, centred on first open, Escape or ✕ to close), like the DNA panel.
+**Alt+F** toggles it. Alt+P is primers, Alt+B is the Boltz dock.
+
+**Entity list, modelled on the AlphaFold server.** Each row is a type, a
+copy count and a payload:
+- Protein / DNA / RNA → a `sequence` block
+- Ion / CCD code → a `ligand` block with `ccd:`
+- SMILES → a `ligand` block with `smiles:` (single-quoted, because SMILES
+  routinely contain characters YAML reads as structure)
+
+**Boltz has no "ion" type** — ions and cofactors are ligands with a CCD
+code. "Ion" and "CCD code" are UI conveniences that both submit
+`type: "ligand"`; the only difference is which shortlist they offer
+(`_FL_IONS`: FE2, FE, ZN, MG, CA, MN, CU, NI, K, NA, CO, CL;
+`_FL_COFACTORS`: AKG, SAH, SAM, ATP, ADP, NAD, NAP, FAD, HEM, GTP, PLP).
+
+**Backend** `_make_yaml_chains` now takes `type` per entity and validates
+per type: nucleotides against ACGTUN, CCD codes against `^[A-Z0-9]{1,5}$`,
+ligands needing a code or SMILES. `protein_sequence` on the job row is the
+first POLYMER, since a ligand-only job legitimately has none. `msa:` is
+written for protein chains only.
+
+`POST /api/boltz/translate {dna_sequence, dna_start?, dna_end?}` added for
+the Paste tab — the per-record translate needs a saved record, this takes
+loose text.
+
+**The run type is still derived, never chosen**: one protein ×1 monomer,
+×2 self-dock, ×N oligomer, two or more distinct polymers a cofold, plus a
+count of ligands.
+
+**Not done**
+- No drag-to-reorder of entity rows (the grip is decorative).
+- Boltz also supports constraints (pockets, bonds) and MSA file paths;
+  neither is exposed.
+- Protein chains can take modifications in Boltz YAML; not exposed.
+<!-- END (fold-launcher-v2) -->
+
+<!-- BEGIN (boltz-page-v2) -->
+## Boltz page rebuilt; the Cloning banner removed
+
+**The bar at the top of the Cloning page was boltz.js, not the launcher.**
+An IIFE in `static/features/boltz.js` injected `#boltz-clone-bar` above
+the page content via a MutationObserver AND a 1-second setInterval, and
+only ever offered one action. It is **deleted**. Cloning's selection bar
+now has the ⚘ Fold button (`_clFoldSelection`), which opens the launcher
+with the region loaded. `window._boltzSubmitFromCloning` is kept as a
+shim and routes to the launcher rather than submitting blind.
+
+**The Boltz page uses the SAME entity builder as the floating launcher.**
+`_flBodyHTML()` in fold_launcher.js returns the entity list, picker and
+parameters; the window wraps it in chrome, and the Boltz page renders it
+into `#fl-inline` via `_flRenderInline()`. One state (`_fl.entities`),
+one set of handlers — opening the window while the page is open shows the
+same rows. The old "NEW PLAIN RUN" single-textarea form is gone.
+
+`_flRender()` always calls `_flRenderInline()` first so the page stays in
+step whether or not the window is open; `_flSubmit` closes the window only
+if it is open, and re-renders the Boltz page when it is the active view.
+
+Jobs table: run type derived from `parameters.intent`/`copies`, status
+pills, per-row Log / Results / Re-run / delete, and an inline detail pane
+(`#bz-detail`). The log view reads `/api/boltz/jobs/{id}/log` and colours
+by level.
+
+**Cloning coordinate bug (fixed)**: SeqViz reports a selection as a
+0-based start with an EXCLUSIVE end — the rest of cloning.js relies on
+that via `seq.slice(start, end)`, and the old boltz.js bar did too. The
+first `_clFoldSelection` passed those straight into `coding_start` /
+`coding_end`, which are **1-based inclusive**, so every fold from Cloning
+was shifted one base and the reading frame was wrong. It now sends
+`start + 1` and `end` unchanged; 0-based 400..883 becomes 401..883, 483 bp
+either way. It also reports clearly when there is no selection, no saved
+record behind the tab, a region under 6 bp, or a length that is not a
+multiple of 3.
+
+**DNA picker** in the launcher is now grouped by record kind with counts
+and a coloured sticky header (`_flDnaListHTML`, `_FL_DNA_GROUPS`),
+matching `_clRenderLibPicker` in cloning.js so picking DNA looks the same
+wherever it happens.
+
+**Not done**
+- No drag-to-reorder of entity rows.
+- Boltz constraints (pockets, bonds), MSA file paths and residue
+  modifications are still not exposed.
+<!-- END (boltz-page-v2) -->
+
+<!-- BEGIN (fusion-modules) -->
+## Fusion modules, POI extraction, open ORFs, name suggestions
+
+**features/protein/modules.py** (new). Table `protein_modules`
+(name, category, sequence, match_mode, min_identity, foldable, builtin).
+
+A construct is rarely one protein — it is Strep-MBP-TEV-POI or
+His6-SUMO-POI. `decompose(protein, modules)` splits it into an ordered
+list of recognised modules plus the leftover, which is the **POI**.
+Returns `architecture` ("His6 - TEV site - POI(117 aa) - Strep-II"),
+`modules`, `core`, `core_start/end`.
+
+- Overlaps resolved longest-first (hence `load_modules` orders by length),
+  so His8 wins over His6 and a carrier wins over a linker inside it.
+- The core is the LONGEST unclaimed gap; a fusion leaves several.
+- Trailing/leading pure G/S runs up to 6 residues are trimmed off the
+  core. Without it a bare "GS" stub stays glued to the POI and stops it
+  matching the untagged parent.
+- `foldable` marks which pieces are worth folding alone. His6 and TEV are
+  not structures; a carrier is. Defaults to length >= 40.
+
+**Carriers are deliberately NOT seeded.** Writing a 370-residue MBP or a
+SUMO from memory and being subtly wrong would mis-split every construct
+using it, and the error would look like a real result. Seeded modules are
+only short published motifs that can be stated exactly (His10/8/6,
+Strep-II, FLAG, Myc, HA, V5, S-tag, Avi, TEV, 3C, thrombin,
+enterokinase, sortase, GS/GSG linkers). MBP, SUMO, GST, Trx are added by
+pasting the sequence once via **Fusion modules** in the CDS scan view.
+Under 25 residues matches exactly; longer matches at 90 % identity
+(ungapped windowed), so a vector's own copy still counts.
+
+Endpoints: `GET/POST /api/protein/modules`,
+`DELETE /api/protein/modules/{id}`, `POST /api/protein/decompose`.
+
+**CDS scan**
+- Each result carries `architecture`, `modules`, `core`, `core_len` and
+  `suggested_name`, drawn as a coloured architecture bar.
+- **Fold POI** is the primary action; **Fold whole construct** is
+  separate. The base protein should not carry affinity tags; tags go on
+  afterwards to check they do not interfere.
+- `suggested_name` prefers the record's `use` field (plasmids, gblocks)
+  or `description` (parts, kit_parts) over the lab identifier — first
+  clause only, 3-60 chars. `_scan_records` now carries those columns.
+
+**Open ORFs** (`open_orfs` in cds_scan.py): ATG runs that reach the end of
+a LINEAR record with no stop codon. Golden Gate inserts read through into
+a vector-encoded tag, so `find_orfs` — which requires a stop — missed the
+very thing the gBlock is for. Tagged `sources: ["open_orf"]` with an
+explaining issue note. Linear records only; on a circular one an open
+frame just wraps.
+
+**Live follow** in the fold launcher: tick "Follow the Cloning highlight"
+and each new selection REPLACES the live chain (`_flLive.index`) rather
+than appending. Manually added rows are untouched. Polled every 400 ms on
+a signature rather than hooked, because cloning.js has no selection event
+and `_clOnSeqVizSelection` fires for much more than a finished drag.
+Off by default.
+
+**Not done**
+- **Writing annotations back into the .gb files** for linked CDS regions.
+  Asked for, not built — it means rewriting user files, and it needs a
+  decision about what happens to existing features and whether edits are
+  reversible.
+- Module ORDER is not validated (nothing checks a TEV site actually sits
+  between a carrier and the POI).
+- No per-module fold shortcut ("fold just the MBP") beyond adding it in
+  the launcher by hand.
+<!-- END (fusion-modules) -->
+
+<!-- BEGIN (annotation-text-and-llm) -->
+## Reading annotation TEXT, and the LLM annotation assistant
+
+**The matching was sequence-only.** A .gb feature labelled
+`MBP (MalE native, StrepII fused)` already says what the construct is, but
+nothing read it — modules were recognised only by sequence, so an
+unpasted carrier was invisible.
+
+`mentions_in_name(label, modules)` in modules.py now reads annotation
+text. It splits on non-alphanumerics (keeping `StrepII` and `6xHis`
+whole), also tries adjacent token pairs so "maltose binding" and "TEV
+site" match, and compares against each module's name plus an `ALIASES`
+list (new `aliases` column). Returns:
+- `matched` — modules named in the text
+- `missing_sequence` — carriers in `KNOWN_CARRIER_NAMES` (MBP, SUMO, GST,
+  Trx, NusA, GFP, Halo, SNAP) that the text names but which have no
+  sequence in the library yet
+
+That second list is the point: the scan now says "this says MBP, paste
+the MBP sequence and I can split it" instead of silently ignoring it.
+Surfaced per CDS as `named_modules` / `needs_sequence_for`.
+
+**LLM annotation assistant** — `POST /api/protein/llm-annotate`
+`{items, instruction?}` via `core.llm.call_llm_3090`. Sends the trimmed
+scan items (key, length, annotation, architecture, named parts, top
+matches) and asks for JSON: a short human name, a one-line `use`, a
+confidence, a reason, and links between items by key.
+
+Guards that matter:
+- **Suggestions only.** Nothing is written until accepted.
+- **Keys the model invents are dropped** — only keys that were sent back
+  are accepted, so it cannot annotate a record that was not in scope.
+- Response is unfenced and brace-trimmed before parsing (models wrap JSON
+  often enough to be worth three lines); bad JSON gives 502 with the
+  first 300 characters, an unreachable model gives 503.
+- The system prompt forbids inventing function and tells it to return an
+  empty name for an unnamed ORF with no annotation and no matches rather
+  than guessing.
+- Capped at 40 items per call.
+
+`POST /api/protein/apply-annotation {kind, dna_id, use}` writes an
+accepted note to the record's `use` (plasmids, gblocks) or `description`
+(parts, kit_parts). It touches **only that free-text column** — never a
+sequence, never a .gb file.
+
+**The model shares the 3090 with Boltz.** A fold in flight means the LLM
+is unavailable or slow; that contention is handled by the Boltz runner
+waiting for the GPU (`_wait_for_gpu`), not here.
+
+**Not done**
+- Still no writing of annotations back into .gb files.
+- The assistant does not create proteins or links itself; it only
+  proposes, and only the `use` note can be applied in one click.
+<!-- END (annotation-text-and-llm) -->
+
+<!-- BEGIN (gb-annotation-history) -->
+## Writing annotations to .gb files, with revision history
+
+**features/protein/gb_history.py** (new). Table `gb_revisions`
+(kind, dna_id, gb_path, content, feature_count, source, summary, created,
+is_revert).
+
+Writing into a user's own map files is only safe if undoable, so a
+snapshot stores **the whole file**, not a diff. A 5 kb plasmid is 20-40 kB
+of GenBank text; a few dozen revisions cost less than one structure file,
+and a byte-for-byte restore beats replaying edits that may not invert
+cleanly. Capped at `MAX_REVISIONS = 50` per record, oldest pruned.
+
+- `read_features(path)` — flattened features with name, colour, 1-based
+  start/end, strand. **Index is positional**, so re-read after any write:
+  deleting a feature shifts the rest.
+- `apply_edits(path, edits, additions, deletions)` — rewrites **only the
+  FEATURES table**. Sequence and header are untouched, so an annotation
+  edit cannot lose anything else. Validates colours as `#rrggbb` and
+  spans against the sequence length. Sets `molecule_type` if missing,
+  which older files often lack and the writer requires.
+- Names are written to BOTH `/label` and `/gene`; colours to
+  `ApEinfo_fwdcolor` and `ApEinfo_revcolor`, which ApE, SnapGene and
+  Benchling all read.
+- `revert(conn, id)` snapshots the current file FIRST, so a revert is
+  itself undoable (`is_revert=1`).
+
+Endpoints: `GET /api/protein/gb/{kind}/{id}/features` (features +
+revisions), `POST /api/protein/gb/{kind}/{id}/annotate`,
+`POST /api/protein/gb/annotate-cds` (write a scan hit),
+`GET /api/protein/gb/history/{rev}` (download that version),
+`POST /api/protein/gb/history/{rev}/revert`,
+`DELETE /api/protein/gb/history/{rev}`.
+
+**Guards**
+- `annotate-cds` returns **409** when a feature of the same type already
+  covers that exact span, so re-running a scan cannot pile duplicates
+  onto a map.
+- Origin-spanning CDSs are NOT offered for annotation — a wrapped feature
+  needs a compound location, which this writer does not build.
+- If the writer throws partway, the snapshot is still committed and the
+  error names the revision holding the previous version.
+
+**UI**: each CDS card gets **Annotate on map** (prompts for the name,
+defaulting to the `use`-derived suggestion) and **History** (revision
+list with Download and Revert to this).
+
+**Not done**
+- No compound/joined locations, so origin-spanning features cannot be
+  written.
+- No diff view between revisions; you can download two and compare
+  outside.
+- Revisions are global, not per user — there is no author column.
+<!-- END (gb-annotation-history) -->
+
+<!-- BEGIN (core-grouping-library-match) -->
+## Grouping by POI, and knowing what is already in the library
+
+**Two near-identical rows for the same protein.** Grouping keyed on the
+FULL protein sequence, so `POI` and `POI+His6` were different strings and
+appeared as separate listings even though the protein of interest is the
+same one.
+
+- `group_by_protein(entries, key_fn=None)` now takes a key function; the
+  scan passes `_mods.core_of(...)`, so every construct sharing a POI
+  collapses into one row. `group_by_core` (default ON) turns it off.
+- The row's representative is the SHORTEST form — the one carrying the
+  fewest extra tags — and every distinct full-length form is listed as a
+  `variant` with its own architecture and record. One row reading
+  "2 forms: 238 aa bare in plasmid #1, 244 aa + His6 in plasmid #34".
+
+**The scan never checked the protein library.** It offered to create a
+protein that was already saved and folded. Each row now carries
+`library_match` {id, name, colour, relation}: exact protein, then same
+POI core, then a `classify()` relation above the identity floor.
+`Create protein` is replaced by `Open <name>` when there is a match, and
+a green banner names it.
+
+The scan fills stats for any protein with none before building that
+index — a protein saved moments earlier has no cached `protein_seq` and
+would otherwise be invisible, so the scan would offer to create it again.
+
+**Not done**
+- No "merge these two library proteins" action; the match only links.
+- The representative form is chosen by length, not by which record you
+  would rather work from.
+<!-- END (core-grouping-library-match) -->

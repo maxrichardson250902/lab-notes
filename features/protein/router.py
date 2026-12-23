@@ -9,6 +9,7 @@ first stop. Explicit coding_start / coding_end on the protein row win
 over both. Nothing here writes to the DNA tables.
 """
 import hashlib
+import json
 import os
 import re
 import uuid
@@ -507,6 +508,8 @@ def list_proteins():
         if dirty:
             conn.commit()
         for item in items:
+            item["has_thumbnail"] = os.path.isfile(
+                os.path.join(PROTEIN_FILES_DIR, "thumbs", "protein_%d.png" % item["id"]))
             item["structure_count"] = conn.execute(
                 "SELECT COUNT(*) AS n FROM protein_structures WHERE protein_id=?",
                 (item["id"],)).fetchone()["n"]
@@ -630,10 +633,21 @@ def dna_options(kind: Optional[str] = None, q: Optional[str] = None):
 
 
 @router.get("/protein/dna/{kind}/{dna_id}/translate")
-def translate_dna_component(kind: str, dna_id: int, coding_start: Optional[int] = None, coding_end: Optional[int] = None):
+def translate_dna_component(kind: str, dna_id: int, coding_start: Optional[int] = None,
+                            coding_end: Optional[int] = None, strand: Optional[int] = 1):
     comp = _get_dna_component(kind, dna_id)
     if not comp["found"]:
         raise HTTPException(404, "DNA component not found")
+    # Coordinates are always forward; a minus-strand region is mirrored onto
+    # the reverse complement, the same convention the proteins table uses.
+    if int(strand or 1) == -1:
+        comp = dict(comp)
+        fwd = _clean_dna(comp.get("sequence") or "")
+        L = len(fwd)
+        comp["sequence"] = _revcomp_dna(fwd)
+        comp["cds_sequence"] = None
+        if coding_start is not None and coding_end is not None and L:
+            coding_start, coding_end = L - int(coding_end) + 1, L - int(coding_start) + 1
     if coding_start or coding_end:
         tr = _translate_from_start(comp["sequence"], coding_start, coding_end)
     elif comp.get("cds_sequence"):
@@ -940,6 +954,7 @@ def pdb_fetch(protein_id: int, body: PdbFetch):
 # codon-optimised copy matches its parent exactly. See cds_scan.py.
 
 from features.protein import cds_scan as _cds
+from features.protein import modules as _mods
 
 # Which tables can be scanned or searched, and how to reach their sequence.
 # Mirrors DNA_KINDS but adds the circular flag and the .gb path, both of
@@ -977,8 +992,24 @@ def _scan_records(conn, kinds):
                 "project": r.get("project") or "", "sequence": seq,
                 "circular": info["circular"], "gb_path": gb_path,
                 "has_sequence": bool(seq),
+                # Carried so a CDS can be named after what the record is
+                # FOR rather than its lab identifier. plasmids/gblocks use
+                # "use"; parts/kit_parts use "description".
+                "use": r.get("use") or "",
+                "description": r.get("description") or "",
+                "notes": r.get("notes") or "",
             })
     return rows
+
+
+def first_kind_of(group):
+    occ = (group.get("occurrences") or [{}])[0]
+    return occ.get("kind")
+
+
+def first_id_of(group):
+    occ = (group.get("occurrences") or [{}])[0]
+    return occ.get("id")
 
 
 class CdsScanRequest(BaseModel):
@@ -1002,6 +1033,11 @@ class CdsScanRequest(BaseModel):
     # (truncation / fragment / extension) this is coverage, where a short
     # peptide inside a long ORF scores ~20% and is meaningless.
     min_identity: Optional[float] = 70.0
+    # Strip terminal His/Strep/FLAG etc. before comparing, so a tagged
+    # construct matches its untagged parent.
+    ignore_tags: Optional[bool] = True
+    # Collapse constructs that share a protein of interest into one row.
+    group_by_core: Optional[bool] = True
 
 
 @router.post("/protein/cds-scan")
@@ -1019,6 +1055,10 @@ def cds_scan(body: CdsScanRequest):
     with get_db() as conn:
         all_kinds = sorted(set(sources) | set(targets))
         records = _scan_records(conn, all_kinds)
+        _modules_ready(conn)
+        conn.commit()
+        module_lib = _mods.load_modules(conn)
+    by_key = {(r["kind"], r["id"]): r for r in records}
 
     # Build the catalogue once over everything, then pull the source CDSs out
     # of it. Scanning each record twice (once as source, once as target)
@@ -1046,7 +1086,36 @@ def cds_scan(body: CdsScanRequest):
     for rec in records:
         if rec["kind"] in sources:
             source_entries.extend(by_record.get((rec["kind"], rec["id"]), []))
-    groups = _cds.group_by_protein(source_entries)
+    # Group on the POI core so a construct and its tagged sibling are one
+    # row, not two. Falls back to the whole protein when nothing is
+    # recognised, which is the old behaviour.
+    def _group_key(entry):
+        if not body.group_by_core:
+            return entry["protein"]
+        return _mods.core_of(entry["protein"], module_lib) or entry["protein"]
+
+    groups = _cds.group_by_protein(source_entries, key_fn=_group_key)
+
+    # Everything already in the protein library, so the scan can say "you
+    # have this one" instead of offering to create a duplicate.
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        # Fill stats for any protein that has never been computed, or a
+        # protein saved moments ago would be invisible here and the scan
+        # would offer to create it again.
+        pending = [dict(r) for r in conn.execute(
+            "SELECT * FROM proteins WHERE stats_updated IS NULL OR stats_updated=''").fetchall()]
+        if pending:
+            for row in pending:
+                _refresh_row_stats(conn, row)
+            conn.commit()
+        lib_rows = [dict(r) for r in conn.execute(
+            "SELECT id, name, protein_seq, colour FROM proteins WHERE protein_seq != ''").fetchall()]
+    lib = []
+    for r in lib_rows:
+        lib.append({"id": r["id"], "name": r["name"], "colour": r.get("colour") or "",
+                    "protein": r["protein_seq"],
+                    "core": _mods.core_of(r["protein_seq"], module_lib) or r["protein_seq"]})
 
     std_index = _cds.standard_part_index()
     threshold = int(body.common_threshold or 0)
@@ -1060,8 +1129,35 @@ def cds_scan(body: CdsScanRequest):
         if body.hide_standard_parts and std:
             hidden_standard += 1
             continue
+        arch = _mods.decompose(g["protein"], module_lib)
+        named = _mods.mentions_in_name(
+            " ".join(filter(None, [g.get("name"),
+                                   (by_key.get((first_kind_of(g), first_id_of(g))) or {}).get("use"),
+                                   (by_key.get((first_kind_of(g), first_id_of(g))) or {}).get("description")])),
+            module_lib)
+        src_row = by_key.get((first_kind_of(g), first_id_of(g))) or {}
+        suggested = _mods.suggest_name(src_row, g.get("name"))
+        # Does the library already hold this protein? Compare cores, so a
+        # saved untagged protein matches a tagged construct here.
+        gcore = arch.get("core") or g["protein"]
+        lib_match = None
+        for lp in lib:
+            if lp["protein"] == g["protein"] or lp["core"] == gcore:
+                lib_match = {"id": lp["id"], "name": lp["name"], "colour": lp["colour"],
+                             "relation": "identical" if lp["protein"] == g["protein"] else "same POI"}
+                break
+        if lib_match is None:
+            for lp in lib:
+                rel, diffs, ident = _cds.classify(gcore, "", lp["core"], "",
+                                                  max_subs=max_subs, min_identity=min_identity)
+                if rel:
+                    lib_match = {"id": lp["id"], "name": lp["name"], "colour": lp["colour"],
+                                 "relation": rel, "identity_percent": ident}
+                    break
+
         matches = _cds.match_cds(g, catalogue, max_subs=max_subs,
-                                 min_identity=min_identity)
+                                 min_identity=min_identity,
+                                 ignore_tags=bool(body.ignore_tags))
         if body.only_with_matches and not matches:
             continue
         first = g["occurrences"][0] if g["occurrences"] else {}
@@ -1070,6 +1166,9 @@ def cds_scan(body: CdsScanRequest):
             "cds_name": g.get("name") or "",
             "protein": g["protein"],
             "aa_len": g["aa_len"],
+            # The nucleotides themselves, so the UI can draw a sequence map.
+            # Without this the map had nothing to render.
+            "nt": g.get("nt") or "",
             "nt_len": len(g.get("nt") or ""),
             "strand": g.get("strand", 1),
             "start": g.get("start"),
@@ -1079,6 +1178,28 @@ def cds_scan(body: CdsScanRequest):
             "issues": g.get("issues") or [],
             "kda": (_protein_stats(g["protein"]) or {}).get("kda"),
             "standard_part": std,
+            "tags": _cds.find_tags(g["protein"]),
+            # How the construct is put together, and which part is the
+            # actual protein of interest.
+            "architecture": arch.get("architecture") or "",
+            "modules": arch.get("modules") or [],
+            "core": arch.get("core") or "",
+            "core_len": len(arch.get("core") or ""),
+            "core_start": arch.get("core_start"),
+            "core_end": arch.get("core_end"),
+            "suggested_name": suggested,
+            # What the annotation TEXT names, independent of sequence
+            # matching — an annotation can say "MBP (MalE native)" long
+            # before the MBP sequence is in the library.
+            "library_match": lib_match,
+            "variants": [{"aa_len": v["aa_len"], "name": v["name"],
+                          "architecture": _mods.decompose(v["protein"], module_lib)["architecture"],
+                          "kind": v["source_kind"], "id": v["source_id"],
+                          "start": v["start"], "end": v["end"], "strand": v["strand"]}
+                         for v in (g.get("variants") or [])],
+            "variant_count": len(g.get("variants") or []),
+            "named_modules": named.get("matched") or [],
+            "needs_sequence_for": named.get("missing_sequence") or [],
             "is_common": is_common,
             "occurrence_count": g["occurrence_count"],
             "occurrences": g["occurrences"],
@@ -1151,3 +1272,474 @@ def create_from_cds(body: CreateFromCds):
         row = _refresh_row_stats(conn, row)
         conn.commit()
     return row
+
+
+# ── Card thumbnails ──────────────────────────────────────────────────────────
+# The viewer renders a structure with 3Dmol in the browser; when it does, the
+# page posts a PNG snapshot back here and the library card shows it. Doing it
+# browser-side avoids needing a headless GL renderer in the container, and
+# costs one small write per structure rather than a live canvas per card.
+
+THUMB_DIR = os.path.join(PROTEIN_FILES_DIR, "thumbs")
+os.makedirs(THUMB_DIR, exist_ok=True)
+_MAX_THUMB_BYTES = 2 * 1024 * 1024
+
+
+def _thumb_path(protein_id):
+    return os.path.join(THUMB_DIR, "protein_%d.png" % int(protein_id))
+
+
+class ThumbBody(BaseModel):
+    png: str          # data:image/png;base64,....
+
+
+@router.post("/protein/proteins/{protein_id}/thumbnail")
+def put_thumbnail(protein_id: int, body: ThumbBody):
+    import base64
+    with get_db() as conn:
+        if not conn.execute("SELECT 1 FROM proteins WHERE id=?", (protein_id,)).fetchone():
+            raise HTTPException(404, "Protein not found")
+    raw = (body.png or "").strip()
+    if "," in raw:
+        raw = raw.split(",", 1)[1]
+    try:
+        data = base64.b64decode(raw, validate=True)
+    except Exception:
+        raise HTTPException(400, "Not valid base64 PNG data")
+    if not data.startswith(b"\x89PNG"):
+        raise HTTPException(400, "Not a PNG")
+    if len(data) > _MAX_THUMB_BYTES:
+        raise HTTPException(400, "Thumbnail too large")
+    with open(_thumb_path(protein_id), "wb") as fh:
+        fh.write(data)
+    return {"ok": True, "bytes": len(data)}
+
+
+@router.get("/protein/proteins/{protein_id}/thumbnail")
+def get_thumbnail(protein_id: int):
+    path = _thumb_path(protein_id)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "No thumbnail")
+    return FileResponse(path, media_type="image/png")
+
+
+@router.delete("/protein/proteins/{protein_id}/thumbnail")
+def delete_thumbnail(protein_id: int):
+    path = _thumb_path(protein_id)
+    if os.path.isfile(path):
+        os.remove(path)
+    return {"ok": True}
+
+
+@router.get("/protein/dna/{kind}/{dna_id}/sequence")
+def dna_sequence(kind: str, dna_id: int):
+    """Raw sequence plus annotated CDS features, for the fold launcher's
+    region picker. Kept separate from /translate so the picker can draw a
+    map and list candidate coding regions before anything is translated."""
+    comp = _get_dna_component(kind, dna_id)
+    if not comp["found"]:
+        raise HTTPException(404, "DNA component not found")
+    info = _SCAN_KINDS.get((kind or "").lower())
+    gb_path = os.path.join(GB_DIR, "%s_%s.gb" % (info["gb"], dna_id)) if info else None
+    feats = _cds.annotated_cds(gb_path) if gb_path else []
+    out = []
+    for f in feats:
+        prot, _ = _cds.translate_nt(f["nt"])
+        out.append({"name": f["name"], "start": f["start"], "end": f["end"],
+                    "strand": f["strand"], "aa_len": len(prot), "protein": prot})
+    return {"kind": kind, "id": dna_id, "name": comp.get("name") or "",
+            "sequence": comp.get("sequence") or "",
+            "length": len(comp.get("sequence") or ""),
+            "circular": bool(info and info.get("circular")),
+            "cds": out}
+
+
+@router.get("/protein/fold-targets")
+def fold_targets(q: Optional[str] = None):
+    """Everything foldable, for the launcher's pickers: saved proteins and
+    DNA records, in one call."""
+    ql = (q or "").lower()
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        rows = [dict(r) for r in conn.execute(
+            "SELECT id,name,project,seq_len,kda,protein_seq,colour,dna_kind,dna_id "
+            "FROM proteins ORDER BY name ASC").fetchall()]
+    proteins = [{"id": r["id"], "name": r["name"], "project": r["project"],
+                 "aa_len": r["seq_len"], "kda": r["kda"], "colour": r["colour"],
+                 "has_sequence": bool(r["protein_seq"]),
+                 "dna_kind": r["dna_kind"], "dna_id": r["dna_id"]}
+                for r in rows if not ql or ql in (r["name"] or "").lower()]
+    dna = dna_options(None, q).get("items", [])
+    return {"proteins": proteins, "dna": dna}
+
+
+# ── Fusion modules ───────────────────────────────────────────────────────────
+# The pieces a construct is built from. Short motifs ship built in; carriers
+# like MBP and SUMO are added by pasting the sequence once, because writing
+# a 370-residue domain from memory and being slightly wrong would mis-split
+# every construct that uses it.
+
+def _modules_ready(conn):
+    _mods.seed_builtins(conn, datetime.utcnow().isoformat())
+
+
+class ModuleBody(BaseModel):
+    name: str
+    category: Optional[str] = "tag"
+    sequence: str
+    match_mode: Optional[str] = None
+    min_identity: Optional[float] = 90.0
+    foldable: Optional[bool] = None
+    notes: Optional[str] = ""
+
+
+@router.get("/protein/modules")
+def list_modules():
+    with get_db() as conn:
+        _modules_ready(conn)
+        conn.commit()
+        items = _mods.load_modules(conn)
+    return {"items": items, "categories": list(_mods.CATEGORIES)}
+
+
+@router.post("/protein/modules")
+def add_module(body: ModuleBody):
+    seq = "".join(c for c in (body.sequence or "").upper() if c.isalpha())
+    if len(seq) < 3:
+        raise HTTPException(400, "A module needs at least 3 residues")
+    bad = sorted(set(c for c in seq if c not in RESIDUE_MASS))
+    if bad:
+        raise HTTPException(400, "Not a protein sequence — unexpected: " + ", ".join(bad))
+    cat = (body.category or "tag").lower()
+    if cat not in _mods.CATEGORIES:
+        raise HTTPException(400, "category must be one of " + ", ".join(_mods.CATEGORIES))
+    # Short motifs must match exactly; identity on 6 residues is noise.
+    mode = (body.match_mode or ("exact" if len(seq) < 25 else "identity")).lower()
+    if mode not in ("exact", "identity"):
+        raise HTTPException(400, "match_mode must be exact or identity")
+    foldable = bool(body.foldable) if body.foldable is not None else (len(seq) >= 40)
+    now = datetime.utcnow().isoformat()
+    with get_db() as conn:
+        _modules_ready(conn)
+        cur = conn.execute(
+            "INSERT INTO protein_modules (name, category, sequence, match_mode, "
+            "min_identity, foldable, builtin, notes, created) VALUES (?,?,?,?,?,?,0,?,?)",
+            (body.name.strip()[:80], cat, seq, mode,
+             max(50.0, min(100.0, float(body.min_identity or 90.0))),
+             int(foldable), (body.notes or "")[:400], now))
+        conn.commit()
+        row = dict(conn.execute("SELECT * FROM protein_modules WHERE id=?", (cur.lastrowid,)).fetchone())
+    return row
+
+
+@router.delete("/protein/modules/{module_id}")
+def delete_module(module_id: int):
+    with get_db() as conn:
+        row = conn.execute("SELECT builtin FROM protein_modules WHERE id=?", (module_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Module not found")
+        conn.execute("DELETE FROM protein_modules WHERE id=?", (module_id,))
+        conn.commit()
+    return {"ok": True}
+
+
+class DecomposeBody(BaseModel):
+    sequence: str
+
+
+@router.post("/protein/decompose")
+def decompose_protein(body: DecomposeBody):
+    """Split a protein into its recognised modules plus the POI."""
+    seq = "".join(c for c in (body.sequence or "").upper() if c.isalpha())
+    if not seq:
+        raise HTTPException(400, "No sequence")
+    with get_db() as conn:
+        _modules_ready(conn)
+        conn.commit()
+        mods = _mods.load_modules(conn)
+    d = _mods.decompose(seq, mods)
+    d["length"] = len(seq)
+    return d
+
+
+# ── LLM annotation assistant ────────────────────────────────────────────────
+# Reads a scan's results and proposes tidier names, a short "use" line, and
+# links between things. Everything it returns is a SUGGESTION — nothing is
+# written until the user accepts it. The model runs on the same 3090 as
+# Boltz, so it cannot be called while a fold is running; that contention is
+# handled by the Boltz runner waiting, not here.
+
+class LlmAnnotateBody(BaseModel):
+    items: list                      # trimmed scan items
+    instruction: Optional[str] = ""
+
+
+_LLM_ANNOTATE_SYSTEM = (
+    "You are a molecular biology lab assistant. You are given coding sequences "
+    "found in a researcher's plasmid and gBlock collection, with any existing "
+    "annotation text, the detected fusion architecture, and which other records "
+    "they match.\n"
+    "For each item propose:\n"
+    "  name  - a short, human protein name. Prefer what the thing IS over lab "
+    "identifiers like pMR311 or gMR24. Keep it under 50 characters.\n"
+    "  use   - one short sentence on what it is for. Empty string if you cannot tell.\n"
+    "  links - short notes about relationships to the other listed items, by their key.\n"
+    "Rules: do not invent function you cannot support from the text given. If an "
+    "item is only an unnamed ORF with no annotation and no matches, say so with "
+    "an empty name rather than guessing. Never claim a protein's activity from "
+    "its length alone.\n"
+    "Reply with JSON only, no prose, no markdown fence:\n"
+    '{"items":[{"key":"...","name":"...","use":"...","confidence":"high|medium|low",'
+    '"links":[{"key":"...","note":"..."}],"reason":"..."}]}'
+)
+
+
+@router.post("/protein/llm-annotate")
+def llm_annotate(body: LlmAnnotateBody):
+    try:
+        from core.llm import call_llm_3090, LLMUnavailable
+    except Exception as e:
+        raise HTTPException(503, "LLM helper unavailable: %s" % e)
+
+    items = body.items or []
+    if not items:
+        raise HTTPException(400, "Nothing to annotate")
+    if len(items) > 40:
+        items = items[:40]
+
+    lines = []
+    for it in items:
+        src = it.get("source") or {}
+        bits = [
+            "key: %s" % it.get("key"),
+            "record: %s #%s %s" % (src.get("kind"), src.get("id"), src.get("name") or ""),
+            "length: %s aa" % it.get("aa_len"),
+        ]
+        if it.get("cds_name"):
+            bits.append("annotation: %s" % it["cds_name"])
+        if it.get("record_use"):
+            bits.append("record note: %s" % it["record_use"])
+        if it.get("architecture"):
+            bits.append("architecture: %s" % it["architecture"])
+        if it.get("named_modules"):
+            bits.append("named parts: %s" % ", ".join(
+                m.get("name", "") for m in it["named_modules"]))
+        if it.get("matches"):
+            bits.append("matches: %s" % "; ".join(
+                "%s %s in %s" % (m.get("relation"), m.get("identity_percent"), m.get("name"))
+                for m in it["matches"][:4]))
+        lines.append(" | ".join(str(b) for b in bits))
+
+    prompt = "Coding sequences:\n" + "\n".join(lines)
+    if (body.instruction or "").strip():
+        prompt += "\n\nExtra instruction from the user: " + body.instruction.strip()[:400]
+
+    try:
+        raw = call_llm_3090(_LLM_ANNOTATE_SYSTEM, prompt, max_tokens=3000)
+    except Exception as e:
+        raise HTTPException(503, "The model is not available: %s" % e)
+
+    text = (raw or "").strip()
+    # Models wrap JSON in fences often enough that stripping them is worth
+    # the three lines; a hard failure here would waste a GPU round trip.
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0 and end > start:
+        text = text[start:end + 1]
+    try:
+        data = json.loads(text)
+    except Exception:
+        raise HTTPException(502, "The model did not return usable JSON. First 300 characters: "
+                                 + (raw or "")[:300])
+
+    out = []
+    known = {it.get("key") for it in items}
+    for s_item in (data.get("items") or []):
+        if not isinstance(s_item, dict):
+            continue
+        key = s_item.get("key")
+        if key not in known:
+            continue        # never accept a key the model invented
+        out.append({
+            "key": key,
+            "name": str(s_item.get("name") or "")[:80],
+            "use": str(s_item.get("use") or "")[:300],
+            "confidence": str(s_item.get("confidence") or "")[:10],
+            "reason": str(s_item.get("reason") or "")[:300],
+            "links": [{"key": l.get("key"), "note": str(l.get("note") or "")[:200]}
+                      for l in (s_item.get("links") or [])
+                      if isinstance(l, dict) and l.get("key") in known][:5],
+        })
+    return {"items": out, "asked": len(items)}
+
+
+class ApplyAnnotationBody(BaseModel):
+    kind: str                 # DNA record kind
+    dna_id: int
+    use: Optional[str] = None
+    name: Optional[str] = None     # protein name, if a protein is created
+
+
+@router.post("/protein/apply-annotation")
+def apply_annotation(body: ApplyAnnotationBody):
+    """Write an accepted 'use' note back onto the DNA record.
+
+    Only touches the free-text note column. It never rewrites a sequence
+    or a .gb file.
+    """
+    info = DNA_KINDS.get((body.kind or "").lower())
+    if not info:
+        raise HTTPException(400, "Unknown kind")
+    table = info[0]
+    with get_db() as conn:
+        if not _table_exists(conn, table):
+            raise HTTPException(404, "No such table")
+        cols = {c[1] for c in conn.execute("PRAGMA table_info(%s)" % table).fetchall()}
+        col = "use" if "use" in cols else ("description" if "description" in cols else None)
+        if not col:
+            raise HTTPException(400, "That record type has no note field to write to")
+        if body.use is None:
+            raise HTTPException(400, "Nothing to write")
+        conn.execute("UPDATE %s SET \"%s\"=? WHERE id=?" % (table, col),
+                     (body.use[:500], body.dna_id))
+        conn.commit()
+    return {"ok": True, "column": col}
+
+
+# ── Annotation editing with history ─────────────────────────────────────────
+# Every write snapshots the whole .gb file first, so any change can be
+# reverted exactly. Only the FEATURES table is rewritten — sequence and
+# header are left alone.
+
+from features.protein import gb_history as _gbh
+
+
+def _gb_path_for(kind, dna_id):
+    info = _SCAN_KINDS.get((kind or "").lower())
+    if not info or not info.get("gb"):
+        raise HTTPException(400, "That record type has no .gb file")
+    return os.path.join(GB_DIR, "%s_%s.gb" % (info["gb"], dna_id))
+
+
+@router.get("/protein/gb/{kind}/{dna_id}/features")
+def gb_features(kind: str, dna_id: int):
+    path = _gb_path_for(kind, dna_id)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "No .gb file for that record")
+    with get_db() as conn:
+        revs = _gbh.history(conn, kind, dna_id, limit=50)
+    return {"kind": kind, "id": dna_id, "features": _gbh.read_features(path),
+            "revisions": revs}
+
+
+class GbEditBody(BaseModel):
+    edits: Optional[dict] = None        # {index: {name, colour, start, end, strand, type, note}}
+    additions: Optional[list] = None
+    deletions: Optional[list] = None
+    summary: Optional[str] = ""
+    source: Optional[str] = "manual"
+
+
+@router.post("/protein/gb/{kind}/{dna_id}/annotate")
+def gb_annotate(kind: str, dna_id: int, body: GbEditBody):
+    path = _gb_path_for(kind, dna_id)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "No .gb file for that record")
+    if not (body.edits or body.additions or body.deletions):
+        raise HTTPException(400, "No changes given")
+    with get_db() as conn:
+        rev = _gbh.snapshot(conn, kind, dna_id, path, body.source or "manual",
+                            body.summary or "Annotation edit")
+        try:
+            n = _gbh.apply_edits(path, body.edits or {}, body.additions or [],
+                                 body.deletions or [])
+        except ValueError as e:
+            conn.rollback()
+            raise HTTPException(400, str(e))
+        except Exception as e:
+            # The snapshot is already stored, so the file can be restored
+            # even if the writer failed partway.
+            conn.commit()
+            raise HTTPException(500, "Could not write the file: %s (revision %s holds the "
+                                     "previous version)" % (e, rev))
+        conn.commit()
+    return {"ok": True, "revision": rev, "features": n,
+            "note": "Revision %s holds the version before this change." % rev}
+
+
+@router.get("/protein/gb/history/{revision_id}")
+def gb_revision(revision_id: int):
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM gb_revisions WHERE id=?", (revision_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Revision not found")
+    row = dict(row)
+    return PlainTextResponse(row["content"], media_type="chemical/seq-na-genbank",
+                             headers={"Content-Disposition":
+                                      'attachment; filename="%s_%s_rev%d.gb"'
+                                      % (row["kind"], row["dna_id"], revision_id)})
+
+
+@router.post("/protein/gb/history/{revision_id}/revert")
+def gb_revert(revision_id: int):
+    with get_db() as conn:
+        try:
+            row = _gbh.revert(conn, revision_id)
+        except ValueError as e:
+            raise HTTPException(404, str(e))
+        conn.commit()
+    return {"ok": True, "kind": row["kind"], "dna_id": row["dna_id"],
+            "restored_from": revision_id,
+            "note": "The version replaced by this revert was snapshotted first."}
+
+
+@router.delete("/protein/gb/history/{revision_id}")
+def gb_delete_revision(revision_id: int):
+    with get_db() as conn:
+        conn.execute("DELETE FROM gb_revisions WHERE id=?", (revision_id,))
+        conn.commit()
+    return {"ok": True}
+
+
+class AnnotateCdsBody(BaseModel):
+    kind: str
+    dna_id: int
+    start: int
+    end: int
+    strand: Optional[int] = 1
+    name: str
+    colour: Optional[str] = "#5b7a5e"
+    type: Optional[str] = "CDS"
+    note: Optional[str] = ""
+
+
+@router.post("/protein/gb/annotate-cds")
+def annotate_cds(body: AnnotateCdsBody):
+    """Write a scan hit back onto its record as a CDS feature.
+
+    Refuses when a feature of the same type already covers that span, so
+    re-running a scan cannot pile duplicates onto a map.
+    """
+    path = _gb_path_for(body.kind, body.dna_id)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "No .gb file for that record")
+    existing = _gbh.read_features(path)
+    for f in existing:
+        if f["type"] == (body.type or "CDS") and f["start"] == body.start and f["end"] == body.end:
+            raise HTTPException(409, "A %s feature already covers %d-%d (%s)"
+                                     % (f["type"], f["start"], f["end"], f["name"] or "unnamed"))
+    with get_db() as conn:
+        rev = _gbh.snapshot(conn, body.kind, body.dna_id, path, "cds-scan",
+                            "Before annotating %s at %d-%d" % (body.name, body.start, body.end))
+        try:
+            n = _gbh.apply_edits(path, {}, [{
+                "name": body.name, "start": body.start, "end": body.end,
+                "strand": body.strand, "type": body.type or "CDS",
+                "colour": body.colour or "#5b7a5e", "note": body.note or "",
+            }], [])
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        conn.commit()
+    return {"ok": True, "revision": rev, "features": n}

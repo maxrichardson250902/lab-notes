@@ -172,6 +172,11 @@ def delete_sheet(sid: int):
         if not conn.execute("SELECT 1 FROM dl_sheets WHERE id=?", (sid,)).fetchone():
             raise HTTPException(404, "Table not found")
         conn.execute("DELETE FROM dl_graphs WHERE sheet_id=?", (sid,))
+        for tbl in ("dl_analyses", "dl_fits"):   # saved analyses (stage 3) and fits (stage 4) belong to the table; those tables exist only when their feature is installed
+            try:
+                conn.execute("DELETE FROM %s WHERE sheet_id=?" % tbl, (sid,))
+            except Exception:
+                pass
         conn.execute("DELETE FROM dl_sheets WHERE id=?", (sid,))
         conn.commit()
     return {"deleted": sid}
