@@ -25,6 +25,7 @@ import socket
 import subprocess
 import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -100,11 +101,29 @@ def _int_env(name, default):
 def _runner_config():
     return {
         "pc_mac": _env("BOLTZ_PC_MAC").strip(),
+        # Absolute path: an SSH command runs a non-interactive shell, which
+        # does not source .bashrc, so conda is NOT on PATH and a bare
+        # "boltz" fails with command-not-found.
+        "remote_bin": _env("BOLTZ_REMOTE_BIN", "boltz").strip() or "boltz",
+        # Comma-separated env vars to clear before running boltz remotely.
+        "env_unset": _env("BOLTZ_ENV_UNSET", "OMP_STACKSIZE").strip(),
+        # Extra flags appended to `boltz predict`. --no_kernels is needed
+        # when cuequivariance_ops_torch is missing: boltz otherwise dies
+        # importing triangle_multiplicative_update mid-prediction, and
+        # that package is not on PyPI.
+        "extra_args": _env("BOLTZ_EXTRA_ARGS").strip(),
+        # VRAM at or below this (MiB) counts as "GPU free". An idle desktop
+        # sits around 1.3 GB; a loaded 30B model is many times that.
+        "gpu_free_mib": _int_env("BOLTZ_GPU_FREE_MIB", 3000),
+        # How long to wait for the LLM to release the GPU before giving up.
+        "gpu_wait": _int_env("BOLTZ_GPU_WAIT", 1800),
+        "wake_url": (_env("WAKE_BASE_URL").strip().rstrip("/")),
         "pc_ip": _env("BOLTZ_PC_IP").strip(),
         "pc_user": _env("BOLTZ_PC_USER").strip(),
         "pc_ssh_port": _int_env("BOLTZ_PC_SSH_PORT", 22),
-        "workdir": _env("BOLTZ_WORKDIR", "/home/your_username/boltz-jobs").strip()
-                   or "/home/your_username/boltz-jobs",
+        "workdir": (_env("BOLTZ_WORKDIR").strip()
+                    or _env("BOLTZ_PC_WORKDIR").strip()
+                    or "/home/your_username/boltz-jobs"),
         "boot_timeout": _int_env("BOLTZ_BOOT_TIMEOUT", 120),
         "job_timeout": _int_env("BOLTZ_JOB_TIMEOUT", 3600),
         "results_dir": _env("BOLTZ_RESULTS_DIR", "/data/boltz_results").strip()
@@ -114,8 +133,11 @@ def _runner_config():
 
 
 def _runner_configured():
+    """IP and user are required. MAC is optional: it is only used for the
+    raw Wake-on-LAN fallback, and a WoL broadcast cannot cross subnets
+    anyway, so the wake service is the primary route."""
     cfg = _runner_config()
-    return bool(cfg["pc_mac"] and cfg["pc_ip"] and cfg["pc_user"])
+    return bool(cfg["pc_ip"] and cfg["pc_user"])
 
 
 def _smb_settings():
@@ -199,6 +221,107 @@ def _wake_pc(mac):
     return True
 
 
+def _wake_cf_headers():
+    cid = _env("CF_ACCESS_CLIENT_ID")
+    sec = _env("CF_ACCESS_CLIENT_SECRET")
+    if cid and sec:
+        return {"CF-Access-Client-Id": cid, "CF-Access-Client-Secret": sec}
+    return {}
+
+
+def _wake_status(cfg):
+    """GET the wake service's /api/status, or None if unreachable.
+
+    The wake service is not in this repo, so every field is optional and
+    types are not guaranteed — `busy` has been observed as an empty string
+    rather than a boolean, so nothing here assumes a bool.
+    """
+    if not cfg.get("wake_url"):
+        return None
+    try:
+        import httpx
+        with httpx.Client(timeout=10) as client:
+            r = client.get(cfg["wake_url"] + "/api/status", headers=_wake_cf_headers())
+        if r.status_code != 200:
+            return None
+        data = r.json()
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _wake_action(cfg, action):
+    """POST /api/wake or /api/llm-stop on the wake service. Returns ok."""
+    if not cfg.get("wake_url"):
+        return False
+    try:
+        import httpx
+        with httpx.Client(timeout=15) as client:
+            r = client.post(cfg["wake_url"] + "/api/" + action,
+                            headers={**_wake_cf_headers(), "X-Wake": "1"})
+        return r.status_code < 400
+    except Exception:
+        return False
+
+
+def _truthy(value):
+    """The wake service returns "" for false and may return strings."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on", "busy")
+    return bool(value)
+
+
+def _gpu_used_mib(cfg):
+    """VRAM in use on the workstation, or None if it cannot be read.
+
+    Asked over SSH rather than taken from the wake service's cached
+    `detail`, so the number is current at the moment we check it.
+    """
+    try:
+        res = _ssh_run(cfg, "nvidia-smi --query-gpu=memory.used "
+                            "--format=csv,noheader,nounits", timeout=20)
+        if res.returncode != 0:
+            return None
+        return int(res.stdout.strip().splitlines()[0].strip())
+    except Exception:
+        return None
+
+
+def _wait_for_gpu(job_id, cfg):
+    """Block until the LLM releases the GPU.
+
+    The LLM and Boltz cannot share the 3090, and the chosen policy is to
+    WAIT rather than stop the model — killing it could drop a request in
+    flight. Bounded, so a job can never sit in 'waking' indefinitely:
+    on timeout it errors with a message naming what is holding the GPU.
+    """
+    deadline = time.time() + max(0, cfg["gpu_wait"])
+    announced = False
+    while True:
+        status = _wake_status(cfg) or {}
+        llm_up = _truthy(status.get("llm_ready"))
+        used = _gpu_used_mib(cfg)
+        if used is None:
+            # Cannot read VRAM; fall back to the wake service's view alone
+            # rather than blocking forever on a missing nvidia-smi.
+            if not llm_up:
+                _log_event(job_id, "Could not read GPU memory; LLM reports idle, continuing.")
+                return
+        elif used <= cfg["gpu_free_mib"] and not llm_up:
+            _log_event(job_id, "GPU free (%d MiB used). Taking it." % used)
+            return
+        if not announced:
+            _log_event(job_id, "Waiting for the LLM to release the GPU (%s MiB used, llm_ready=%s)."
+                       % (used if used is not None else "?", llm_up))
+            announced = True
+        if time.time() >= deadline:
+            raise TimeoutError(
+                "GPU still busy after %ds (%s MiB used, llm_ready=%s). The LLM holds the 3090 — "
+                "stop it from the LLM status panel, then re-run this job."
+                % (cfg["gpu_wait"], used if used is not None else "?", llm_up))
+        time.sleep(15)
+
+
 def _wait_for_ssh(ip, port, timeout):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -210,9 +333,19 @@ def _wait_for_ssh(ip, port, timeout):
     return False
 
 
+# ssh takes the port as -p, scp as -P. Sharing one option list between
+# them made scp read the port number as a source FILE, which is why every
+# transfer died with exit status 255.
+_SSH_BASE_OPTS = ["-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10",
+                  "-o", "BatchMode=yes"]
+
+
 def _ssh_opts(port):
-    return ["-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10",
-            "-o", "BatchMode=yes", "-p", str(port)]
+    return _SSH_BASE_OPTS + ["-p", str(port)]
+
+
+def _scp_opts(port):
+    return _SSH_BASE_OPTS + ["-P", str(port)]
 
 
 def _ssh_run(cfg, cmd, timeout=60):
@@ -223,16 +356,22 @@ def _ssh_run(cfg, cmd, timeout=60):
 
 
 def _scp_to(cfg, local, remote):
-    subprocess.run(
-        ["scp"] + _ssh_opts(cfg["pc_ssh_port"])
+    result = subprocess.run(
+        ["scp"] + _scp_opts(cfg["pc_ssh_port"])
         + [str(local), "%s@%s:%s" % (cfg["pc_user"], cfg["pc_ip"], remote)],
-        capture_output=True, text=True, timeout=300, check=True)
+        capture_output=True, text=True, timeout=300)
+    # check=True would raise CalledProcessError, whose message shows the
+    # whole argv but not stderr — which is where the actual reason is.
+    if result.returncode != 0:
+        raise RuntimeError("scp to %s failed (exit %d): %s"
+                           % (remote, result.returncode,
+                              result.stderr.strip()[-500:] or "no stderr"))
 
 
 def _scp_from(cfg, remote_dir, local_dir):
     Path(local_dir).mkdir(parents=True, exist_ok=True)
     result = subprocess.run(
-        ["scp", "-r"] + _ssh_opts(cfg["pc_ssh_port"]) + [
+        ["scp", "-r"] + _scp_opts(cfg["pc_ssh_port"]) + [
             "%s@%s:%s/." % (cfg["pc_user"], cfg["pc_ip"], remote_dir.rstrip("/")),
             str(local_dir)],
         capture_output=True, text=True, timeout=3600)
@@ -333,6 +472,50 @@ def _publish_results(job_id, output_dir):
     return location
 
 
+def _attach_to_protein(job_id, protein_id, local_dir):
+    """Copy the best model into the protein feature's file store and add a
+    protein_structures row, so a finished job shows up in the 3D viewer.
+
+    Boltz ranks its models, so *_model_0.cif is the best one. Only that is
+    attached — attaching all five would clutter the structure list, and the
+    rest stay available through the job's Results view.
+    """
+    from pathlib import Path as _P
+    try:
+        from features.protein.router import PROTEIN_FILES_DIR
+    except Exception as e:
+        _log_event(job_id, "Could not reach the protein feature to attach: %s" % e, "warning")
+        return None
+    cifs = sorted(_P(local_dir).rglob("*.cif"))
+    if not cifs:
+        return None
+    best = next((c for c in cifs if "model_0" in c.name), cifs[0])
+    stored = "%s.cif" % uuid.uuid4().hex
+    try:
+        shutil.copy(best, os.path.join(PROTEIN_FILES_DIR, stored))
+        size = os.path.getsize(os.path.join(PROTEIN_FILES_DIR, stored))
+    except Exception as e:
+        _log_event(job_id, "Could not copy the model into the protein store: %s" % e, "warning")
+        return None
+    now = _now()
+    with get_db() as conn:
+        if not conn.execute("SELECT 1 FROM proteins WHERE id=?", (protein_id,)).fetchone():
+            _log_event(job_id, "Protein %s no longer exists; model not attached." % protein_id,
+                       "warning")
+            return None
+        cur = conn.execute(
+            "INSERT INTO protein_structures (protein_id, name, file_kind, filename, "
+            "stored_name, source, notes, size, created) VALUES (?,?,?,?,?,?,?,?,?)",
+            (protein_id, "Boltz job %d — %s" % (job_id, best.stem), "cif", best.name,
+             stored, "Boltz job %d" % job_id,
+             "Predicted model. B-factor column holds pLDDT (0-100), not crystallographic B.",
+             size, now))
+        conn.commit()
+        sid = cur.lastrowid
+    _log_event(job_id, "Attached %s to protein %s (structure #%d)." % (best.name, protein_id, sid))
+    return sid
+
+
 def _list_results(job_id, row):
     """(items, location) for a job's results, SMB first when published there."""
     if row.get("results_location") == "smb" and _smb_configured():
@@ -361,11 +544,29 @@ def _run_job(job_id):
     if not job:
         return
     try:
-        _log_event(job_id, "Waking 3090 (%s)..." % cfg["pc_ip"])
-        _wake_pc(cfg["pc_mac"])
-        if not _wait_for_ssh(cfg["pc_ip"], cfg["pc_ssh_port"], cfg["boot_timeout"]):
-            raise TimeoutError("3090 did not come online in time")
-        time.sleep(5)
+        # Wake through the wake service when one is configured: it is the
+        # component that actually knows host state, and a raw WoL broadcast
+        # from inside a container cannot cross a bridge network or a subnet
+        # boundary. The magic packet stays as a fallback.
+        status = _wake_status(cfg)
+        if status is not None and _truthy(status.get("host_up")):
+            _log_event(job_id, "Workstation already awake.")
+        else:
+            if _wake_action(cfg, "wake"):
+                _log_event(job_id, "Asked the wake service to wake the 3090 (%s)..." % cfg["pc_ip"])
+            elif cfg["pc_mac"]:
+                _log_event(job_id, "Wake service unavailable; sending a Wake-on-LAN packet...")
+                _wake_pc(cfg["pc_mac"])
+            else:
+                _log_event(job_id, "Wake service unavailable and no BOLTZ_PC_MAC set; "
+                                   "trying SSH anyway.", "warn")
+            if not _wait_for_ssh(cfg["pc_ip"], cfg["pc_ssh_port"], cfg["boot_timeout"]):
+                raise TimeoutError("3090 did not come online in time")
+            time.sleep(5)
+
+        # The LLM and Boltz cannot share the GPU. Wait for it, never kill it.
+        _set_status(job_id, "waiting-gpu")
+        _wait_for_gpu(job_id, cfg)
 
         remote = "%s/%s" % (cfg["workdir"].rstrip("/"), job_id)
         res = _ssh_run(cfg, "mkdir -p %s" % remote)
@@ -381,22 +582,57 @@ def _run_job(job_id):
 
         _set_status(job_id, "running")
         _log_event(job_id, "Running Boltz prediction...")
-        res = _ssh_run(cfg, "cd %s && boltz predict input.yaml --out_dir %s/output "
-                            "--accelerator gpu --devices 1" % (remote, remote),
+        try:
+            job_params = json.loads(job.get("parameters") or "{}")
+        except Exception:
+            job_params = {}
+        msa_flag = " --use_msa_server" if job_params.get("use_msa", True) else ""
+        # `env -u OMP_STACKSIZE`: that variable is set in the workstation's
+        # .bashrc for ORCA and poisons torch's import-time stack walk,
+        # producing nonsense errors like
+        # "AttributeError: 'DispatchKey' object has no attribute 'setdefault'".
+        # Setting it empty does NOT unset it, so -u is required.
+        unset = "".join(" -u %s" % v for v in cfg["env_unset"].split(",") if v.strip())
+        extra = (" " + cfg["extra_args"]) if cfg["extra_args"] else ""
+        res = _ssh_run(cfg, "cd %s && env%s %s predict input.yaml --out_dir %s/output "
+                            "--accelerator gpu --devices 1%s%s"
+                            % (remote, unset, cfg["remote_bin"], remote, msa_flag, extra),
                        timeout=cfg["job_timeout"])
         if res.returncode != 0:
             raise RuntimeError("Boltz failed:\n" + res.stderr[-2000:])
 
         _log_event(job_id, "Syncing results back...")
         _scp_from(cfg, remote + "/output", staging / "output")
+
+        # Boltz can exit 0 having only "processed" the input — an invalid
+        # msa value did exactly that, producing a manifest and no model.
+        # Without this check the job reported done with no structures.
+        structures = [f for f in (staging / "output").rglob("*")
+                      if f.suffix.lower() in (".cif", ".pdb", ".mmcif")]
+        if not structures:
+            produced = sorted(p.name for p in (staging / "output").rglob("*") if p.is_file())[:8]
+            raise RuntimeError(
+                "Boltz exited cleanly but produced no structure files. "
+                "Output contained: %s. Check the input YAML and whether an MSA "
+                "server was reachable." % (", ".join(produced) or "nothing"))
+        _log_event(job_id, "Got %d structure file(s)." % len(structures))
         (staging / "output" / "DONE.txt").write_text(
             "Job: %d\nName: %s\nCompleted: %s\n" % (job_id, job["name"], _now()))
         location = _publish_results(job_id, staging / "output")
+        # _publish_results copies into the local results dir; attach from
+        # there because staging is about to be removed.
+        dest_for_attach = Path(cfg["results_dir"]) / str(job_id)
         shutil.rmtree(staging, ignore_errors=True)
         try:
             _ssh_run(cfg, "rm -rf %s" % remote, timeout=60)
         except Exception:
             pass
+
+        if job.get("protein_id"):
+            _attach_to_protein(job_id, job["protein_id"], dest_for_attach)
+        else:
+            _log_event(job_id, "No protein linked to this job — use Attach on the job to "
+                               "add the model to a protein.")
 
         _set_status(job_id, "done")
         with get_db() as conn:
@@ -467,31 +703,73 @@ def _int_param(value, default, lo, hi):
         return default
 
 
+ENTITY_TYPES = ("protein", "dna", "rna", "ligand")
+NT_LETTERS = set("ACGTUN")
+
+
+def _make_yaml_chains(chains, settings):
+    """YAML for a mixed set of entities, each with its own copy count.
+
+    Each entry is {"type": protein|dna|rna|ligand, "sequence"|"ccd"|"smiles",
+    "copies"}. Boltz 2 takes polymers as `sequence` and small molecules as a
+    `ligand` block carrying either a CCD code (FE2, ZN, SAH...) or SMILES,
+    which is how ions and cofactors are expressed — there is no separate
+    "ion" type. `msa` applies to protein chains only.
+    """
+    recycle = _int_param(settings.get("recycle"), 3, 0, 10)
+    samples = _int_param(settings.get("diffusion_samples"), 1, 1, 20)
+    seed = _int_param(settings.get("seed"), 42, 0, 999999)
+    use_msa = bool(settings.get("use_msa", True))
+    lines = ["version: 1", "sequences:"]
+    n = 0
+    for ch in chains:
+        kind = (ch.get("type") or "protein").lower()
+        if kind not in ENTITY_TYPES:
+            kind = "protein"
+        for _ in range(max(1, min(MAX_COPIES, int(ch.get("copies") or 1)))):
+            if n >= MAX_COPIES:
+                break
+            cid = CHAIN_IDS[n]
+            if kind == "ligand":
+                code = (ch.get("ccd") or "").strip()
+                smiles = (ch.get("smiles") or "").strip()
+                if not code and not smiles:
+                    continue
+                lines += ["  - ligand:", "      id: " + cid]
+                if code:
+                    lines.append("      ccd: " + code)
+                else:
+                    # Quoted: SMILES routinely contain characters YAML would
+                    # otherwise read as structure.
+                    lines.append("      smiles: '" + smiles.replace("'", "''") + "'")
+            else:
+                seq = (ch.get("sequence") or "").strip()
+                if not seq:
+                    continue
+                lines += ["  - " + kind + ":", "      id: " + cid, "      sequence: " + seq]
+                if kind == "protein" and not use_msa:
+                    lines.append("      msa: empty")
+            n += 1
+    lines += ["settings:", "  recycle: %d" % recycle,
+              "  diffusion_samples: %d" % samples, "  seed: %d" % seed]
+    return "\n".join(lines) + "\n"
+
+
 def _make_yaml(name, sequence, settings):
     recycle = _int_param(settings.get("recycle"), 3, 0, 10)
     samples = _int_param(settings.get("diffusion_samples"), 1, 1, 20)
     seed = _int_param(settings.get("seed"), 42, 0, 999999)
-    msa = "auto" if settings.get("use_msa", True) else "single_sequence"
+    # Boltz 2: `msa: empty` means single-sequence. There is no
+    # "single_sequence" value, and the old code emitted one — Boltz then
+    # processed the input and exited 0 without predicting anything.
+    # For a real MSA the key is omitted and --use_msa_server is passed.
+    use_msa = bool(settings.get("use_msa", True))
     # `copies` drives homo-oligomer runs: a dimer is literally the same
     # sequence written twice under two chain ids. Boltz has no "count"
     # key, so the block is repeated. copies=1 reproduces the old output
     # byte-for-byte, so existing jobs are unaffected.
     copies = _int_param(settings.get("copies"), 1, 1, MAX_COPIES)
-    lines = ["version: 1", "sequences:"]
-    for i in range(copies):
-        lines += [
-            "  - protein:",
-            "      id: " + CHAIN_IDS[i],
-            "      sequence: " + sequence,
-            "      msa: " + msa,
-        ]
-    lines += [
-        "settings:",
-        "  recycle: %d" % recycle,
-        "  diffusion_samples: %d" % samples,
-        "  seed: %d" % seed,
-    ]
-    return "\n".join(lines) + "\n"
+    return _make_yaml_chains([{"sequence": sequence, "copies": copies}], settings)
 
 
 def _protein_from_saved(protein_id):
@@ -526,6 +804,10 @@ def _protein_from_saved(protein_id):
 
 class SubmitJob(BaseModel):
     name: Optional[str] = None
+    # Several distinct chains, for a cofold. Each is
+    # {sequence, copies?, label?}. Takes precedence over the single-sequence
+    # fields when present.
+    chains: Optional[list] = None
     protein_sequence: Optional[str] = None
     dna_sequence: Optional[str] = None
     dna_start: Optional[int] = None
@@ -548,8 +830,57 @@ def submit_job(body: SubmitJob):
     dna_sequence = body.dna_sequence or ""
     protein_sequence = body.protein_sequence
     source_ref = body.source_ref or ""
+    chain_list = None
     try:
-        if protein_sequence:
+        if body.chains:
+            chain_list = []
+            for ch in body.chains:
+                if not isinstance(ch, dict):
+                    raise ValueError("Each entity must be an object")
+                kind = (ch.get("type") or "protein").lower()
+                if kind not in ENTITY_TYPES:
+                    raise ValueError("Unknown entity type: %s" % kind)
+                entry = {"type": kind,
+                         "copies": max(1, min(MAX_COPIES, int(ch.get("copies") or 1))),
+                         "label": (ch.get("label") or "")[:120]}
+                if kind == "ligand":
+                    code = (ch.get("ccd") or "").strip().upper()
+                    smiles = (ch.get("smiles") or "").strip()
+                    if code and not re.match(r"^[A-Z0-9]{1,5}$", code):
+                        raise ValueError("A CCD code is 1-5 letters or digits, e.g. FE2 or SAH")
+                    if not code and not smiles:
+                        raise ValueError("A ligand needs a CCD code or a SMILES string")
+                    entry["ccd"] = code
+                    entry["smiles"] = smiles
+                elif kind in ("dna", "rna"):
+                    raw = "".join(c for c in (ch.get("sequence") or "").upper() if not c.isspace())
+                    bad = sorted(set(c for c in raw if c not in NT_LETTERS))
+                    if bad:
+                        raise ValueError("Not a %s sequence — unexpected: %s" % (kind.upper(), ", ".join(bad)))
+                    if not raw:
+                        raise ValueError("Empty %s sequence" % kind.upper())
+                    entry["sequence"] = raw
+                else:
+                    entry["sequence"] = _validate_protein(ch.get("sequence") or "")
+                chain_list.append(entry)
+            if not chain_list:
+                raise ValueError("No chains given")
+            total = sum(c["copies"] for c in chain_list)
+            if total > MAX_COPIES:
+                raise ValueError("That is %d chains; the limit is %d" % (total, MAX_COPIES))
+            # protein_sequence on the row is the first polymer, for the
+            # FASTA download and the sequence shown in the UI; a
+            # ligand-only job legitimately has none.
+            first_poly = next((c for c in chain_list if c.get("sequence")), None)
+            protein_sequence = first_poly["sequence"] if first_poly else ""
+            def _desc(c):
+                if c["type"] == "ligand":
+                    return c["label"] or c.get("ccd") or "ligand"
+                return c["label"] or ("%d %s" % (len(c["sequence"]),
+                                                 "aa" if c["type"] == "protein" else "nt"))
+            source_ref = source_ref or " + ".join(
+                _desc(c) + ("\u00d7%d" % c["copies"] if c["copies"] > 1 else "") for c in chain_list)
+        elif protein_sequence:
             protein_sequence = _validate_protein(protein_sequence)
         elif body.dna_sequence:
             protein_sequence, meta = _translate_dna(body.dna_sequence, body.dna_start, body.dna_end)
@@ -571,9 +902,11 @@ def submit_job(body: SubmitJob):
     with get_db() as conn:
         cur = conn.execute(
             "INSERT INTO boltz_jobs (name, protein_id, source, source_ref, protein_sequence, dna_sequence, parameters, yaml, status, error, created, updated) "
-            "VALUES (?,?,?,?,?,?,?,?,?,'pending','',?,?)",
+            "VALUES (?,?,?,?,?,?,?,?,'pending','',?,?)",
             (name, body.protein_id, body.source or "manual", source_ref, protein_sequence,
-             dna_sequence, json.dumps(params), _make_yaml(name, protein_sequence, params), now, now))
+             dna_sequence, json.dumps(params),
+             (_make_yaml_chains(chain_list, params) if chain_list
+              else _make_yaml(name, protein_sequence, params)), now, now))
         conn.commit()
         row = dict(conn.execute("SELECT * FROM boltz_jobs WHERE id=?", (cur.lastrowid,)).fetchone())
     dispatched = False
@@ -721,3 +1054,50 @@ def delete_job(job_id: int):
         conn.execute("DELETE FROM boltz_job_events WHERE job_id=?", (job_id,))
         conn.commit()
     return {"ok": True}
+
+
+class AttachBody(BaseModel):
+    protein_id: int
+
+
+@router.post("/boltz/jobs/{job_id}/attach")
+def attach_job(job_id: int, body: AttachBody):
+    """Attach a finished job's best model to a protein.
+
+    Needed for jobs submitted straight from a CDS scan hit, which carry a
+    raw sequence and no protein_id, and for jobs that finished before
+    auto-attach existed.
+    """
+    row = _get_job_row(job_id)
+    if not row:
+        raise HTTPException(404, "Job not found")
+    if row.get("status") != "done":
+        raise HTTPException(400, "Job is %s — only a finished job has a model to attach"
+                                 % row.get("status"))
+    local_dir = Path(_runner_config()["results_dir"]) / str(job_id)
+    if not local_dir.is_dir():
+        raise HTTPException(404, "No local results for job %d" % job_id)
+    sid = _attach_to_protein(job_id, body.protein_id, local_dir)
+    if not sid:
+        raise HTTPException(400, "No .cif model found in this job's results")
+    return {"ok": True, "structure_id": sid, "protein_id": body.protein_id}
+
+
+class TranslateBody(BaseModel):
+    dna_sequence: str
+    dna_start: Optional[int] = None
+    dna_end: Optional[int] = None
+
+
+@router.post("/boltz/translate")
+def translate_raw(body: TranslateBody):
+    """Translate a pasted DNA sequence, for the fold launcher's Paste tab.
+
+    The per-record translate lives in the protein feature and needs a
+    saved record; this one takes loose text.
+    """
+    try:
+        protein, meta = _translate_dna(body.dna_sequence, body.dna_start, body.dna_end)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"protein": protein, "length": len(protein), "meta": meta}

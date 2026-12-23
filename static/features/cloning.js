@@ -6684,6 +6684,9 @@ function _clRenderSelBar() {
   if (isCirc) {
     h += '<button onclick="_clInvertSelection()" style="padding:.2rem .5rem;font-size:.68rem;color:#8E44AD;border:1px solid #8E44AD;border-radius:3px;background:#fff;cursor:pointer;" title="Select complement region">\u21c4 Invert</button>';
   }
+  // Translate-and-fold the selected region without leaving Cloning. The
+  // launcher resolves the region server-side, so no sequence is passed here.
+  h += '<button onclick="_clFoldSelection()" style="padding:.2rem .5rem;font-size:.68rem;color:#2f7fb8;border:1px solid #2f7fb8;border-radius:3px;background:#fff;cursor:pointer;" title="Translate this region and fold it with Boltz">\u2698 Fold</button>';
   h += '<button onclick="_clClearSelection()" style="padding:.2rem .35rem;font-size:.68rem;color:#8a7f72;border:1px solid #d5cec0;border-radius:3px;background:#fff;cursor:pointer;" title="Clear selection">\u2715</button>';
   h += '</div>';
   bar.innerHTML = h;
@@ -10114,3 +10117,43 @@ registerView('cloning', renderCloning, {wide:true});
   })();
 })();
 /* END (aa-autoscan) */
+
+
+/* Hand the current selection to the global fold launcher.
+
+   SeqViz reports a selection as a 0-based start with an EXCLUSIVE end —
+   the rest of cloning.js relies on that with seq.slice(start, end). The
+   translate endpoint takes 1-based inclusive coordinates, so the start is
+   shifted by one here. Getting this wrong moves the reading frame and the
+   translation silently comes back wrong or empty.
+
+   Record kinds line up with the protein feature's DNA_KINDS except kit
+   parts, which cloning calls "kit-part". */
+function _clFoldSelection() {
+  if (typeof openFoldLauncher !== 'function') {
+    toast('Fold launcher is not loaded \u2014 rebuild with fold_launcher in FEATURE_ORDER', true);
+    return;
+  }
+  var sel = _cl.lastSelection, rec = _cl.selected;
+  if (!sel || !(sel.end > sel.start)) {
+    toast('Drag a region on the map first', true);
+    return;
+  }
+  if (!rec || !rec.type || !rec.id) {
+    toast('This tab has no saved record behind it, so there is nothing to fold from', true);
+    return;
+  }
+  var kind = String(rec.type).replace('kit-part', 'kitpart');
+  var start = Number(sel.start) + 1;      // 0-based -> 1-based
+  var end = Number(sel.end);              // exclusive -> inclusive
+  var len = end - start + 1;
+  if (len < 6) { toast('That region is only ' + len + ' bp', true); return; }
+  if (len % 3) {
+    toast('Region is ' + len + ' bp, not a multiple of 3 \u2014 translating from the first start codon', false);
+  }
+  openFoldLauncher({
+    dnaKind: kind, dnaId: rec.id,
+    start: start, end: end, strand: 1,
+    label: (_cl.parsed && _cl.parsed.name ? _cl.parsed.name : kind + ' ' + rec.id) + ' ' + start + '-' + end
+  });
+}

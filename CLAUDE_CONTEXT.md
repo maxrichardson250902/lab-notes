@@ -1055,75 +1055,609 @@ part once per plasmid)**
 - `prompt()` is used to name a protein on creation, matching the existing
   `confirm()` usage on this page; there is no modal here yet.
 <!-- END (cds-scan) -->
-<!-- BEGIN (datalab-stats) -->
-## Data Lab, stage 3: statistics (added)
-- Analyze tab on every table (Column, Grouped, XY): choose the samples (the columns of a Column table; the rows of one group, or the groups of one row, of a Grouped table; the groups at one X of an XY table), choose a test, run. Every run is saved with its settings and the numbers used (table dl_analyses), shown as a tab; the tab says when the table has changed since the run and offers a re-run.
-- features/datalab_stats (router.py): POST /api/datalab/stats/run {test, samples:[{name, values}], alpha, alternative, posthoc, control, comparisons, mu0, adjust} -> result; GET /api/datalab/stats/tests; GET/POST /api/datalab/analyses, PUT/DELETE /api/datalab/analyses/{id}. Table-agnostic: the browser turns a table into samples. Deleting a table deletes its analyses (datalab router).
-- Tests: describe, normality (Shapiro-Wilk, D'Agostino-Pearson n>=8, Lilliefors), unpaired / Welch / paired / one-sample t, Mann-Whitney, Wilcoxon, one-way ANOVA (+ Brown-Forsythe; post hoc Tukey, Dunnett, Sidak, Bonferroni), Welch's ANOVA (no post hoc yet), Kruskal-Wallis (+ Dunn, Bonferroni or Holm). Differences are first minus second. Paired tests only on Column tables (rows must line up).
-- Each result carries checked_against (what tests/t_stats.py compared it with: hand formulas, exact enumeration for the rank tests, a Monte Carlo for Dunnett, scipy, statsmodels, scikit-posthocs) and compared_with_prism: false. NOT yet compared with Prism output. Do not add a test to the list without a reference check.
-- Dunnett P values come from scipy's numerical integration (about +/-0.0002); the seed is fixed so a saved analysis reproduces. Needs statsmodels (requirements.txt) for Lilliefors and Welch's ANOVA only; without it those two answer 501 and the rest work.
-- static/features/datalab_stats.js (_dls): the Analyze tab; plugs in through _dluApi.HOOK.analyze. datalab.js shows the Analyze tab only when that hook exists, lists a graph's brackets (delBracket / clearBrackets).
-- datalab_core.js render() gained spec.brackets [{a, b, text}] on column graphs ({group}) and grouped graphs ({cat, group}): stacked, above the bars, Y headroom added automatically (retries if they would leave the picture); ignored with a note on XY graphs.
-- Build order: datalab_stats after datalab_plate (needs _dluApi).
-<!-- END (datalab-stats) -->
 
-<!-- BEGIN (datalab-fit) -->
-## Data Lab, stage 4a: curve fitting (added)
-- Fit tab on XY tables: tick the groups (every group is fitted with the same model), choose a model, weights (none, 1/Y, 1/Y2), a transform (Y or ln Y), initial values / min / max / fixed value per parameter, then Fit. Results per group: parameters with SE and confidence intervals, dependency (above 0.9999 = flagged ambiguous), R2 / adjusted R2 / Sy.x / AICc, derived quantities with delta-method SE, the curve with a pointwise confidence band, residuals, area under the curve. Optional second model: AICc (K = parameters + 1) and, if the user says the models are nested, the extra-sum-of-squares F test. Each fit is saved with its settings and the data it used (table dl_fits); a warning shows when the table changed since.
-- features/datalab_fit (router.py): GET /api/datalab/fit/models; POST /fit/run {model, expr?, groups:[{name, x, y}], weights, transform, params:{name:{init,lo,hi,fixed}}, alpha, band}; POST /fit/compare {a, b, groups, ..., nested}; POST /fit/expr {expr} -> parameter names; GET/POST /api/datalab/fits, PUT/DELETE /fits/{id}. Table-agnostic like datalab_stats. Deleting a table deletes its fits.
-- **Do the groups differ?** (POST /fit/groups; tick it in the Fit tab): for each parameter one at a time, every group with its own value of every parameter (the sum of the separate fits) against one value of that parameter shared by all groups (a global least-squares fit), compared by the extra-sum-of-squares F test (with a Bonferroni column) and AICc; plus "one curve fits every group". Parameters that end on a bound in the global fit are reported (their SE is not reliable). The F test assumes the weights match the scatter of the data (mismatched weights give far too many differences; matched weights, simulated: about 5% false positives unweighted, about 8% with 1/Y2). With Km (or any partner parameter) free the power to find a difference in a correlated parameter is modest (simulation: a 30% difference in Vmax found in about 37% of runs, a 2-fold one in 98%).
-- Models: straight line, quadratic, exponential growth, one-phase decay / association, two-phase decay, Michaelis-Menten, Hill, 4PL (X = concentration) and 4PL with X already log10, 3-parameter logistic, Zwietering logistic and Gompertz (y0, A, mu, lag), Baranyi-Roberts (nu = mu; needs ln Y), and a custom equation. Growth models on ln(Y) give mu as a specific growth rate, a doubling time ln2/mu and the lag; on untransformed Y mu is a slope and no doubling time is given (the result says so).
-- Custom equations are parsed, never executed freely: only arithmetic, x, your parameter names and exp, log, ln, log10, sqrt, sin, cos, tan, tanh, abs, arctan (see _compile_expr: an AST whitelist, constants turned into floats). Parameters are listed in the order typed. Tests attack it (tests/t_fit.py).
-- Several starting points are tried and the lowest weighted sum of squares kept; a parameter on a bound is flagged and its SE not trusted. Points with Y <= 0 under ln(Y) are left out and the result says how many.
-- Checked in tests against lmfit (all models), statsmodels OLS / WLS (straight line), the Puromycin data published with R's nls, an exact complex-step Jacobian for the confidence band, hand formulas (R2, AICc, F test), and a coverage simulation. NOT compared with Prism output.
-- datalab_core.js render() gained spec.curves [{group, x[], y[], lo[], hi[], band, color, dash, width}] (fitted curves with an optional band, clipped to the plot, on XY graphs) and spec.hlines [{y, color, dash}]. datalab.js lists a graph's fitted curves (delCurve / clearCurves) and now has HOOK.tabs (Analyze and Fit register there).
-- static/features/datalab_fit.js (_dlf). Build order: datalab_fit after datalab_stats.
-<!-- END (datalab-fit) -->
+<!-- BEGIN (boltz-runner) -->
+## Boltz runner: real dispatch, GPU mutex with the LLM (added)
 
-<!-- BEGIN (datalab-report) -->
-## Data Lab, stage 6a: Report tab and project bundle (added)
-- Report tab on every table: a methods and statistics text written from the **saved** analyses (Analyze tab) and fits (Fit tab) of that table, optionally with the results (numbers exactly as stored, 4 significant digits, P < 0.0001 / P = 0.0123), references (SciPy, NumPy, statsmodels when used) and "notes for your records" (what each result was checked against; not compared with Prism). Nothing is invented: a method is described only if it was run, assumptions are stated (equal variances, matching weights for the F test), versions come from the results. The text box is editable; edits are not saved.
-- Project bundle (.zip, made in the browser by a store-only writer, DL.zip): README, data.csv (can be imported back), table.json, methods_and_results.txt, graphs/ (SVG + settings), analyses/ and fits/ (settings, the numbers used, results as .json and .csv; fits also residuals).
-- static/features/datalab_report_core.js (DL.report.build / text / csv / sheetCsv, DL.zip.make; no DOM; tests/dl_report.js, tests/t_zip.py read the zip back with Python zipfile and unzip -t) and datalab_report.js (_dlr; registers in HOOK.tabs). The Analyze and Fit modules expose rowsOf (and residRows) for the CSV files.
-- A claim in the wording must stay true to the code: e.g. Mann-Whitney exact P values only when one sample has 8 or fewer values and no ties (scipy's real rule); starting values are "automatic, several tried" only when the user gave none. If an engine rule changes, change the sentence and its test.
-<!-- END (datalab-report) -->
+**Pre-existing bug fixed first:** `submit_job`'s INSERT had
+`VALUES (?,?,?,?,?,?,?,?,?,'pending','',?,?)` — 13 values for 12 columns,
+so **every** Boltz submission 500'd with
+`sqlite3.OperationalError`. One `?` removed. This was in the code before
+any of this session's work; the submit path had simply never been run.
 
-<!-- BEGIN (datalab-figure) -->
-## Data Lab, stage 6a: multi-panel figures (added)
-- Figures live in the sidebar next to tables and plate runs ("+ New"). A figure is a layout: columns, gap, margin, alignment, panel letters (A B C / a b c / none), size, output scale, and an ordered list of panels, each one **graph of one table** (sheet_id, graph_id). It stores no picture: it is drawn from the current data and graph settings each time (Refresh re-reads), so it cannot go stale. A deleted graph shows as a labelled placeholder.
-- Export SVG (vector), PNG (1 to 4 x), copy image, "Print / save as PDF" (a window with only the figure; choose Save as PDF in the print dialog, vector), Add to Workflow. Graphs of plate runs are not panels yet (use "Save as table" in the plate Curves tab, then graph that).
-- features/datalab_figure (router.py): table dl_figures; GET/POST /api/datalab/figures, GET/PUT/DELETE /figures/{id}; validation of shapes and limits (24 panels, cols 1 to 6, ...). static/features/datalab_figure_core.js: DL.figure.compose(spec, panels) nests each panel's svg as <svg x y> in a grid (a column is as wide as its widest panel, a row as tall as its tallest) and prefixes clip ids per panel; datalab_figure.js (_dlg) is the UI.
-- datalab.js gained HOOK.modes[mode].main for top-level things besides plate runs, and openSheet now resets the remembered mode (a reload after viewing a table reopens the table; before this fix it could reopen the plate run seen earlier).
-<!-- END (datalab-figure) -->
+**Environment**
+- `BOLTZ_WORKDIR` is the name compose passes. `.env` had
+  `BOLTZ_PC_WORKDIR`, which never reached the container and left the
+  placeholder `/home/your_username/boltz-jobs`. `_runner_config` now
+  accepts BOTH names.
+- `BOLTZ_REMOTE_BIN` (new) — **an SSH command runs a non-interactive
+  shell, which does not source .bashrc, so conda is NOT on PATH and a
+  bare `boltz` fails.** Set to
+  `/home/max/anaconda3/envs/boltz_env/bin/boltz`.
+- `BOLTZ_GPU_FREE_MIB` (default 3000) and `BOLTZ_GPU_WAIT` (default 1800).
+- `_runner_configured()` now needs only `BOLTZ_PC_IP` + `BOLTZ_PC_USER`.
+  MAC is optional — it is used only for the WoL fallback, and a broadcast
+  cannot cross a bridge network or a subnet anyway.
+- Workstation moved to **192.168.0.174** (was 192.168.1.144) — a different
+  subnet from the home server, which is why WoL is now the fallback and
+  not the primary route.
 
-<!-- BEGIN (datalab-template) -->
-## Data Lab, stage 6b: templates (added)
-- **Graph styles**: in a graph's controls, Style > "Save as style..." / "Apply a style...". A style captures size and font, error bars / symbols / lines / legend / column style, linear or log axis scales, and the per-group colours and symbols. It never carries or changes titles, axis ranges, brackets, fitted curves, reference lines or group display names. When applying you tick the parts, and choose how group colours map: do not change / match groups by name / by position. A log scale is refused (with the reason) if the target's axis minimum or maximum is zero or negative.
-- **Plate templates**: in a plate run's Curves tab, Template > "Save as template..." / "Apply a template...". Captures the processing (blank, normalisation, time axis, metrics), group roles / labels / concentrations / units (matched by group NAME), appearance (colour scheme, size, error bars, symbols, legend, axis scales), which groups are shown, and the excluded wells. Applying lets you tick the parts (excluded wells are off by default: they belong to one plate's layout). Normalising to a control group the new plate lacks is switched off with a warning instead of leaving a broken setting.
-- Every apply shows a report: what was applied and what could not be matched. Applying never modifies the saved template, and applying twice gives the same result. Applying all parts of a plate template to a second import of the same file reproduces the first plate's graph exactly (tested end to end).
-- features/datalab_template (router.py): table dl_templates; GET /api/datalab/templates?kind=plate|graph, POST (409 if the name exists in that kind, any case), PUT /{id}, DELETE /{id}. static/features/datalab_template_core.js (DL.template: captureGraph / applyGraph / capturePlate / applyPlate / describe; no DOM; tests/dl_template.js) and datalab_template.js (_dltp; HOOK.graphCtl in the graph controls, HOOK.plateCtl in the plate Curves tab; _dlp.tpl.get / set give it the plate and its settings).
-<!-- END (datalab-template) -->
+**Waking**
+- Primary: the wake service (`WAKE_BASE_URL`, Cloudflare Access service
+  token). `GET /api/status` returns `host_up`, `ssh_ok`, `llm_ready`,
+  `busy` and a `detail` dict with `gpu_temp`, `mem_used_mib`, `glimmer`.
+  `POST /api/wake`, `/api/llm-start`, `/api/llm-stop`.
+- **`busy` is an empty string when false, not a boolean.** `_truthy()`
+  handles strings; do not use plain `bool()` on these fields
+  (`core/llm.py` still does — harmless today because "" is falsy, but it
+  would read "false" as True).
+- Fallback: the original WoL magic packet, only when a MAC is set.
 
-<!-- BEGIN (datalab-plate-methods) -->
-## Data Lab, stage 6c: plate methods text and plate runs in figures (added)
-- Plate Results tab: a "Methods text" box describing how the run was processed, written from the file and the settings by DL.plate.methods(plate, st): reader, wavelength, plate type, readings and time range, wells and groups, the injection (volume, wells, time, data point), the blank (per reading / mean / none, how many wells, or why none), the normalisation (first reading, pre-injection with its k, control group; or that it could not be done and was not applied), the time axis (labels rounded to the minute, or regular at the median interval), excluded wells, what the curves show (mean with SD / SEM / 95% CI / range, n per group, individual wells), and a metrics paragraph with the settings' numbers of readings. Editable; Copy and Download .txt use what is on screen. Every definition is tied to the code and re-computed independently in tests/dl_plate_methods.js; if processing or metric code changes, change the sentence and its test.
-- DL.plate.render(plate, st) is the Curves picture as a function (the plate tab and figure panels share it).
-- Figures: a panel can now be the curves of a plate run ({plate_id}); it is drawn with the run's saved settings, so it is identical to the Curves tab's graph (tested) and follows later changes (Refresh); a deleted run shows as a placeholder.
-<!-- END (datalab-plate-methods) -->
+**GPU mutex (the LLM and Boltz cannot share the 3090)**
+- New job status `waiting-gpu`. `_wait_for_gpu()` polls every 15 s until
+  `llm_ready` is false AND VRAM <= `BOLTZ_GPU_FREE_MIB`, then proceeds.
+- VRAM is read with `nvidia-smi` **over SSH**, not from the wake
+  service's cached `detail`, so the number is current.
+- **Policy is wait, never stop.** `/api/llm-stop` exists and is NOT
+  called — killing the model could drop a request in flight. Bounded by
+  `BOLTZ_GPU_WAIT` so a job cannot sit in `waiting-gpu` forever; on
+  timeout it errors naming the VRAM in use and tells the user to stop the
+  LLM from the status panel.
+- Idle desktop sits ~1.3-1.4 GB of 24 GB, hence the 3 GB default.
 
-<!-- BEGIN (datalab-export) -->
-## Data Lab, stage 6d: journal-size export (added)
-- "Journal size..." beside Export SVG / PNG on table graphs, plate curves and figures: enter a width in mm (common widths are suggested, not any journal's rules) and a resolution (300 / 600 / 1200 dpi) and a text target (6 to 9 pt). The dialog shows the printed size, the PNG size in pixels, and the smallest text in points with advice when it is below the target. Export PNG gives exactly width/25.4*dpi pixels and writes the dpi into the file (a pHYs chunk), so Word / Illustrator place it at that width; Export SVG (mm) gives an svg whose outer width and height are in mm (viewBox unchanged). Values are remembered. A PNG over 100 million pixels is refused (browser canvas limit); the SVG is still offered.
-- static/features/datalab_export_core.js (DL.export: plan, planSvg, minFontPx, fontPt, physicalSvg, pngWithDpi, WIDTHS; no DOM; tests/dl_export.js, tests/t_png.py reads the PNG back with Pillow, tests/ui_export.py checks text sizes against Chromium's computed fonts and the mm SVG against Chromium's rendered size) and datalab_export.js (_dlx). Text is sized by the svg's viewBox (so a figure's output scale does not change printed text size), the PNG canvas by its outer width. Hooks: the export rows of datalab.js, datalab_plate.js and datalab_figure.js show the button when _dlx exists; _dluApi exposes curSvg / fileName / svgToPng, _dlp exposes curSvg / fileBase, _dlg exposes current().
-- "Smallest text" is the smallest font-size written in the svg. It does not know what a journal requires: it only compares with the target the user picks.
-<!-- END (datalab-export) -->
+**scp port flag bug (pre-existing, found on the first real dispatch)**
+- `_ssh_opts()` was shared by `_ssh_run`, `_scp_to` and `_scp_from`, but
+  **ssh takes the port as `-p` and scp as `-P`**. scp therefore read the
+  port number as a source FILE and every transfer died with exit 255.
+  Split into `_ssh_opts()` / `_scp_opts()`.
+- `_scp_to` also used `check=True`, so the failure surfaced as a
+  `CalledProcessError` showing the whole argv but **not stderr**. It now
+  raises with the stderr tail instead.
 
-<!-- BEGIN (datalab-ui) -->
-## Data Lab, UI polish v2 (added)
-- Same look (palette, fonts, shapes), easier to use. **Tab bar**: the table / plate tabs sit on their own row under the title with a green underline for the active tab (scrolls sideways when narrow; before, tabs could be clipped on phones). Saved items (graphs, analyses, fits) are pill chips, so navigation and items look different. **Danger buttons** (`.dlu-btn.danger`: Delete table / graph / analysis / fit / plate / figure / template) are red-toned.
-- **Collapsible control sections** (all `.dlu-ctl` panels): every `<h4>` heading in a control panel becomes a toggle with a chevron; the content up to the next heading is wrapped in `.dlu-cs` / `.dlu-csb` by `enhanceCtl` (a MutationObserver on `#dlu-main`, so modules just keep writing flat html). State is remembered in localStorage `dlu_cs` by heading text without any "(n)" suffix; sections start open except the ones in `CS_DEFAULT` (Fit: "Compare models", "Do the groups differ?"); an explicit choice (open or folded) wins over the default. Wrapper attribute is `data-cs` (NOT `data-k`, which in this code base is a setting name). An element with class `runbar` (the Run / Fit / Update button) is kept outside the sections and sticks to the bottom of the panel.
-- **Sidebar**: tables are grouped under their project (folded groups remembered in `dlu_pg`; searching opens all groups; "No project" last; a single unnamed project stays a flat list). The section labels (Plate runs, Figures) are defined in the base css. A "Tables" toggle folds the list on narrow screens (`dlu_side`); on a touch phone (max-width 760px and pointer: coarse) the list folds away automatically after a table, plate run or figure is opened.
-- **Export rows** are grouped (`.grp`) so groups wrap as units; result tables have zebra rows, hover, a sticky first column inside their horizontal scroller, and significant rows tinted. Phone layout: the graph comes before its controls, touch targets are at least 34px, toolbars scroll sideways instead of clipping.
-- tests/ui_layout.py checks no button / input / select is clipped (by an overflow-hidden container) or beyond the screen on every main view at 1400, 390 and 360 px, plus each behaviour above. The older "page does not overflow sideways" checks could not see clipping inside containers.
-- **v3 additions**: (1) the screen shown when nothing is open is now a welcome: three action cards (New table, Import a file, Import a plate reader run, each a real button), a flow strip built from the installed tabs and figures (Enter data > Graph > Analyze > Fit > Report > Figure), and, when tables exist, an "Open a table" heading with the four most recent as chips; the old text said analyses were "(soon)" (stale). Built by `welcomeHtml()` in datalab.js. (2) On a desktop screen the "Tables" toggle collapses the list to a thin rail (46px) so tables, graphs and result tables get the full width; remembered in `dlu_side`; the same toggle and state as the phone (the rail rules are in a `min-width:761px` media query; the chevron is a `::after`). (3) The grid status line pluralises ("1 column", "1 row", "1 number"). tests/ui_welcome.py covers these.
-<!-- END (datalab-ui) -->
+**Job statuses**: pending, waking, waiting-gpu, running, done, error.
+**`boltz_job_events` columns are (id, job_id, ts, level, message)** —
+there is no `created` column.
+
+**Two more bugs found on the first real run**
+- **`msa: single_sequence` is not a Boltz 2 value.** Boltz processed the
+  input, wrote `processed/manifest.json` and **exited 0 without
+  predicting** — the job reported `done` with no structures, in ~3 s.
+  Correct values: omit the `msa` key and pass `--use_msa_server` for a
+  real MSA; `msa: empty` for single-sequence mode.
+- **`OMP_STACKSIZE` poisons torch on the workstation.** Set in `.bashrc`
+  for ORCA, it breaks torch's import-time stack walk with nonsense such
+  as `AttributeError: 'DispatchKey' object has no attribute 'setdefault'`.
+  The remote command is now prefixed with `env -u OMP_STACKSIZE`
+  (configurable via `BOLTZ_ENV_UNSET`, comma-separated). Setting the
+  variable to empty does NOT unset it — `-u` is required. This is the
+  env-leak class documented in the guac-home-ops skill.
+- A **no-structures guard** now fails the job instead of reporting done
+  when no .cif/.pdb/.mmcif came back.
+
+**The workstation's boltz_env is BROKEN — use base instead**
+- `boltz_env` (py3.10) has **torch 2.10.0**; boltz 2.2.1 declares `torch`
+  with no upper bound, so pip installed one far too new. Symptom:
+  errors that MOVE between runs inside `torch/nn/modules/module.py`
+  (`'DispatchKey' object has no attribute 'setdefault'`,
+  `KeyError: None`, `NameError: name '__dict__' is not defined`). An
+  error that wanders around stdlib/torch internals on identical reruns
+  means a broken install, not a logic bug.
+- **base** (py3.12) has **torch 2.5.1** and works. Its boltz is an
+  EDITABLE install from `/home/max/HSteel_project/modules/boltz/src/`,
+  not site-packages.
+- base still needs **`--no_kernels`**: without it, prediction dies with
+  `ImportError: Error importing triangle_multiplicative_update from
+  cuequivariance_ops_torch`, and `cuequivariance-ops-torch` is NOT on
+  PyPI. `--no_kernels` uses the pure-torch path; a 238 aa monomer takes
+  ~10 s on the 3090.
+- Working settings:
+  `BOLTZ_REMOTE_BIN=/home/max/anaconda3/bin/boltz`,
+  `BOLTZ_EXTRA_ARGS=--no_kernels`.
+- `BOLTZ_ENV_UNSET` (default OMP_STACKSIZE) turned out NOT to matter
+  here: a non-interactive ssh session has none of those variables set,
+  and torch imports fine with the inherited environment. Kept as a
+  harmless safety valve.
+
+**Verified**: container -> workstation SSH works, the absolute boltz path
+runs, `nvidia-smi` readable, remote job dirs are created, `~/.boltz`
+weights cache already populated (7.6 GB, so no first-run download). The
+predict step itself has still NOT completed end to end.
+<!-- END (boltz-runner) -->
+
+<!-- BEGIN (boltz-attach) -->
+## Boltz results attach to proteins (added)
+
+A finished job wrote to `/data/boltz_results/<job_id>` but nothing ever
+inserted a `protein_structures` row, so the 3D viewer could not see it.
+
+- `_attach_to_protein(job_id, protein_id, local_dir)` copies the best
+  model into `PROTEIN_FILES_DIR` (lazy import from
+  `features.protein.router`) and inserts a `protein_structures` row.
+  Boltz ranks models, so `*_model_0.cif` is chosen; the rest stay
+  reachable through the job's Results view rather than cluttering the
+  structure list.
+- Called automatically at the end of `_run_job` when the job has a
+  `protein_id`. Attaches from the published results dir, NOT staging,
+  which is deleted immediately after.
+- The note on the row records that **the B-factor column holds pLDDT
+  (0-100), not crystallographic B** — the viewer uses the source string
+  to pick its default colouring.
+- `POST /api/boltz/jobs/{id}/attach {protein_id}` for the manual case:
+  jobs submitted straight from a CDS scan hit carry a raw sequence and
+  no `protein_id`, and jobs that finished before this existed. Requires
+  status `done`. The jobs table shows an **Attach** button only for
+  finished jobs with no `protein_id`.
+- `uuid` was missing from the boltz router's imports; added.
+<!-- END (boltz-attach) -->
+
+<!-- BEGIN (protein-ui-v2) -->
+## Protein UI v2: full width, click-through detail, bottom dock (added)
+
+**Replaces the floating panels.** `protein.js` was rewritten; the earlier
+`_prPanels` / `#pr-panel-host` draggable windows are GONE.
+
+- Three states, not routes: `_prMode` = library | cds, plus `_pr.openId`
+  which, when set, replaces the grid with the full-screen detail view.
+- **Full width**: `.pr-page{max-width:none}`. It used to cap at 1400 px
+  and waste most of a wide screen.
+- **Cards** show a structure thumbnail (4:3) above the title, or a tinted
+  placeholder. The whole thumbnail and the name are both `data-act="open"`.
+- **Detail view**: header with Back / Edit / Recompute, big 3D viewer
+  sized `calc(100vh - var(--pr-dock-h) - 330px)`, then a wide
+  auto-fit values table (11 cells).
+- **Bottom dock** (`#pr-dock`, position:fixed, right:34px to clear the
+  existing right-edge tab rail), mirroring Cloning's dock mode: coloured
+  tabs Analyze / Boltz / Structures / Informatics, ONE panel at a time,
+  clicking the open tab closes it, drag the grip to resize
+  (160 px to 75vh, `localStorage pr-dock-h`). `--pr-dock-h` on
+  `documentElement` pads the page and shrinks the viewer so nothing is
+  covered. **Informatics is a deliberate placeholder.**
+- A CDS scan hit's Boltz button reuses the same dock via
+  `_prRenderCdsDock()` rather than the detail dock.
+
+**Thumbnails**
+- `POST/GET/DELETE /api/protein/proteins/{id}/thumbnail`; PNG saved to
+  `/data/protein_files/thumbs/protein_<id>.png`; `has_thumbnail` on the
+  list rows. Validates base64 + PNG magic, 2 MB cap.
+- Captured browser-side from 3Dmol's `viewer.pngURI()` — no headless GL
+  in the container. Taken automatically ~700 ms after first rendering a
+  structure that has no picture yet, or on demand via "Set card image"
+  (which uses the CURRENT camera angle).
+
+**CDS scanner**
+- `find_tags()` / `strip_tags()` in cds_scan.py: His10/8/6, Strep-II,
+  FLAG, Myc, HA, V5, S-tag, TEV, 3C, thrombin, sortase, Avi. Longest-first
+  so His8 isn't reported as His6. `terminus` is N / C / internal by
+  position; **only N- and C-terminal tags are stripped**, because an
+  internal match in a long protein is usually coincidence and cutting it
+  would join two unrelated halves.
+- `ignore_tags` (default ON) strips tags from both sides before
+  comparing, so a His-tagged construct matches its untagged parent as
+  identical. Nucleotide comparison is dropped in that mode, since
+  stripped cores no longer align with the DNA — so identical vs
+  codon_optimised cannot be distinguished while it is on.
+- Options are now a 4-column grid; relations are colour-coded
+  (`.pr-rel.ok/.opt/.ala/.mut/.cut`); tags show as blue chips.
+- **SeqViz map** per CDS ("Show map"): reuses cloning.js's
+  `_loadSeqVizDeps()` and `window.seqviz.Viewer` — same bundle scope, and
+  cloning loads before protein in FEATURE_ORDER. Tag positions are
+  residues, so they are multiplied by 3 for the nucleotide map.
+
+**Not done**
+- Auto-queuing Boltz for confirmed CDSs (asked for, deliberately held).
+- Informatics panel content.
+- The dock is desktop-shaped; on a phone it covers a lot of a small
+  screen.
+<!-- END (protein-ui-v2) -->
+
+<!-- BEGIN (protein-ui-v3) -->
+## Protein UI v3: inline analysis, real tool windows, sequence-structure link
+
+**What moved out of the dock.** Analyze and Structures are now PAGE
+sections, not windows — they are reference content you read while looking
+at the structure. Only **Boltz** and **Informatics** remain as windows.
+
+**Windows now match the Cloning page.** `_prw` in protein.js; classes
+`#prw-tabs` / `.prw` / `.prw-h` / `.prw-b` / `.prw-r` / `.prw-dh` mirror
+cloning's `cldw-*`, including the `color-mix` tinted header and the
+corner resize gradient. Three modes cycled by the Layout tab (and the
+per-window `.prw-md` button): **dock** (bottom, full width, right edge
+34 px short of the rail, one window at a time, others wait with a dimmed
+tab), **side** (right edge, full height, `min(460px,46vw)`, pushes
+`.main` over — like the DNA panel) and **float** (movable, resizable,
+several at once, geometry in `localStorage pr-win-geom`).
+`localStorage pr-win-mode` / `pr-dock-h`.
+
+**Alt+B** toggles the Boltz window, matching the DNA panel's Alt+P.
+Ignored while typing and only while `#pr-root` exists. Alt+P is taken by
+features/import_data.js, so don't reuse it.
+
+**Sequence box ↔ 3D viewer.** `_prSeqBoxHTML` renders one `<span
+class="pr-aa" data-i="N">` per residue; `_prBindSeqBox` does
+mousedown/mousemove/mouseup drag selection; `_pvHighlight` re-applies the
+base style then overlays `{resi: "from-to"}` in red and re-renders.
+**Assumes the model numbers residues from 1**, which Boltz output does —
+an RCSB entry with author numbering will highlight the wrong span.
+
+**Prediction log** per protein (`_prJobLogHTML`): every Boltz job with
+`protein_id` = this protein, newest first, with an **Attach model**
+button on finished jobs.
+
+**Attach button bug (mine).** The jobs table only offered Attach when
+`protein_id` was NULL. A job submitted from a protein card HAS one, so if
+it finished before auto-attach existed there was no way to attach it at
+all. Now offered on every `done` job.
+
+**No-structure prompt** on the detail page: Fold with Boltz (one-click
+monomer with defaults), Boltz options, Find in PDB.
+
+**Not done — asked for, deliberately deferred**
+- The global fold launcher: selecting a region in Cloning and opening it
+  in Boltz to translate+fold in one step; a picker that accepts raw DNA or
+  protein, or a DNA-manager region via SeqViz, or a protein list tab.
+  This is cross-feature (cloning + import_data + protein) and wants its
+  own pass.
+- Refolds / cofolds as distinct run types.
+- Auto-queuing Boltz for confirmed CDSs.
+- Making the protein page a full DNA-manager-style searchable manager.
+<!-- END (protein-ui-v3) -->
+
+<!-- BEGIN (fold-launcher) -->
+## Global fold launcher — the DNA/protein manager join
+
+**static/features/fold_launcher.js** (new feature, must be added to
+`FEATURE_ORDER` in build.py, after "protein" and before "boltz").
+
+`window.openFoldLauncher(opts)` opens one overlay from anywhere:
+- `{sequence, label}` — a sequence the caller already has
+- `{dnaKind, dnaId, start, end, strand}` — a DNA record and optional region
+
+**The chain tray is the whole design.** Everything picked lands in a tray,
+and the run type follows from its contents rather than from a mode switch:
+one chain ×1 is a monomer, one chain ×N a homo-oligomer (so a self-dock is
+just ×2), and two or more distinct chains a cofold. That is why joining the
+two managers matters — once a sequence is in the tray, nothing cares which
+side it came from.
+
+Sources: paste (DNA auto-detected by >90% ACGTUN and translated, with an
+explicit override), a DNA record (whole sequence, one of its annotated
+CDSs, or a hand-entered region on either strand), or a saved protein.
+
+**Backend already present** (written earlier in this session):
+- `GET /api/protein/fold-targets?q=` — proteins + DNA records in one call.
+- `GET /api/protein/dna/{kind}/{id}/sequence` — sequence, `circular`, and
+  annotated CDSs with their translations, for the region picker. NOTE: a
+  second endpoint of the same path was briefly added and removed — FastAPI
+  serves the FIRST match, so a duplicate path silently shadows.
+- `GET /api/protein/dna/{kind}/{id}/translate?coding_start=&coding_end=&strand=`
+  — forward coordinates, mirrored for the minus strand.
+- `_make_yaml_chains(chains, settings)` in the boltz router emits one
+  `- protein:` block per copy across distinct chains, so cofolds work.
+  `SubmitJob.chains` = `[{sequence, copies?, label?}]`, capped at 8 total.
+  `_make_yaml` now delegates to it, so monomer output is unchanged.
+- A single-chain job from a saved protein keeps `protein_id`, so its model
+  auto-attaches on completion.
+
+**Cloning hook**: `_clFoldSelection()` adds a **⚘ Fold** button to the
+selection bar (`_clRenderSelBar`). It passes the record and coordinates
+only — the region is translated server-side. Cloning calls kit parts
+"kit-part"; DNA_KINDS calls them "kitpart", hence the rename in the hook.
+
+**Fixed after first real use**: the scan response carried `nt_len` but not
+`nt`, so the SeqViz map fell back to its `'ATG'` placeholder and drew three
+bases. `nt` is now returned per CDS (it makes the response larger — roughly
+1 kB per CDS — which is the trade for being able to draw a map without a
+second request). The map also shows a translation track now, scales its
+height with the sequence, and match rows name the matching CDS so two hits
+on the same record are distinguishable.
+
+**Not done**
+- No Fold button on DNA manager rows yet; reach it via the launcher's own
+  DNA tab or from Cloning.
+- Refold (re-run an existing job with new parameters) is not a distinct
+  action; resubmit from the launcher instead.
+- Ligands/nucleic-acid chains in a cofold — protein chains only.
+<!-- END (fold-launcher) -->
+
+<!-- BEGIN (fold-launcher-v2) -->
+## Fold launcher v2: floating window, AlphaFold-style entity list
+
+**It was rendering as a banner across the top of the page.** It is now a
+real floating window (`#fl-win`, position:fixed, draggable header, corner
+resize, centred on first open, Escape or ✕ to close), like the DNA panel.
+**Alt+F** toggles it. Alt+P is primers, Alt+B is the Boltz dock.
+
+**Entity list, modelled on the AlphaFold server.** Each row is a type, a
+copy count and a payload:
+- Protein / DNA / RNA → a `sequence` block
+- Ion / CCD code → a `ligand` block with `ccd:`
+- SMILES → a `ligand` block with `smiles:` (single-quoted, because SMILES
+  routinely contain characters YAML reads as structure)
+
+**Boltz has no "ion" type** — ions and cofactors are ligands with a CCD
+code. "Ion" and "CCD code" are UI conveniences that both submit
+`type: "ligand"`; the only difference is which shortlist they offer
+(`_FL_IONS`: FE2, FE, ZN, MG, CA, MN, CU, NI, K, NA, CO, CL;
+`_FL_COFACTORS`: AKG, SAH, SAM, ATP, ADP, NAD, NAP, FAD, HEM, GTP, PLP).
+
+**Backend** `_make_yaml_chains` now takes `type` per entity and validates
+per type: nucleotides against ACGTUN, CCD codes against `^[A-Z0-9]{1,5}$`,
+ligands needing a code or SMILES. `protein_sequence` on the job row is the
+first POLYMER, since a ligand-only job legitimately has none. `msa:` is
+written for protein chains only.
+
+`POST /api/boltz/translate {dna_sequence, dna_start?, dna_end?}` added for
+the Paste tab — the per-record translate needs a saved record, this takes
+loose text.
+
+**The run type is still derived, never chosen**: one protein ×1 monomer,
+×2 self-dock, ×N oligomer, two or more distinct polymers a cofold, plus a
+count of ligands.
+
+**Not done**
+- No drag-to-reorder of entity rows (the grip is decorative).
+- Boltz also supports constraints (pockets, bonds) and MSA file paths;
+  neither is exposed.
+- Protein chains can take modifications in Boltz YAML; not exposed.
+<!-- END (fold-launcher-v2) -->
+
+<!-- BEGIN (boltz-page-v2) -->
+## Boltz page rebuilt; the Cloning banner removed
+
+**The bar at the top of the Cloning page was boltz.js, not the launcher.**
+An IIFE in `static/features/boltz.js` injected `#boltz-clone-bar` above
+the page content via a MutationObserver AND a 1-second setInterval, and
+only ever offered one action. It is **deleted**. Cloning's selection bar
+now has the ⚘ Fold button (`_clFoldSelection`), which opens the launcher
+with the region loaded. `window._boltzSubmitFromCloning` is kept as a
+shim and routes to the launcher rather than submitting blind.
+
+**The Boltz page uses the SAME entity builder as the floating launcher.**
+`_flBodyHTML()` in fold_launcher.js returns the entity list, picker and
+parameters; the window wraps it in chrome, and the Boltz page renders it
+into `#fl-inline` via `_flRenderInline()`. One state (`_fl.entities`),
+one set of handlers — opening the window while the page is open shows the
+same rows. The old "NEW PLAIN RUN" single-textarea form is gone.
+
+`_flRender()` always calls `_flRenderInline()` first so the page stays in
+step whether or not the window is open; `_flSubmit` closes the window only
+if it is open, and re-renders the Boltz page when it is the active view.
+
+Jobs table: run type derived from `parameters.intent`/`copies`, status
+pills, per-row Log / Results / Re-run / delete, and an inline detail pane
+(`#bz-detail`). The log view reads `/api/boltz/jobs/{id}/log` and colours
+by level.
+
+**Cloning coordinate bug (fixed)**: SeqViz reports a selection as a
+0-based start with an EXCLUSIVE end — the rest of cloning.js relies on
+that via `seq.slice(start, end)`, and the old boltz.js bar did too. The
+first `_clFoldSelection` passed those straight into `coding_start` /
+`coding_end`, which are **1-based inclusive**, so every fold from Cloning
+was shifted one base and the reading frame was wrong. It now sends
+`start + 1` and `end` unchanged; 0-based 400..883 becomes 401..883, 483 bp
+either way. It also reports clearly when there is no selection, no saved
+record behind the tab, a region under 6 bp, or a length that is not a
+multiple of 3.
+
+**DNA picker** in the launcher is now grouped by record kind with counts
+and a coloured sticky header (`_flDnaListHTML`, `_FL_DNA_GROUPS`),
+matching `_clRenderLibPicker` in cloning.js so picking DNA looks the same
+wherever it happens.
+
+**Not done**
+- No drag-to-reorder of entity rows.
+- Boltz constraints (pockets, bonds), MSA file paths and residue
+  modifications are still not exposed.
+<!-- END (boltz-page-v2) -->
+
+<!-- BEGIN (fusion-modules) -->
+## Fusion modules, POI extraction, open ORFs, name suggestions
+
+**features/protein/modules.py** (new). Table `protein_modules`
+(name, category, sequence, match_mode, min_identity, foldable, builtin).
+
+A construct is rarely one protein — it is Strep-MBP-TEV-POI or
+His6-SUMO-POI. `decompose(protein, modules)` splits it into an ordered
+list of recognised modules plus the leftover, which is the **POI**.
+Returns `architecture` ("His6 - TEV site - POI(117 aa) - Strep-II"),
+`modules`, `core`, `core_start/end`.
+
+- Overlaps resolved longest-first (hence `load_modules` orders by length),
+  so His8 wins over His6 and a carrier wins over a linker inside it.
+- The core is the LONGEST unclaimed gap; a fusion leaves several.
+- Trailing/leading pure G/S runs up to 6 residues are trimmed off the
+  core. Without it a bare "GS" stub stays glued to the POI and stops it
+  matching the untagged parent.
+- `foldable` marks which pieces are worth folding alone. His6 and TEV are
+  not structures; a carrier is. Defaults to length >= 40.
+
+**Carriers are deliberately NOT seeded.** Writing a 370-residue MBP or a
+SUMO from memory and being subtly wrong would mis-split every construct
+using it, and the error would look like a real result. Seeded modules are
+only short published motifs that can be stated exactly (His10/8/6,
+Strep-II, FLAG, Myc, HA, V5, S-tag, Avi, TEV, 3C, thrombin,
+enterokinase, sortase, GS/GSG linkers). MBP, SUMO, GST, Trx are added by
+pasting the sequence once via **Fusion modules** in the CDS scan view.
+Under 25 residues matches exactly; longer matches at 90 % identity
+(ungapped windowed), so a vector's own copy still counts.
+
+Endpoints: `GET/POST /api/protein/modules`,
+`DELETE /api/protein/modules/{id}`, `POST /api/protein/decompose`.
+
+**CDS scan**
+- Each result carries `architecture`, `modules`, `core`, `core_len` and
+  `suggested_name`, drawn as a coloured architecture bar.
+- **Fold POI** is the primary action; **Fold whole construct** is
+  separate. The base protein should not carry affinity tags; tags go on
+  afterwards to check they do not interfere.
+- `suggested_name` prefers the record's `use` field (plasmids, gblocks)
+  or `description` (parts, kit_parts) over the lab identifier — first
+  clause only, 3-60 chars. `_scan_records` now carries those columns.
+
+**Open ORFs** (`open_orfs` in cds_scan.py): ATG runs that reach the end of
+a LINEAR record with no stop codon. Golden Gate inserts read through into
+a vector-encoded tag, so `find_orfs` — which requires a stop — missed the
+very thing the gBlock is for. Tagged `sources: ["open_orf"]` with an
+explaining issue note. Linear records only; on a circular one an open
+frame just wraps.
+
+**Live follow** in the fold launcher: tick "Follow the Cloning highlight"
+and each new selection REPLACES the live chain (`_flLive.index`) rather
+than appending. Manually added rows are untouched. Polled every 400 ms on
+a signature rather than hooked, because cloning.js has no selection event
+and `_clOnSeqVizSelection` fires for much more than a finished drag.
+Off by default.
+
+**Not done**
+- **Writing annotations back into the .gb files** for linked CDS regions.
+  Asked for, not built — it means rewriting user files, and it needs a
+  decision about what happens to existing features and whether edits are
+  reversible.
+- Module ORDER is not validated (nothing checks a TEV site actually sits
+  between a carrier and the POI).
+- No per-module fold shortcut ("fold just the MBP") beyond adding it in
+  the launcher by hand.
+<!-- END (fusion-modules) -->
+
+<!-- BEGIN (annotation-text-and-llm) -->
+## Reading annotation TEXT, and the LLM annotation assistant
+
+**The matching was sequence-only.** A .gb feature labelled
+`MBP (MalE native, StrepII fused)` already says what the construct is, but
+nothing read it — modules were recognised only by sequence, so an
+unpasted carrier was invisible.
+
+`mentions_in_name(label, modules)` in modules.py now reads annotation
+text. It splits on non-alphanumerics (keeping `StrepII` and `6xHis`
+whole), also tries adjacent token pairs so "maltose binding" and "TEV
+site" match, and compares against each module's name plus an `ALIASES`
+list (new `aliases` column). Returns:
+- `matched` — modules named in the text
+- `missing_sequence` — carriers in `KNOWN_CARRIER_NAMES` (MBP, SUMO, GST,
+  Trx, NusA, GFP, Halo, SNAP) that the text names but which have no
+  sequence in the library yet
+
+That second list is the point: the scan now says "this says MBP, paste
+the MBP sequence and I can split it" instead of silently ignoring it.
+Surfaced per CDS as `named_modules` / `needs_sequence_for`.
+
+**LLM annotation assistant** — `POST /api/protein/llm-annotate`
+`{items, instruction?}` via `core.llm.call_llm_3090`. Sends the trimmed
+scan items (key, length, annotation, architecture, named parts, top
+matches) and asks for JSON: a short human name, a one-line `use`, a
+confidence, a reason, and links between items by key.
+
+Guards that matter:
+- **Suggestions only.** Nothing is written until accepted.
+- **Keys the model invents are dropped** — only keys that were sent back
+  are accepted, so it cannot annotate a record that was not in scope.
+- Response is unfenced and brace-trimmed before parsing (models wrap JSON
+  often enough to be worth three lines); bad JSON gives 502 with the
+  first 300 characters, an unreachable model gives 503.
+- The system prompt forbids inventing function and tells it to return an
+  empty name for an unnamed ORF with no annotation and no matches rather
+  than guessing.
+- Capped at 40 items per call.
+
+`POST /api/protein/apply-annotation {kind, dna_id, use}` writes an
+accepted note to the record's `use` (plasmids, gblocks) or `description`
+(parts, kit_parts). It touches **only that free-text column** — never a
+sequence, never a .gb file.
+
+**The model shares the 3090 with Boltz.** A fold in flight means the LLM
+is unavailable or slow; that contention is handled by the Boltz runner
+waiting for the GPU (`_wait_for_gpu`), not here.
+
+**Not done**
+- Still no writing of annotations back into .gb files.
+- The assistant does not create proteins or links itself; it only
+  proposes, and only the `use` note can be applied in one click.
+<!-- END (annotation-text-and-llm) -->
+
+<!-- BEGIN (gb-annotation-history) -->
+## Writing annotations to .gb files, with revision history
+
+**features/protein/gb_history.py** (new). Table `gb_revisions`
+(kind, dna_id, gb_path, content, feature_count, source, summary, created,
+is_revert).
+
+Writing into a user's own map files is only safe if undoable, so a
+snapshot stores **the whole file**, not a diff. A 5 kb plasmid is 20-40 kB
+of GenBank text; a few dozen revisions cost less than one structure file,
+and a byte-for-byte restore beats replaying edits that may not invert
+cleanly. Capped at `MAX_REVISIONS = 50` per record, oldest pruned.
+
+- `read_features(path)` — flattened features with name, colour, 1-based
+  start/end, strand. **Index is positional**, so re-read after any write:
+  deleting a feature shifts the rest.
+- `apply_edits(path, edits, additions, deletions)` — rewrites **only the
+  FEATURES table**. Sequence and header are untouched, so an annotation
+  edit cannot lose anything else. Validates colours as `#rrggbb` and
+  spans against the sequence length. Sets `molecule_type` if missing,
+  which older files often lack and the writer requires.
+- Names are written to BOTH `/label` and `/gene`; colours to
+  `ApEinfo_fwdcolor` and `ApEinfo_revcolor`, which ApE, SnapGene and
+  Benchling all read.
+- `revert(conn, id)` snapshots the current file FIRST, so a revert is
+  itself undoable (`is_revert=1`).
+
+Endpoints: `GET /api/protein/gb/{kind}/{id}/features` (features +
+revisions), `POST /api/protein/gb/{kind}/{id}/annotate`,
+`POST /api/protein/gb/annotate-cds` (write a scan hit),
+`GET /api/protein/gb/history/{rev}` (download that version),
+`POST /api/protein/gb/history/{rev}/revert`,
+`DELETE /api/protein/gb/history/{rev}`.
+
+**Guards**
+- `annotate-cds` returns **409** when a feature of the same type already
+  covers that exact span, so re-running a scan cannot pile duplicates
+  onto a map.
+- Origin-spanning CDSs are NOT offered for annotation — a wrapped feature
+  needs a compound location, which this writer does not build.
+- If the writer throws partway, the snapshot is still committed and the
+  error names the revision holding the previous version.
+
+**UI**: each CDS card gets **Annotate on map** (prompts for the name,
+defaulting to the `use`-derived suggestion) and **History** (revision
+list with Download and Revert to this).
+
+**Not done**
+- No compound/joined locations, so origin-spanning features cannot be
+  written.
+- No diff view between revisions; you can download two and compare
+  outside.
+- Revisions are global, not per user — there is no author column.
+<!-- END (gb-annotation-history) -->
+
+<!-- BEGIN (core-grouping-library-match) -->
+## Grouping by POI, and knowing what is already in the library
+
+**Two near-identical rows for the same protein.** Grouping keyed on the
+FULL protein sequence, so `POI` and `POI+His6` were different strings and
+appeared as separate listings even though the protein of interest is the
+same one.
+
+- `group_by_protein(entries, key_fn=None)` now takes a key function; the
+  scan passes `_mods.core_of(...)`, so every construct sharing a POI
+  collapses into one row. `group_by_core` (default ON) turns it off.
+- The row's representative is the SHORTEST form — the one carrying the
+  fewest extra tags — and every distinct full-length form is listed as a
+  `variant` with its own architecture and record. One row reading
+  "2 forms: 238 aa bare in plasmid #1, 244 aa + His6 in plasmid #34".
+
+**The scan never checked the protein library.** It offered to create a
+protein that was already saved and folded. Each row now carries
+`library_match` {id, name, colour, relation}: exact protein, then same
+POI core, then a `classify()` relation above the identity floor.
+`Create protein` is replaced by `Open <name>` when there is a match, and
+a green banner names it.
+
+The scan fills stats for any protein with none before building that
+index — a protein saved moments earlier has no cached `protein_seq` and
+would otherwise be invisible, so the scan would offer to create it again.
+
+**Not done**
+- No "merge these two library proteins" action; the match only links.
+- The representative form is chosen by length, not by which record you
+  would rather work from.
+<!-- END (core-grouping-library-match) -->
