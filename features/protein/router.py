@@ -1569,6 +1569,10 @@ def batch_add(body: BatchAddBody):
 
 THUMB_DIR = os.path.join(PROTEIN_FILES_DIR, "thumbs")
 os.makedirs(THUMB_DIR, exist_ok=True)
+
+
+def _thumb_path(protein_id):
+    return os.path.join(THUMB_DIR, "protein_%d.png" % int(protein_id))
 _MAX_THUMB_BYTES = 2 * 1024 * 1024
 
 
