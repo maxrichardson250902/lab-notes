@@ -1720,3 +1720,25 @@ shows how it is built, which records carry it, and one row per protein piece
 spanning CDSs cannot be annotated (no compound locations); `find-variants`
 matches the exact protein only (a point mutant is not found).
 <!-- END (poi-adopt) -->
+
+<!-- BEGIN (add-dialog) -->
+## Add-to-library dialog, name candidates, link-all-known
+
+- Scan items carry `name_options` [{name, source}] built by
+  `modules.name_options`: the shared name, map annotation labels
+  (cleaned of "Product:" prefixes and trailing tag words), each record's
+  `use`/`description`/`notes` (tag-stripped and raw), then lab identifiers
+  last. `record_use` is also sent to the LLM annotate call, which had been
+  reading a field the UI never supplied.
+- `_prAddDialog` replaces `prompt()` + `confirm()` in `_prAdopt`: editable
+  name, clickable suggestions with their source, project, and the list of
+  records that will be linked. It IS the confirmation. Empty name is
+  refused; Enter accepts, Escape cancels. An LLM suggestion, if asked for,
+  is offered first.
+- **Link N records to proteins you already have** (`_prLinkAllKnown`): one
+  click over every card whose protein is already in the library but whose
+  records are not all linked. EXACT sequence matches only; a near match
+  (e.g. 242 vs 238 aa) is not treated as the same protein.
+- Scans never write to .gb files by themselves; every write needs a click.
+- Still using `prompt()`: Save whole construct, Annotate whole CDS.
+<!-- END (add-dialog) -->

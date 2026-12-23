@@ -1250,7 +1250,7 @@ async function _prLlmAnnotate() {
   await renderProtein(document.getElementById('content'));
   var payload = res.items.slice(0, 40).map(function(it) {
     return { key: it.key, aa_len: it.aa_len, cds_name: it.cds_name,
-             architecture: it.architecture, source: it.source,
+             architecture: it.architecture, source: it.source, record_use: it.record_use,
              named_modules: it.named_modules, matches: (it.matches || []).slice(0, 4) };
   });
   try {
@@ -1305,6 +1305,11 @@ function _prCdsResultsHTML(res) {
   h += '<span class="pr-sum-n">' + (res.unique_proteins || res.total_cds) + '</span><span class="pr-sum-l">unique</span>';
   h += '<span class="pr-sum-n">' + res.records_scanned + '</span><span class="pr-sum-l">records</span>';
   if (res.hidden_common) h += '<span class="pr-chip">' + res.hidden_common + ' backbone hidden</span>';
+  var known = _prLinkableKnown();
+  if (known.length) {
+    var nrec = 0; known.forEach(function(x) { nrec += (x.it.occurrences || []).length; });
+    h += '<button class="pr-btn primaryish" data-act="link-known" title="These proteins are already in your library; their records just are not linked yet">Link ' + nrec + ' record' + (nrec === 1 ? '' : 's') + ' to proteins you already have</button>';
+  }
   Object.keys(res.relation_counts || {}).forEach(function(r) {
     var m = _PR_RELATIONS[r] || { label: r, cls: '' };
     h += '<span class="pr-rel ' + m.cls + '">' + res.relation_counts[r] + ' ' + m.label.toLowerCase() + '</span>';
@@ -1590,6 +1595,103 @@ async function _prRunCdsScan() {
 // re-derives all of it from the DNA, so this only says WHICH protein and
 // asks for confirmation, because it edits .gb files (each is snapshotted
 // first, so Map history can undo it).
+// The "Add to library" dialog. Everything it is about to do is on screen,
+// because this is the confirmation: which name, which records get linked,
+// and that .gb maps will be written (each snapshotted first).
+function _prAddDialog(o) {
+  return new Promise(function(resolve) {
+    var bg = document.createElement('div');
+    bg.className = 'pr-modal-bg';
+    var linking = !!o.libraryName;
+    var h = '<div class="pr-modal" role="dialog"><div class="pr-modal-h">' +
+            (linking ? 'Link records to <strong>' + esc(o.libraryName) + '</strong>' : 'Add to library') + '</div>';
+    if (!linking) {
+      h += '<label class="pr-label">Protein name</label>' +
+           '<input id="pr-dlg-name" class="pr-input pr-dlg-wide" value="' + esc((o.options[0] || {}).name || '') + '" placeholder="Name this protein">';
+      if (o.options.length) {
+        h += '<div class="pr-label" style="margin-top:.6rem">Suggestions from your records</div><div class="pr-dlg-opts">';
+        o.options.forEach(function(op) {
+          h += '<button type="button" class="pr-dlg-opt" data-name="' + esc(op.name) + '"><span>' + esc(op.name) +
+               '</span><em>' + esc(op.source) + '</em></button>';
+        });
+        h += '</div>';
+      } else {
+        h += '<div class="muted pr-hint" style="margin-top:.4rem">No annotation or use note to suggest from.</div>';
+      }
+      h += '<label class="pr-label" style="margin-top:.6rem">Project</label>' +
+           '<input id="pr-dlg-proj" class="pr-input pr-dlg-wide" list="global-projects" value="' + esc(o.project || '') + '">';
+    }
+    h += '<div class="pr-label" style="margin-top:.7rem">' + o.records.length + ' record' + (o.records.length === 1 ? '' : 's') + ' will be linked</div><div class="pr-dlg-recs">';
+    o.records.forEach(function(r) {
+      h += '<div><strong>' + esc(r.label) + '</strong><span>' + esc((r.arch || '').replace(/ - /g, ' \u2013 ')) + '</span></div>';
+    });
+    h += '</div><div class="muted pr-hint" style="margin-top:.5rem">The protein, its tags and any cloning scar are written onto each record\u2019s map. A restore point is saved first for every file (Map history).</div>';
+    h += '<div class="pr-modal-f"><button type="button" class="pr-btn" data-d="cancel">Cancel</button>' +
+         '<button type="button" class="btn primary" data-d="ok">' + (linking ? 'Link records' : 'Add to library') + '</button></div></div>';
+    bg.innerHTML = h;
+    document.body.appendChild(bg);
+    var nameBox = bg.querySelector('#pr-dlg-name');
+    if (nameBox) { nameBox.focus(); nameBox.select(); }
+    function finish(v) { document.removeEventListener('keydown', onKey); bg.remove(); resolve(v); }
+    function accept() {
+      var nm = nameBox ? nameBox.value.trim() : '';
+      if (!linking && !nm) { nameBox.focus(); nameBox.classList.add('bad'); return; }
+      finish({ name: nm, project: (bg.querySelector('#pr-dlg-proj') || {}).value || '' });
+    }
+    function onKey(e) {
+      if (e.key === 'Escape') finish(null);
+      else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); accept(); }
+    }
+    document.addEventListener('keydown', onKey);
+    bg.addEventListener('click', function(e) {
+      var opt = e.target.closest('.pr-dlg-opt');
+      if (opt && nameBox) { nameBox.value = opt.getAttribute('data-name'); nameBox.classList.remove('bad'); nameBox.focus(); return; }
+      var d = e.target.closest('[data-d]');
+      if (d) { if (d.getAttribute('data-d') === 'ok') accept(); else finish(null); return; }
+      if (e.target === bg) finish(null);
+    });
+  });
+}
+
+// Cards whose protein is already in the library but whose records are not
+// all linked yet. One click links them all, no naming needed.
+function _prLinkableKnown() {
+  var out = [];
+  ((_prCds.result && _prCds.result.items) || []).forEach(function(it) {
+    if (it.wraps) return;
+    (it.segments || []).forEach(function(sg) {
+      if (sg.library && !sg.library.all_linked) out.push({ it: it, seg: sg });
+    });
+  });
+  return out;
+}
+
+async function _prLinkAllKnown() {
+  var list = _prLinkableKnown();
+  if (!list.length) return;
+  var records = 0;
+  list.forEach(function(x) { records += (x.it.occurrences || []).length; });
+  if (!confirm('Link ' + records + ' record' + (records === 1 ? '' : 's') + ' to ' + list.length + ' protein' +
+               (list.length === 1 ? '' : 's') + ' already in your library?\n\nTheir tags and scars are written onto each map; a restore point is saved first for every file.')) return;
+  var linked = 0, features = 0, skipped = 0, failed = 0;
+  for (var i = 0; i < list.length; i++) {
+    var x = list[i];
+    try {
+      var r = await api('POST', '/api/protein/adopt', {
+        poi_sequence: x.seg.protein, protein_id: x.seg.library.id, annotate: true,
+        occurrences: (x.it.occurrences || []).map(function(o) { return { kind: o.kind, id: o.id, start: o.start, end: o.end, strand: o.strand }; })
+      });
+      linked += (r.linked || []).length; features += r.features_added || 0; skipped += (r.skipped || []).length;
+      x.seg.library.all_linked = true;
+    } catch (e) { failed++; }
+  }
+  toast('Linked ' + linked + ' record' + (linked === 1 ? '' : 's') + ' \u00b7 ' + features + ' features written' +
+        (skipped ? ' \u00b7 ' + skipped + ' skipped' : '') + (failed ? ' \u00b7 ' + failed + ' failed' : ''), failed > 0);
+  _pr.loaded = false;
+  await _prLoadAll();
+  await renderProtein(document.getElementById('content'));
+}
+
 async function _prAdopt(key, aaStart) {
   var it = _prCdsFind(key);
   if (!it) return;
@@ -1599,20 +1701,27 @@ async function _prAdopt(key, aaStart) {
     return { kind: o.kind, id: o.id, start: o.start, end: o.end, strand: o.strand };
   });
   if (!occs.length) { toast('No records to link', true); return; }
-  var name = '';
-  if (!seg.library) {
-    var base = seg.role === 'carrier' ? seg.carrier_name : (it.suggested_name || it.cds_name || (it.source.name + ' protein'));
-    name = prompt('Name for this protein:', base);
-    if (!name) return;
-  }
-  var what = seg.library ? ('Link ' + occs.length + ' record' + (occs.length === 1 ? '' : 's') + ' to "' + seg.library.name + '"')
-                         : ('Add "' + name + '" and link ' + occs.length + ' record' + (occs.length === 1 ? '' : 's'));
-  if (!confirm(what + '?\n\nThis writes the protein, its tags and any cloning scar onto each record\u2019s map. ' +
-               'A restore point is saved first for every file (Map history).')) return;
+  // Candidate names, best first: the LLM's (if you asked), then what the
+  // records and their maps already say. Shown in a dialog instead of a
+  // bare prompt(), which had nowhere to put them.
+  var options = (it.name_options || []).slice();
+  var sgl = _prLlm.byKey[it.key];
+  if (sgl && sgl.name) options.unshift({ name: sgl.name, source: 'LLM suggestion' });
+  if (seg.role === 'carrier' && seg.carrier_name) options.unshift({ name: seg.carrier_name, source: 'carrier name' });
+  var choice = await _prAddDialog({
+    libraryName: seg.library ? seg.library.name : '',
+    options: options,
+    project: it.source.project || '',
+    records: (it.occurrences || []).map(function(o) {
+      return { label: (o.name || (o.kind + ' #' + o.id)), arch: o.architecture || '' };
+    })
+  });
+  if (!choice) return;
+  var name = choice.name;
   try {
     var r = await api('POST', '/api/protein/adopt', {
       poi_sequence: seg.protein, occurrences: occs, name: name,
-      project: it.source.project || '', protein_id: seg.library ? seg.library.id : null, annotate: true
+      project: choice.project || '', protein_id: seg.library ? seg.library.id : null, annotate: true
     });
     seg.library = { id: r.protein_id, name: r.name, colour: (seg.library && seg.library.colour) || '', all_linked: true };
     var msg = (r.created ? 'Added ' : 'Linked ') + r.name + ' \u00b7 ' + r.linked.length + ' record' + (r.linked.length === 1 ? '' : 's') +
@@ -2108,6 +2217,7 @@ function _prRootClick(ev) {
     renderProtein(content);
   }
   else if (act === 'cds-make') _prCreateFromCds(btn.getAttribute('data-key'));
+  else if (act === 'link-known') _prLinkAllKnown();
   else if (act === 'cds-adopt') _prAdopt(btn.getAttribute('data-key'), btn.getAttribute('data-aa'));
   else if (act === 'modules-for') {
     // Jump to the editor with the name filled in, instead of telling you
@@ -2346,6 +2456,16 @@ function _prStyles() {
   '.pr-more{margin-top:.5rem;border-top:1px dotted #e0d8cb}' +
   '.pr-known-inline{display:inline-flex;align-items:center;gap:.3rem;font-size:.78rem;color:#3f6b45}.pr-known-inline i{width:8px;height:8px;border-radius:50%}' +
   '.pr-var-n{font-weight:600;color:#4a3f35;min-width:7rem}' +
+  '.pr-modal-bg{position:fixed;inset:0;background:rgba(40,34,28,.45);z-index:9000;display:flex;align-items:center;justify-content:center}' +
+  '.pr-modal{background:#fffdf9;border:1px solid #d5cec0;border-radius:10px;box-shadow:0 18px 60px rgba(0,0,0,.35);width:min(560px,94vw);max-height:90vh;overflow:auto;padding:1rem 1.1rem}' +
+  '.pr-modal-h{font-size:1rem;color:#4a3f35;margin-bottom:.7rem}' +
+  '.pr-modal-f{display:flex;justify-content:flex-end;gap:.5rem;margin-top:.9rem}' +
+  '.pr-dlg-wide{width:100%;box-sizing:border-box}.pr-dlg-wide.bad{border-color:#c0392b;background:#fdf1ef}' +
+  '.pr-dlg-opts{display:flex;flex-direction:column;gap:.25rem;max-height:11rem;overflow:auto}' +
+  '.pr-dlg-opt{display:flex;justify-content:space-between;gap:.8rem;align-items:baseline;text-align:left;background:#fff;border:1px solid #e7e0d4;border-radius:5px;padding:.3rem .55rem;cursor:pointer;font-family:inherit;font-size:.84rem;color:#4a3f35}' +
+  '.pr-dlg-opt:hover{background:#f0f5ee;border-color:#b9d1bb}.pr-dlg-opt em{font-style:normal;font-size:.68rem;color:#8a7f72;white-space:nowrap}' +
+  '.pr-dlg-recs{border:1px solid #e7e0d4;border-radius:6px;background:#fff;max-height:9rem;overflow:auto}' +
+  '.pr-dlg-recs div{display:flex;justify-content:space-between;gap:.8rem;padding:.25rem .55rem;border-bottom:1px dotted #eee7dc;font-size:.8rem}.pr-dlg-recs span{color:#6b6054}' +
   '.pr-scan-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:1.2rem;align-items:start}' +
   '.pr-scan-row{display:flex;gap:.35rem;align-items:center;flex-wrap:wrap}' +
   '.pr-scan-go{display:flex;flex-direction:column;gap:.4rem;justify-content:flex-start}' +
