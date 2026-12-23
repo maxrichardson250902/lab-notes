@@ -286,7 +286,7 @@ def _protein_stats(protein):
         "composition": {c: {"count": counts[c], "percent": round(100.0 * counts[c] / length, 1)}
                         for c in sorted(counts)},
         "aromaticity_percent": round(100.0 * (counts.get("F", 0) + counts.get("H", 0)
-                                             + counts.get("W", 0) + counts.get("Y", 0)) / length, 1),
+                                              + counts.get("W", 0) + counts.get("Y", 0)) / length, 1),
         "extinction_coefficient": 5500 * counts.get("W", 0) + 1490 * counts.get("Y", 0) + 125 * counts.get("C", 0),
         "charged_positive": counts.get("K", 0) + counts.get("R", 0) + counts.get("H", 0),
         "charged_negative": counts.get("D", 0) + counts.get("E", 0),
@@ -689,7 +689,7 @@ def calculate(body: CalculateRequest):
         conn.execute(
             "INSERT INTO protein_calculations (input_kind, input_length, protein_length, mw_da, kda, pi, created) "
             "VALUES (?,?,?,?,?,?,?)",
-            (kind, len(raw), stats.get("length", 0), stats.get("mw_da"), stats.get("kda"), stats.get("pi"), now))
+            (kind, len(raw), stats.get("length", 0), stats.get("kda"), stats.get("pi"), now))
         conn.commit()
     return {"input_kind": kind, "input_length": len(raw), "protein": protein_seq,
             "translation": translation, "stats": stats}
@@ -705,7 +705,8 @@ def calculation_history():
 @router.delete("/protein/calculations/{calc_id}")
 def delete_calculation(calc_id: int):
     with get_db() as conn:
-        conn.execute("DELETE FROM protein_calculations WHERE id=?", (calc_id,))
+        if not conn.execute("DELETE FROM protein_calculations WHERE id=?", (calc_id,)).rowcount:
+            raise HTTPException(404, "Calculation not found")
         conn.commit()
     return {"ok": True}
 
@@ -798,11 +799,11 @@ def delete_structure(structure_id: int):
 #
 # Chosen over fetching by UniProt cross-reference because a protein row here
 # links to a DNA component, not an accession — there is often no accession to
-# look up. Sequence search works from what we actually have.
+# look up. Sequence search works from what it actually has.
 #
 # Identity matters: a 28%-identity hit is a fold relative, not "the structure
-# of this protein". The percentage is returned so the UI can show it rather
-# than presenting hits as if they were all equivalent.
+# of this protein". The percentage is returned so the UI can show it
+# rather than presenting hits as if they were all equivalent.
 
 RCSB_SEARCH = "https://search.rcsb.org/rcsbsearch/v2/query"
 RCSB_ENTRY = "https://data.rcsb.org/rest/v1/core/entry/"
@@ -1160,6 +1161,32 @@ def cds_scan(body: CdsScanRequest):
                                  ignore_tags=bool(body.ignore_tags))
         if body.only_with_matches and not matches:
             continue
+        # Segments: every unclaimed stretch, with its own nucleotides and
+        # forward genomic span, so a POI that is not the longest piece
+        # (e.g. the stretch after a TEV site) can be mapped and added on
+        # its own. poi_* is the core (longest) segment, or the whole CDS
+        # when nothing was recognised.
+        full_nt = g.get("nt") or ""
+        seg_items = []
+        for seg in (arch.get("segments") or []):
+            gs, ge = _cds.genomic_span_for_aa(
+                g.get("start"), g.get("end"), g.get("strand", 1),
+                seg["start"], seg["end"], wraps=bool(g.get("wraps")))
+            seg_items.append({
+                "aa_start": seg["start"], "aa_end": seg["end"],
+                "length": seg["length"], "protein": seg.get("protein") or "",
+                "is_core": bool(seg.get("is_core")),
+                "downstream_of_protease": bool(seg.get("downstream_of_protease")),
+                "preceded_by": seg.get("preceded_by") or "",
+                "nt": _cds.nt_for_aa(full_nt, seg["start"], seg["end"]),
+                "genomic_start": gs, "genomic_end": ge,
+            })
+        core_seg = next((s for s in seg_items if s["is_core"]), None)
+        if core_seg:
+            poi_nt, poi_start, poi_end = (core_seg["nt"], core_seg["genomic_start"],
+                                          core_seg["genomic_end"])
+        else:
+            poi_nt, poi_start, poi_end = full_nt, g.get("start"), g.get("end")
         first = g["occurrences"][0] if g["occurrences"] else {}
         items.append({
             "key": g["key"],
@@ -1187,6 +1214,10 @@ def cds_scan(body: CdsScanRequest):
             "core_len": len(arch.get("core") or ""),
             "core_start": arch.get("core_start"),
             "core_end": arch.get("core_end"),
+            "segments": seg_items,
+            "poi_nt": poi_nt,
+            "poi_start": poi_start,
+            "poi_end": poi_end,
             "suggested_name": suggested,
             # What the annotation TEXT names, independent of sequence
             # matching — an annotation can say "MBP (MalE native)" long
@@ -1325,9 +1356,9 @@ def get_thumbnail(protein_id: int):
 
 @router.delete("/protein/proteins/{protein_id}/thumbnail")
 def delete_thumbnail(protein_id: int):
-    path = _thumb_path(protein_id)
-    if os.path.isfile(path):
-        os.remove(path)
+    if not os.path.isfile(_thumb_path(protein_id)):
+        raise HTTPException(404, "No thumbnail")
+    os.remove(_thumb_path(protein_id))
     return {"ok": True}
 
 
@@ -1443,6 +1474,65 @@ def delete_module(module_id: int):
     return {"ok": True}
 
 
+class AsModuleBody(BaseModel):
+    name: Optional[str] = None
+    category: Optional[str] = None
+    min_identity: Optional[float] = 90.0
+    notes: Optional[str] = ""
+
+
+@router.post("/protein/proteins/{protein_id}/as-module")
+def protein_as_module(protein_id: int, body: AsModuleBody):
+    """Copy a saved protein's translated sequence into the fusion modules.
+
+    This is how a carrier like MBP gets into the library: create it from a
+    CDS scan (POI only), open it, and add it here — the next scan then
+    recognises it by sequence instead of only by annotation text. The
+    sequence is re-translated from the linked DNA when the cached stats
+    are missing, so it cannot be stale from a previous edit.
+    """
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        row = conn.execute("SELECT * FROM proteins WHERE id=?", (protein_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Protein not found")
+        row = dict(row)
+        if not row.get("protein_seq"):
+            row = _refresh_row_stats(conn, row)
+            conn.commit()
+        seq = "".join(c for c in (row.get("protein_seq") or "").upper() if c.isalpha())
+        if len(seq) < 3:
+            raise HTTPException(400, "No translated sequence for this protein — link a DNA component and recompute first")
+        bad = sorted(set(c for c in seq if c not in RESIDUE_MASS))
+        if bad:
+            raise HTTPException(400, "Not a protein sequence — unexpected: " + ", ".join(bad))
+        cat = (body.category or "").lower()
+        if not cat:
+            cat = "carrier" if len(seq) >= 25 else "tag"
+        if cat not in _mods.CATEGORIES:
+            raise HTTPException(400, "category must be one of " + ", ".join(_mods.CATEGORIES))
+        name = (body.name or row.get("name") or "").strip()[:80]
+        if not name:
+            raise HTTPException(400, "A name is required")
+        if conn.execute("SELECT 1 FROM protein_modules WHERE lower(name)=lower(?)",
+                        (name,)).fetchone():
+            raise HTTPException(409, "A fusion module named %s already exists" % name)
+        mode = "exact" if len(seq) < 25 else "identity"
+        now = datetime.utcnow().isoformat()
+        _modules_ready(conn)
+        cur = conn.execute(
+            "INSERT INTO protein_modules (name, category, sequence, match_mode, "
+            "min_identity, foldable, builtin, aliases, notes, created) "
+            "VALUES (?,?,?,?,?,?,0,'',?,?)",
+            (name, cat, seq, mode,
+             max(50.0, min(100.0, float(body.min_identity if body.min_identity is not None else 90.0))),
+             int(len(seq) >= 40),
+             (body.notes or ("Added from protein #%d" % protein_id))[:400], now))
+        conn.commit()
+        return dict(conn.execute("SELECT * FROM protein_modules WHERE id=?",
+                                 (cur.lastrowid,)).fetchone())
+
+
 class DecomposeBody(BaseModel):
     sequence: str
 
@@ -1462,12 +1552,11 @@ def decompose_protein(body: DecomposeBody):
     return d
 
 
-# ── LLM annotation assistant ────────────────────────────────────────────────
+# ── LLM annotation assistant ──────────────────────────────────────────────────
 # Reads a scan's results and proposes tidier names, a short "use" line, and
 # links between things. Everything it returns is a SUGGESTION — nothing is
-# written until the user accepts it. The model runs on the same 3090 as
-# Boltz, so it cannot be called while a fold is running; that contention is
-# handled by the Boltz runner waiting, not here.
+# written until it is accepted. The model runs on the same 3090 as Boltz, so
+# this will wait if a fold is mid-run.
 
 class LlmAnnotateBody(BaseModel):
     items: list                      # trimmed scan items
@@ -1530,7 +1619,7 @@ def llm_annotate(body: LlmAnnotateBody):
                 for m in it["matches"][:4]))
         lines.append(" | ".join(str(b) for b in bits))
 
-    prompt = "Coding sequences:\n" + "\n".join(lines)
+    prompt = "\n".join(lines)
     if (body.instruction or "").strip():
         prompt += "\n\nExtra instruction from the user: " + body.instruction.strip()[:400]
 
@@ -1541,7 +1630,7 @@ def llm_annotate(body: LlmAnnotateBody):
 
     text = (raw or "").strip()
     # Models wrap JSON in fences often enough that stripping them is worth
-    # the three lines; a hard failure here would waste a GPU round trip.
+    # the three lines; it is not worth a failed request.
     if text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
@@ -1608,7 +1697,7 @@ def apply_annotation(body: ApplyAnnotationBody):
     return {"ok": True, "column": col}
 
 
-# ── Annotation editing with history ─────────────────────────────────────────
+# ── Annotation editing with history ──────────────────────────────────────────
 # Every write snapshots the whole .gb file first, so any change can be
 # reverted exactly. Only the FEATURES table is rewritten — sequence and
 # header are left alone.
@@ -1656,7 +1745,6 @@ def gb_annotate(kind: str, dna_id: int, body: GbEditBody):
             n = _gbh.apply_edits(path, body.edits or {}, body.additions or [],
                                  body.deletions or [])
         except ValueError as e:
-            conn.rollback()
             raise HTTPException(400, str(e))
         except Exception as e:
             # The snapshot is already stored, so the file can be restored
@@ -1675,7 +1763,6 @@ def gb_revision(revision_id: int):
         row = conn.execute("SELECT * FROM gb_revisions WHERE id=?", (revision_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Revision not found")
-    row = dict(row)
     return PlainTextResponse(row["content"], media_type="chemical/seq-na-genbank",
                              headers={"Content-Disposition":
                                       'attachment; filename="%s_%s_rev%d.gb"'
@@ -1685,18 +1772,16 @@ def gb_revision(revision_id: int):
 @router.post("/protein/gb/history/{revision_id}/revert")
 def gb_revert(revision_id: int):
     with get_db() as conn:
-        try:
-            row = _gbh.revert(conn, revision_id)
-        except ValueError as e:
-            raise HTTPException(404, str(e))
-        conn.commit()
-    return {"ok": True, "kind": row["kind"], "dna_id": row["dna_id"],
-            "restored_from": revision_id,
-            "note": "The version replaced by this revert was snapshotted first."}
+        row = _gbh.revert(conn, kind, dna_id, revision_id)
+    return {"ok": True, "kind": row["kind"], "id": row["id"], "reverted_from": revision_id}
 
 
 @router.delete("/protein/gb/history/{revision_id}")
 def gb_delete_revision(revision_id: int):
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM gb_revisions WHERE id=?", (revision_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Revision not found")
     with get_db() as conn:
         conn.execute("DELETE FROM gb_revisions WHERE id=?", (revision_id,))
         conn.commit()
@@ -1729,7 +1814,7 @@ def annotate_cds(body: AnnotateCdsBody):
     for f in existing:
         if f["type"] == (body.type or "CDS") and f["start"] == body.start and f["end"] == body.end:
             raise HTTPException(409, "A %s feature already covers %d-%d (%s)"
-                                     % (f["type"], f["start"], f["end"], f["name"] or "unnamed"))
+                                   % (f["type"], body.start, body.end, f["name"] or "unnamed"))
     with get_db() as conn:
         rev = _gbh.snapshot(conn, body.kind, body.dna_id, path, "cds-scan",
                             "Before annotating %s at %d-%d" % (body.name, body.start, body.end))
