@@ -92,12 +92,23 @@ def annotated_cds(path):
                 name = str(vals[0])
                 break
         strand = -1 if getattr(feat.location, "strand", 1) == -1 else 1
+        start, end, wraps = int(feat.location.start) + 1, int(feat.location.end), False
+        # A join across the origin (…N and 1…) has min start 1 and max end N,
+        # which describes the whole plasmid, not the CDS. Report it the way the
+        # ORF scan does: start in the upper piece, end in the lower, start > end.
+        parts = list(getattr(feat.location, "parts", []) or [])
+        if len(parts) == 2:
+            hi_part = next((q for q in parts if int(q.end) == len(rec.seq)), None)
+            lo_part = next((q for q in parts if int(q.start) == 0), None)
+            if hi_part is not None and lo_part is not None and hi_part is not lo_part:
+                start, end, wraps = int(hi_part.start) + 1, int(lo_part.end), True
         out.append({
             "name": name or "unnamed CDS",
             "nt": nt,
             "strand": strand,
-            "start": int(feat.location.start) + 1,   # 1-based inclusive
-            "end": int(feat.location.end),
+            "start": start,   # 1-based inclusive; > end when the CDS wraps the origin
+            "end": end,
+            "wraps": wraps,
         })
     return out
 
@@ -265,8 +276,7 @@ def collect_cds(record, min_aa=50, include_unannotated=True, max_orfs=200,
                 "aa_len": len(prot),
                 "sources": ["orf_scan"],
                 "wraps": wraps,
-                "issues": (["Spans the origin of the circular sequence, so it covers two "
-                            "separate spans on the top strand."] if wraps else []),
+                "issues": [],
             })
 
     # Open reading frames that run off the end of a linear record.
@@ -668,3 +678,36 @@ def genomic_span_for_aa(cds_start, cds_end, strand, aa_start, aa_end, wraps=Fals
     if span[0] < cds_start or span[1] > cds_end or span[0] > span[1]:
         return None, None
     return span
+
+
+def genomic_span_circular(cds_start, cds_end, strand, aa_start, aa_end, seq_len):
+    """Forward 1-based inclusive span for residues aa_start..aa_end of a CDS,
+    on a CIRCULAR sequence of length seq_len.
+
+    A CDS that crosses position 1 is described by cds_start > cds_end
+    (e.g. 2851..17 on a 3000 bp plasmid). The result may also wrap, in
+    which case start > end. Works unchanged for ordinary linear spans, so
+    it can replace genomic_span_for_aa everywhere.
+
+    Reading order is what matters: a plus-strand CDS reads upward from
+    cds_start; a minus-strand one reads DOWNWARD from cds_end. Position of
+    nucleotide k (0-based, in reading order) is therefore
+        plus : ((cds_start - 1 + k) mod L) + 1
+        minus: ((cds_end   - 1 - k) mod L) + 1
+    """
+    try:
+        cds_start, cds_end = int(cds_start), int(cds_end)
+        aa_start, aa_end, L = int(aa_start), int(aa_end), int(seq_len)
+    except (TypeError, ValueError):
+        return None, None
+    if not L or aa_start < 1 or aa_end < aa_start:
+        return None, None
+    total = (cds_end - cds_start + 1) if cds_end >= cds_start else (L - cds_start + 1 + cds_end)
+    lo, hi = (aa_start - 1) * 3, aa_end * 3 - 1
+    if hi >= total:
+        return None, None
+    if int(strand or 1) == -1:
+        pos = lambda k: ((cds_end - 1 - k) % L) + 1
+        return pos(hi), pos(lo)
+    pos = lambda k: ((cds_start - 1 + k) % L) + 1
+    return pos(lo), pos(hi)

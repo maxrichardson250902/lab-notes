@@ -1779,3 +1779,66 @@ DNA file buttons call `navigateWith('cloning', {type, id})` (kitpart ->
 protein sequence, so it is not a variant of the WT here; linking by
 similarity needs a decision on which sequence is the WT.
 <!-- END (wt-variants) -->
+
+<!-- BEGIN (auto-add) -->
+## Auto-add on scan
+
+`POST /protein/cds-scan` takes `auto_add` (UI default ON, checkbox
+"Add repeated proteins automatically" in the scan bar). After the items are
+built, for each card's core POI piece:
+- **already in the library, records not all linked** -> link them (any
+  number of records);
+- **not in the library and carried by 2+ records** -> create the protein
+  (name = `suggest_poi_name`) and link every record.
+Calls `adopt_poi(annotate=False)`, so it is **database only and never writes
+a .gb**. Capped at 40 new proteins per scan (`auto.deferred` says how many
+are left; scanning again continues). Idempotent. Carriers and origin-
+spanning CDSs are skipped. Result is returned as `auto {added, linked,
+skipped, deferred}` and shown as a banner on the results.
+
+Piece `library` status now has `all_annotated` (from `protein_links.annotated`).
+A linked-but-unannotated piece shows **Annotate maps** (an idempotent
+re-run of adopt with annotate on); the bulk button is "Link and annotate N
+records for proteins you already have".
+
+`suggest_poi_name` falls back to the words EVERY note shares when there is
+no common opening ("SmaO with His tag" / "bare SmaO" -> "SmaO").
+
+A protein found in ONE record is not auto-added (it is not "repeated");
+add it with Add to library.
+<!-- END (auto-add) -->
+
+<!-- BEGIN (origin-and-autolink) -->
+## Origin-spanning CDSs, and auto-link (supersedes "Auto-add on scan")
+
+**Auto-link, not auto-add.** `cds-scan` takes `auto_link` (UI default ON,
+"Link records of proteins already in the library"). A record carrying a
+protein ALREADY in the library is linked to it unless it already is. It
+never creates a protein, never writes a .gb, and cannot duplicate (links
+are upserted). The earlier "add proteins repeated in 2+ records" behaviour
+was a misreading and is removed. Exact sequence matches only.
+
+**Origin-spanning CDSs now work everywhere.** Convention: a wrapped CDS or
+feature has `start > end` (e.g. 2951..60 on a 3000 bp map).
+- `cds_scan.genomic_span_circular(cds_start, cds_end, strand, aa0, aa1, L)`
+  replaces `genomic_span_for_aa` in `_locate_piece`. Reading order decides
+  position: plus reads up from cds_start, minus reads DOWN from cds_end.
+  Agrees with the old helper on every linear case.
+- `_locate_piece` joins `seq[start-1:] + seq[:end]` when end < start.
+- `_translation_for_row` translates a stored span with coding_start >
+  coding_end the same way, so a protein created from a wrapped record
+  recomputes correctly.
+- `gb_history.apply_edits` writes a wrapped addition as a `CompoundLocation`
+  in READING order (plus: [upper piece, lower piece]; minus: [lower, upper]);
+  `read_features` and `annotated_cds` report a 2-part join across the origin
+  as start > end instead of 1..N.
+- Verified by extracting the written features back out of the .gb and
+  translating them, on both strands and with the origin inside the POI,
+  between POI and tag, and inside a minus-strand POI.
+- A CDS whose existing .gb annotation starts at the same codon and ends at
+  most a stop codon later counts as already annotated; no second
+  overlapping CDS is added.
+- Still linear-only: Save whole construct (`/from-cds`) and Annotate whole
+  CDS, both under "More"; and the manual edit form, whose validator rejects
+  coding_start > coding_end.
+<!-- END (origin-and-autolink) -->

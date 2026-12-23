@@ -66,13 +66,21 @@ def read_features(path):
             if q.get(key):
                 name = str(q[key][0])
                 break
+        start, end = int(f.location.start) + 1, int(f.location.end)
+        parts = list(getattr(f.location, "parts", []) or [])
+        if len(parts) == 2:
+            hi_part = next((q for q in parts if int(q.end) == len(rec.seq)), None)
+            lo_part = next((q for q in parts if int(q.start) == 0), None)
+            if hi_part is not None and lo_part is not None and hi_part is not lo_part:
+                # Across the origin: min/max would say 1..N, so say 2951..60.
+                start, end = int(hi_part.start) + 1, int(lo_part.end)
         out.append({
             "index": i,
             "type": f.type,
             "name": name,
             "colour": colour,
-            "start": int(f.location.start) + 1,      # 1-based inclusive
-            "end": int(f.location.end),
+            "start": start,      # 1-based inclusive; > end when the feature wraps
+            "end": end,
             "strand": -1 if getattr(f.location, "strand", 1) == -1 else 1,
             "note": str(q.get("note", [""])[0]) if q.get("note") else "",
         })
@@ -115,7 +123,7 @@ def apply_edits(path, edits, additions=None, deletions=None):
     edit. Returns the new feature count.
     """
     from Bio import SeqIO
-    from Bio.SeqFeature import SeqFeature, FeatureLocation
+    from Bio.SeqFeature import SeqFeature, FeatureLocation, CompoundLocation
 
     records = list(SeqIO.parse(path, "genbank"))
     if not records:
@@ -158,11 +166,20 @@ def apply_edits(path, edits, additions=None, deletions=None):
 
     for add in (additions or []):
         start, end = int(add.get("start", 1)), int(add.get("end", 1))
-        if start < 1 or end > seq_len or end <= start:
+        wrap = end < start       # crosses position 1 of a circular sequence
+        if start < 1 or start > seq_len or end < 1 or end > seq_len or end == start:
             raise ValueError("New feature %d-%d is outside 1-%d" % (start, end, seq_len))
         strand = -1 if int(add.get("strand", 1)) == -1 else 1
-        feat = SeqFeature(FeatureLocation(start - 1, end, strand=strand),
-                          type=str(add.get("type") or "CDS")[:40], qualifiers={})
+        if wrap:
+            # Pieces in READING order: a plus-strand feature reads up to the
+            # end of the sequence then continues from 1; a minus-strand one
+            # reads down to 1 then continues from the top.
+            hi = FeatureLocation(start - 1, seq_len, strand=strand)
+            lo = FeatureLocation(0, end, strand=strand)
+            loc = CompoundLocation([hi, lo] if strand == 1 else [lo, hi])
+        else:
+            loc = FeatureLocation(start - 1, end, strand=strand)
+        feat = SeqFeature(loc, type=str(add.get("type") or "CDS")[:40], qualifiers={})
         _set(feat, add)
         kept.append(feat)
 

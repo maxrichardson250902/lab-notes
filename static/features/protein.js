@@ -55,7 +55,7 @@ var _prCds = { running: false, result: null, error: null, seqFor: null,
                        only_with_matches: false, hide_common: true,
                        common_threshold: 4, hide_standard_parts: false,
                        suppress_overlapping: true, min_identity: 70,
-                       ignore_tags: true, group_by_core: true } };
+                       ignore_tags: true, group_by_core: true, auto_link: true } };
 var _prPdbHits = null, _prPdbTotal = null, _prBoltzCds = null;
 var _prModules = { items: null, open: false };
 var _prLlm = { busy: false, byKey: {}, note: '' };
@@ -1100,6 +1100,7 @@ function _prCdsViewHTML() {
     h += '<button class="pr-tog' + (o.sources.indexOf(k[0]) >= 0 ? ' on' : '') + '" data-act="scan-src" data-val="' + k[0] + '">' + k[1] + '</button>';
   });
   h += '<label class="pr-mini">Min length (aa)<input id="pr-scan-minaa" class="pr-input pr-num" type="number" min="10" max="5000" value="' + o.min_aa + '"></label>';
+  h += '<label class="pr-check pr-auto" title="A record that carries a protein already in your library is linked to it, unless it already is. Nothing new is created and your maps are not touched."><input type="checkbox" id="pr-scan-auto"' + (o.auto_link ? ' checked' : '') + '> Link records of proteins already in the library</label>';
   h += '<span class="pr-spacer"></span>';
   h += '<button class="pr-btn" data-act="modules">' + (_prModules.open ? 'Hide' : '\u2699') + ' Tags &amp; fusion parts</button>';
   if (hasResult) {
@@ -1316,6 +1317,13 @@ function _prCdsResultsHTML(res) {
     h += '<span class="pr-rel ' + m.cls + '">' + res.relation_counts[r] + ' ' + m.label.toLowerCase() + '</span>';
   });
   h += '</div>';
+  var au = res.auto || {};
+  if ((au.linked || []).length || (au.skipped || []).length) {
+    h += '<div class="pr-known pr-autorep">';
+    if ((au.linked || []).length) h += '<div><strong>Linked to proteins already in the library:</strong> ' + au.linked.map(function(x) { return esc(x.name) + ' (' + x.records + ' record' + (x.records === 1 ? '' : 's') + ')'; }).join(', ') + '</div>';
+    (au.skipped || []).forEach(function(x) { h += '<div class="muted">Could not link ' + esc(x.name) + ': ' + esc(x.reason) + '</div>'; });
+    h += '</div>';
+  }
   if (!res.items.length) return h + '<div class="pr-empty">Nothing matched those settings. Try lowering the minimum length.</div>';
   h += '<div class="pr-cds-list">' + res.items.map(_prCdsItemHTML).join('') + '</div>';
   return h;
@@ -1339,7 +1347,7 @@ function _prCdsItemHTML(it) {
   h += '</div><div class="pr-cds-nums">';
   h += '<span class="pr-chip">' + it.aa_len + ' aa</span>';
   if (it.kda) h += '<span class="pr-chip">' + Number(it.kda).toFixed(1) + ' kDa</span>';
-  if (it.wraps) h += '<span class="pr-chip warn" title="Crosses position 1 of a circular map">spans origin</span>';
+  if (it.wraps) h += '<span class="pr-chip" title="This CDS crosses position 1 of the circular map. It is handled as one coding sequence.">crosses origin</span>';
   h += '</div></div>';
 
   // How it is built.
@@ -1411,14 +1419,15 @@ function _prCdsItemHTML(it) {
         h += '<span class="pr-known-inline"><i style="background:' + (lib.colour || '#8a7f72') + '"></i>' + esc(lib.name) + '</span>';
         if (!lib.all_linked) {
           h += '<button class="pr-btn primaryish" data-act="cds-adopt" data-key="' + esc(it.key) + '" data-aa="' + sp.aa_start + '">Link ' + occ.length + ' record' + (occ.length === 1 ? '' : 's') + '</button>';
+        } else if (!lib.all_annotated) {
+          h += '<span class="pr-chip ok">\u2713 linked</span>' +
+               '<button class="pr-btn primaryish" data-act="cds-adopt" data-key="' + esc(it.key) + '" data-aa="' + sp.aa_start + '" title="Write the POI, tags and scar onto these records\u2019 maps">Annotate maps</button>';
         } else {
-          h += '<span class="pr-chip ok">\u2713 linked</span>';
+          h += '<span class="pr-chip ok">\u2713 linked + annotated</span>';
         }
         h += '<button class="pr-btn" data-act="open-protein" data-id="' + lib.id + '">Open</button>';
-      } else if (!it.wraps) {
-        h += '<button class="pr-btn primaryish" data-act="cds-adopt" data-key="' + esc(it.key) + '" data-aa="' + sp.aa_start + '">Add to library</button>';
       } else {
-        h += '<button class="pr-btn" disabled title="Spans the origin, so it has no single linear span">Add to library</button>';
+        h += '<button class="pr-btn primaryish" data-act="cds-adopt" data-key="' + esc(it.key) + '" data-aa="' + sp.aa_start + '">Add to library</button>';
       }
       h += '<button class="pr-btn" data-act="cds-fold-seg" data-key="' + esc(it.key) + '" data-aa="' + sp.aa_start + '">Fold</button>';
       h += '<button class="pr-btn" data-act="cds-seg-show" data-key="' + esc(it.key) + '" data-aa="' + sp.aa_start + '">Map</button>';
@@ -1588,6 +1597,13 @@ async function _prRunCdsScan() {
     _prCds.error = 'Scan failed: ' + (e.message || e);
   }
   _prCds.running = false;
+  var au = _prCds.result && _prCds.result.auto;
+  if (au && (au.linked || []).length) {
+    var nrec = 0; au.linked.forEach(function(x) { nrec += x.records || 0; });
+    toast('Linked ' + nrec + ' record' + (nrec === 1 ? '' : 's') + ' to ' + au.linked.length + ' protein' + (au.linked.length === 1 ? '' : 's') + ' already in the library');
+    _pr.loaded = false;
+    await _prLoadAll();
+  }
   await renderProtein(document.getElementById('content'));
 }
 
@@ -1659,9 +1675,8 @@ function _prAddDialog(o) {
 function _prLinkableKnown() {
   var out = [];
   ((_prCds.result && _prCds.result.items) || []).forEach(function(it) {
-    if (it.wraps) return;
     (it.segments || []).forEach(function(sg) {
-      if (sg.library && !sg.library.all_linked) out.push({ it: it, seg: sg });
+      if (sg.library && (!sg.library.all_linked || !sg.library.all_annotated)) out.push({ it: it, seg: sg });
     });
   });
   return out;
@@ -1683,7 +1698,7 @@ async function _prLinkAllKnown() {
         occurrences: (x.it.occurrences || []).map(function(o) { return { kind: o.kind, id: o.id, start: o.start, end: o.end, strand: o.strand }; })
       });
       linked += (r.linked || []).length; features += r.features_added || 0; skipped += (r.skipped || []).length;
-      x.seg.library.all_linked = true;
+      x.seg.library.all_linked = true; x.seg.library.all_annotated = true;
     } catch (e) { failed++; }
   }
   toast('Linked ' + linked + ' record' + (linked === 1 ? '' : 's') + ' \u00b7 ' + features + ' features written' +
@@ -1724,7 +1739,7 @@ async function _prAdopt(key, aaStart) {
       poi_sequence: seg.protein, occurrences: occs, name: name,
       project: choice.project || '', protein_id: seg.library ? seg.library.id : null, annotate: true
     });
-    seg.library = { id: r.protein_id, name: r.name, colour: (seg.library && seg.library.colour) || '', all_linked: true };
+    seg.library = { id: r.protein_id, name: r.name, colour: (seg.library && seg.library.colour) || '', all_linked: true, all_annotated: true };
     var msg = (r.created ? 'Added ' : 'Linked ') + r.name + ' \u00b7 ' + r.linked.length + ' record' + (r.linked.length === 1 ? '' : 's') +
               ' \u00b7 ' + r.features_added + ' feature' + (r.features_added === 1 ? '' : 's') + ' written';
     if ((r.skipped || []).length) msg += ' \u00b7 ' + r.skipped.length + ' skipped (' + r.skipped[0].reason + ')';
@@ -2518,6 +2533,7 @@ function _prStyles() {
   '.pr-var-n{font-weight:600;color:#4a3f35;min-width:7rem}' +
   '.pr-vartable td{vertical-align:middle}.pr-wt td{background:#f6faf5;border-bottom:2px solid #cfe0cd}' +
   '.pr-var-ind{color:#b3a695;margin-right:.2rem}' +
+  '.pr-auto{margin:0;padding:.25rem .6rem;border:1px solid #cfe0cd;background:#f3f8f2;border-radius:14px;color:#3f6b45}.pr-autorep div{padding:.1rem 0}' +
   '.pr-linkbtn{background:none;border:none;padding:0;color:#2f6f9f;cursor:pointer;font-family:inherit;font-size:inherit;text-decoration:underline}.pr-linkbtn:hover{color:#1d4d70}' +
   '.pr-modal-bg{position:fixed;inset:0;background:rgba(40,34,28,.45);z-index:9000;display:flex;align-items:center;justify-content:center}' +
   '.pr-modal{background:#fffdf9;border:1px solid #d5cec0;border-radius:10px;box-shadow:0 18px 60px rgba(0,0,0,.35);width:min(560px,94vw);max-height:90vh;overflow:auto;padding:1rem 1.1rem}' +
