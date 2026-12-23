@@ -278,6 +278,7 @@ function _prCardHTML(p) {
     h += '<span class="pr-chip">net ' + (net > 0 ? '+' : '') + net + '</span>';
   }
   h += '<span class="pr-chip' + (structs.length ? ' ok' : '') + '">' + structs.length + ' struct</span>';
+  if (p.variant_count) h += '<span class="pr-chip" title="DNA records carrying a variant of this protein">' + p.variant_count + ' variant' + (p.variant_count === 1 ? '' : 's') + '</span>';
   h += '</div>';
   h += '</div>';
   return h;
@@ -1736,37 +1737,86 @@ async function _prAdopt(key, aaStart) {
 }
 
 // ── DNA records for one protein (the protein page) ───────────────────────
-var _prVar = { cands: null, busy: false };
+var _prVar = { cands: null, busy: false, timer: null };
 
+// The protein is the WT. Underneath it, one row per DNA record carrying a
+// variant of it (His fusion, Strep fusion, MBP fusion ...), each with the
+// record that holds it and whether it has been folded.
 function _prVariantsSectionHTML(p) {
-  return '<div class="pr-sect"><div class="pr-sect-h">DNA records<span class="pr-spacer"></span>' +
+  return '<div class="pr-sect"><div class="pr-sect-h">WT and variants<span class="pr-spacer"></span>' +
+         '<label class="pr-check" style="margin:0" title="Off = single-sequence fold (fast, no internet)"><input type="checkbox" id="pr-var-msa"> use MSA</label>' +
          '<button class="pr-btn" data-act="var-find" data-id="' + p.id + '">Find more records</button></div>' +
          '<div id="pr-variants"><div class="muted pr-hint">Loading\u2026</div></div></div>';
+}
+
+function _prFoldCell(f, id, linkId, ok) {
+  var lk = linkId === null || linkId === undefined ? '' : linkId;
+  if (!ok) return '<span class="muted pr-hint">no sequence</span>';
+  if (f.state === 'done')
+    return '<button class="pr-btn primaryish" data-act="var-open" data-id="' + id + '" data-job="' + f.job_id + '" data-sid="' + (f.structure_id || '') + '">Yes \u2014 Open</button>';
+  if (f.state === 'busy') return '<span class="pr-chip run">Folding\u2026</span>';
+  return '<button class="pr-btn" data-act="var-fold" data-id="' + id + '" data-link="' + lk + '">No \u2014 Fold</button>';
+}
+
+function _prDnaCell(d) {
+  if (!d) return '<span class="muted pr-hint">no plain record yet</span>';
+  return '<button class="pr-linkbtn" data-act="var-dna" data-kind="' + esc(d.kind) + '" data-dnaid="' + d.id + '" title="Open this record in Cloning">' +
+         esc(d.name || (d.kind + ' #' + d.id)) + '</button><span class="muted pr-hint"> ' + esc(d.kind) + ' #' + d.id + '</span>';
 }
 
 async function _prLoadVariants(id) {
   var box = document.getElementById('pr-variants');
   if (!box) return;
+  if (_prVar.timer) { clearTimeout(_prVar.timer); _prVar.timer = null; }
   try {
     var d = await api('GET', '/api/protein/proteins/' + id + '/variants');
-    var items = d.items || [];
-    var h = '';
-    if (!items.length) h += '<div class="muted pr-hint">No DNA records linked yet.</div>';
-    else {
-      h += '<table class="dna-table pr-log"><thead><tr><th>Record</th><th>Built as</th><th>Region</th><th>Map</th><th></th></tr></thead><tbody>';
-      items.forEach(function(v) {
-        h += '<tr><td class="dna-cell-name">' + esc(v.name || (v.kind + ' #' + v.id)) + '<div class="muted pr-hint">' + esc(v.kind) + ' #' + v.id + '</div></td>' +
-             '<td>' + esc((v.architecture || '').replace(/ - /g, ' \u2013 ') || '\u2014') + '</td>' +
-             '<td class="muted">' + (v.start || '') + '\u2013' + (v.end || '') + (v.strand === -1 ? ' (\u2212)' : '') + '</td>' +
-             '<td>' + (v.annotated ? '<span class="pr-chip ok">annotated</span>' : '<span class="pr-chip">\u2014</span>') + '</td>' +
-             '<td>' + (v.link_id ? '<button class="pr-btn" data-act="var-unlink" data-id="' + id + '" data-link="' + v.link_id + '">Unlink</button>'
-                                 : '<span class="muted pr-hint">original record</span>') + '</td></tr>';
-      });
-      h += '</tbody></table>';
-    }
-    h += '<div id="pr-var-cands">' + _prCandidatesHTML(id) + '</div>';
+    var wt = d.wt, items = d.items || [], anyBusy = wt.fold.state === 'busy';
+    var h = '<table class="dna-table pr-log pr-vartable"><thead><tr><th>Variant</th><th>Built as</th><th>DNA file</th><th>Folded</th><th></th></tr></thead><tbody>';
+    h += '<tr class="pr-wt"><td><strong>WT</strong> <span class="pr-chip ok">base</span><div class="muted pr-hint">' + esc(wt.name || '') + ' \u00b7 ' + wt.length + ' aa</div></td>' +
+         '<td>' + wt.length + ' aa, no tags</td><td>' + _prDnaCell(wt.dna) + '</td><td>' + _prFoldCell(wt.fold, id, null, wt.length > 0) + '</td><td></td></tr>';
+    items.forEach(function(v) {
+      if (v.fold.state === 'busy') anyBusy = true;
+      h += '<tr><td><span class="pr-var-ind">\u21b3</span> ' + esc(v.label) +
+           '<div class="muted pr-hint">' + (v.length ? v.length + ' aa' : '') + '</div></td>' +
+           '<td>' + esc((v.architecture || '').replace(/ - /g, ' \u2013 ') || '\u2014') + '</td>' +
+           '<td>' + _prDnaCell({ kind: v.kind, id: v.id, name: v.name }) + (v.annotated ? ' <span class="pr-chip ok" title="Tags and scar are annotated on this map">annotated</span>' : '') + '</td>' +
+           '<td>' + _prFoldCell(v.fold, id, v.link_id, v.has_sequence) + '</td>' +
+           '<td><button class="pr-btn" data-act="var-unlink" data-id="' + id + '" data-link="' + v.link_id + '">Unlink</button></td></tr>';
+    });
+    if (!items.length) h += '<tr><td colspan="5" class="muted pr-hint">No variants yet. Scan for this protein, or use Find more records.</td></tr>';
+    h += '</tbody></table><div id="pr-var-cands">' + _prCandidatesHTML(id) + '</div>';
     box.innerHTML = h;
-  } catch (e) { box.innerHTML = '<div class="muted pr-hint">Could not load records: ' + esc(e.message || '') + '</div>'; }
+    // Poll while something is folding, so Fold turns into Open by itself.
+    if (anyBusy) _prVar.timer = setTimeout(function() {
+      if (document.getElementById('pr-variants')) _prLoadVariants(id);
+    }, 15000);
+  } catch (e) { box.innerHTML = '<div class="muted pr-hint">Could not load variants: ' + esc(e.message || '') + '</div>'; }
+}
+
+async function _prFoldVariant(id, linkId) {
+  try {
+    var r = await api('POST', '/api/protein/proteins/' + id + '/fold-variant', {
+      link_id: linkId ? Number(linkId) : null,
+      use_msa: !!(document.getElementById('pr-var-msa') || {}).checked
+    });
+    toast(r.dispatched ? 'Folding on the 3090' : 'Queued (no runner dispatch)');
+    await _prLoadVariants(id);
+  } catch (e) { toast('Could not fold: ' + (e.message || e), true); }
+}
+
+// Show a variant's model in the viewer above. A finished job that was never
+// attached (it finished before this existed) is attached first.
+async function _prOpenVariantModel(id, jobId, sid) {
+  try {
+    if (!sid) await api('POST', '/api/boltz/jobs/' + jobId + '/attach', { protein_id: Number(id) });
+    _pr.structures = (await api('GET', '/api/protein/structures')).items || [];
+    var st = _pr.structures.filter(function(x) { return Number(x.protein_id) === Number(id) && x.source === 'Boltz job ' + jobId; })[0];
+    if (!st) { toast('Could not find the model for that job', true); return; }
+    _pv.structureFor[id] = st.id; delete _pv.mode[id];
+    await renderProtein(document.getElementById('content'));
+    var v = document.getElementById('pr-viewer-' + id);
+    if (v && v.scrollIntoView) v.scrollIntoView({ block: 'start' });
+  } catch (e) { toast('Could not open the model: ' + (e.message || e), true); }
 }
 
 function _prCandidatesHTML(id) {
@@ -2235,6 +2285,16 @@ function _prRootClick(ev) {
     else { renderProtein(content); setTimeout(focusEditor, 60); }
   }
   else if (act === 'var-find') _prFindVariants(Number(id));
+  else if (act === 'var-fold') _prFoldVariant(Number(id), btn.getAttribute('data-link'));
+  else if (act === 'var-open') _prOpenVariantModel(Number(id), Number(btn.getAttribute('data-job')), btn.getAttribute('data-sid'));
+  else if (act === 'var-dna') {
+    var dk = btn.getAttribute('data-kind');
+    if (typeof navigateWith === 'function') {
+      _prClearDock();
+      // Cloning calls kit parts "kit-part".
+      navigateWith('cloning', { type: dk === 'kitpart' ? 'kit-part' : dk, id: Number(btn.getAttribute('data-dnaid')) });
+    }
+  }
   else if (act === 'var-link') _prLinkCandidates(Number(id), [Number(btn.getAttribute('data-i'))]);
   else if (act === 'var-link-all') _prLinkCandidates(Number(id), null);
   else if (act === 'var-unlink') _prUnlink(Number(id), Number(btn.getAttribute('data-link')));
@@ -2456,6 +2516,9 @@ function _prStyles() {
   '.pr-more{margin-top:.5rem;border-top:1px dotted #e0d8cb}' +
   '.pr-known-inline{display:inline-flex;align-items:center;gap:.3rem;font-size:.78rem;color:#3f6b45}.pr-known-inline i{width:8px;height:8px;border-radius:50%}' +
   '.pr-var-n{font-weight:600;color:#4a3f35;min-width:7rem}' +
+  '.pr-vartable td{vertical-align:middle}.pr-wt td{background:#f6faf5;border-bottom:2px solid #cfe0cd}' +
+  '.pr-var-ind{color:#b3a695;margin-right:.2rem}' +
+  '.pr-linkbtn{background:none;border:none;padding:0;color:#2f6f9f;cursor:pointer;font-family:inherit;font-size:inherit;text-decoration:underline}.pr-linkbtn:hover{color:#1d4d70}' +
   '.pr-modal-bg{position:fixed;inset:0;background:rgba(40,34,28,.45);z-index:9000;display:flex;align-items:center;justify-content:center}' +
   '.pr-modal{background:#fffdf9;border:1px solid #d5cec0;border-radius:10px;box-shadow:0 18px 60px rgba(0,0,0,.35);width:min(560px,94vw);max-height:90vh;overflow:auto;padding:1rem 1.1rem}' +
   '.pr-modal-h{font-size:1rem;color:#4a3f35;margin-bottom:.7rem}' +

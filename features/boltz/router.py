@@ -506,7 +506,7 @@ def _attach_to_protein(job_id, protein_id, local_dir):
         cur = conn.execute(
             "INSERT INTO protein_structures (protein_id, name, file_kind, filename, "
             "stored_name, source, notes, size, created) VALUES (?,?,?,?,?,?,?,?,?)",
-            (protein_id, "Boltz job %d — %s" % (job_id, best.stem), "cif", best.name,
+            (protein_id, "%s \u00b7 job %d" % ((conn.execute("SELECT source_ref FROM boltz_jobs WHERE id=?", (job_id,)).fetchone() or {"source_ref": ""})["source_ref"] or best.stem, job_id), "cif", best.name,
              stored, "Boltz job %d" % job_id,
              "Predicted model. B-factor column holds pLDDT (0-100), not crystallographic B.",
              size, now))
@@ -628,8 +628,17 @@ def _run_job(job_id):
         except Exception:
             pass
 
-        if job.get("protein_id"):
-            _attach_to_protein(job_id, job["protein_id"], dest_for_attach)
+        # A variant fold carries its WT protein in the parameters: the job is
+        # about the variant's own sequence, so protein_id must not drive the
+        # translation, but the finished model still belongs to that protein.
+        attach_to = job.get("protein_id")
+        if not attach_to:
+            try:
+                attach_to = int((json.loads(job.get("parameters") or "{}")).get("attach_protein_id") or 0) or None
+            except Exception:
+                attach_to = None
+        if attach_to:
+            _attach_to_protein(job_id, attach_to, dest_for_attach)
         else:
             _log_event(job_id, "No protein linked to this job — use Attach on the job to "
                                "add the model to a protein.")

@@ -87,6 +87,10 @@ _LINK_COLUMNS = [
     ("cds_start", "INTEGER"),
     ("cds_end", "INTEGER"),
     ("annotated", "INTEGER DEFAULT 0"),
+    # The variant's own protein (the whole translated CDS, tags and all) and
+    # its name ("His6 fusion"). The WT is the protein row itself.
+    ("variant_seq", "TEXT DEFAULT ''"),
+    ("variant_label", "TEXT DEFAULT ''"),
 ]
 
 router = APIRouter(prefix="/api", tags=["protein"])
@@ -539,6 +543,9 @@ def list_proteins():
         if dirty:
             conn.commit()
         for item in items:
+            item["variant_count"] = (conn.execute(
+                "SELECT COUNT(*) AS n FROM protein_links WHERE protein_id=?", (item["id"],)
+            ).fetchone()["n"] if _table_exists(conn, "protein_links") else 0)
             item["has_thumbnail"] = os.path.isfile(
                 os.path.join(PROTEIN_FILES_DIR, "thumbs", "protein_%d.png" % item["id"]))
             item["structure_count"] = conn.execute(
@@ -2214,7 +2221,21 @@ def _locate_piece(kind, dna_id, cds_start, cds_end, strand, poi_seq, module_lib)
                           "start": ss[0], "end": ss[1]})
     return {"ok": True, "aa_start": a0, "aa_end": a1, "span": poi_span,
             "features": feats, "architecture": d.get("architecture") or "",
-            "cds_span": (cds_start, cds_end), "strand": strand}
+            "cds_span": (cds_start, cds_end), "strand": strand,
+            "cds_protein": protein, "label": _variant_label(protein, poi_seq, d, a0, a1)}
+
+
+def _variant_label(protein, poi_seq, d, a0, a1):
+    """What kind of variant a CDS is relative to the WT: "WT", "His6
+    fusion", "Strep-II + MBP fusion". Named from the recognised tags and
+    carriers (the POI itself excluded); protease sites and linkers are
+    part of how a fusion is built, not what it is called."""
+    names = [m["name"] for m in sorted(d.get("modules") or [], key=lambda m: m["start"])
+             if m.get("category") in ("tag", "carrier")
+             and not (m["start"] + 1 == a0 and m["end"] == a1)]
+    if names:
+        return " + ".join(names) + " fusion"
+    return "WT" if protein == poi_seq else "variant"
 
 
 def _upsert_link(conn, protein_id, kind, dna_id, loc, annotated):
@@ -2223,15 +2244,16 @@ def _upsert_link(conn, protein_id, kind, dna_id, loc, annotated):
     row = conn.execute(
         "SELECT id FROM protein_links WHERE protein_id=? AND dna_kind=? AND dna_id=? "
         "AND coding_start=? AND coding_end=?", (protein_id, kind, dna_id, cs, ce)).fetchone()
-    vals = (loc["architecture"], loc["cds_span"][0], loc["cds_span"][1], 1 if annotated else 0)
+    vals = (loc["architecture"], loc["cds_span"][0], loc["cds_span"][1], 1 if annotated else 0,
+            loc.get("cds_protein") or "", loc.get("label") or "")
     if row:
         conn.execute("UPDATE protein_links SET architecture=?, cds_start=?, cds_end=?, "
-                     "annotated=? WHERE id=?", vals + (row["id"],))
+                     "annotated=?, variant_seq=?, variant_label=? WHERE id=?", vals + (row["id"],))
         return False
     conn.execute(
         "INSERT INTO protein_links (protein_id, dna_kind, dna_id, coding_start, coding_end, "
-        "strand, cds_name, created, architecture, cds_start, cds_end, annotated) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        "strand, cds_name, created, architecture, cds_start, cds_end, annotated, "
+        "variant_seq, variant_label) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (protein_id, kind, dna_id, cs, ce, loc["strand"], "", datetime.utcnow().isoformat()) + vals)
     return True
 
@@ -2375,41 +2397,143 @@ def adopt_poi(body: AdoptBody):
 
 # ── Variants of one protein ──────────────────────────────────────────────────
 
+_BUSY_JOB = ("pending", "waking", "waiting-gpu", "running")
+
+
+def _fold_state(conn, seq, protein_id):
+    """Has this exact sequence been folded? {state: done|busy|none, job_id,
+    structure_id}. A job counts only if it was a single chain, so a cofold
+    that merely starts with the same protein is not mistaken for it."""
+    out = {"state": "none", "job_id": None, "structure_id": None}
+    if not seq or not _table_exists(conn, "boltz_jobs"):
+        return out
+    done = busy = None
+    for j in conn.execute("SELECT id, status, parameters FROM boltz_jobs WHERE protein_sequence=? "
+                          "ORDER BY id DESC", (seq,)).fetchall():
+        try:
+            single = int((json.loads(j["parameters"] or "{}")).get("copies") or 1) == 1
+        except Exception:
+            single = True
+        if not single:
+            continue
+        if j["status"] == "done" and done is None:
+            done = j["id"]
+        elif j["status"] in _BUSY_JOB and busy is None:
+            busy = j["id"]
+    if done:
+        st = conn.execute("SELECT id FROM protein_structures WHERE protein_id=? AND source=? "
+                          "ORDER BY id DESC", (protein_id, "Boltz job %d" % done)).fetchone()
+        return {"state": "done", "job_id": done, "structure_id": st["id"] if st else None}
+    if busy:
+        return {"state": "busy", "job_id": busy, "structure_id": None}
+    return out
+
+
 @router.get("/protein/proteins/{protein_id}/variants")
 def protein_variants(protein_id: int):
-    """Every DNA record linked to a protein, with how each is built."""
+    """The WT plus every DNA record that carries a variant of it.
+
+    The protein row is the WT. Each link is one record: how it is built,
+    what the variant is called, and whether it has been folded.
+    """
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        _modules_ready(conn)
+        p = conn.execute("SELECT * FROM proteins WHERE id=?", (protein_id,)).fetchone()
+        if not p:
+            raise HTTPException(404, "Protein not found")
+        p = dict(p)
+        if not p.get("protein_seq"):
+            p = _refresh_row_stats(conn, p)
+        wt_seq = p.get("protein_seq") or ""
+        module_lib = _mods.load_modules(conn)
+        rows = []
+        for l in _links_for(conn, protein_id):
+            k = (l["dna_kind"] or "").lower()
+            # Links made before variants were tracked have no sequence or
+            # label. Work them out from the record, once, and keep it.
+            if not l.get("variant_seq") and l.get("cds_start") and l.get("cds_end"):
+                loc = _locate_piece(k, l["dna_id"], l["cds_start"], l["cds_end"],
+                                    l.get("strand") or 1, wt_seq, module_lib)
+                if loc.get("ok"):
+                    conn.execute("UPDATE protein_links SET variant_seq=?, variant_label=?, "
+                                 "architecture=? WHERE id=?",
+                                 (loc["cds_protein"], loc["label"], loc["architecture"], l["id"]))
+                    l["variant_seq"], l["variant_label"] = loc["cds_protein"], loc["label"]
+                    l["architecture"] = loc["architecture"]
+            comp = _get_dna_component(k, l["dna_id"]) if k in DNA_KINDS else {}
+            rows.append((l, k, comp.get("name") or ""))
+        conn.commit()
+
+        def item(l, k, name):
+            seq = l.get("variant_seq") or ""
+            return {"link_id": l["id"], "kind": k, "id": l["dna_id"], "name": name,
+                    "label": l.get("variant_label") or "unknown build",
+                    "architecture": l.get("architecture") or "", "length": len(seq) or None,
+                    "start": l.get("coding_start"), "end": l.get("coding_end"),
+                    "strand": l.get("strand") or 1, "annotated": bool(l.get("annotated")),
+                    "has_sequence": bool(seq), "fold": _fold_state(conn, seq, protein_id)}
+
+        items = [item(l, k, n) for (l, k, n) in rows]
+        wt_row = next((i for i in items if i["label"] == "WT"), None)
+        if wt_row:
+            items.remove(wt_row)
+        wt = {"name": p.get("name"), "length": len(wt_seq), "fold": _fold_state(conn, wt_seq, protein_id),
+              "dna": ({"link_id": wt_row["link_id"], "kind": wt_row["kind"], "id": wt_row["id"],
+                       "name": wt_row["name"]} if wt_row else None)}
+        # The row the protein was first made from, if no link describes it.
+        pk = (p.get("dna_kind") or "").lower()
+        if wt["dna"] is None and pk in DNA_KINDS and not any(
+                i["kind"] == pk and i["id"] == p.get("dna_id") for i in items):
+            wt["dna"] = {"link_id": None, "kind": pk, "id": p.get("dna_id"),
+                         "name": (_get_dna_component(pk, p.get("dna_id")) or {}).get("name") or "",
+                         "origin": True}
+    return {"wt": wt, "items": items}
+
+
+class FoldVariantBody(BaseModel):
+    link_id: Optional[int] = None       # None = the WT
+    use_msa: Optional[bool] = False
+
+
+@router.post("/protein/proteins/{protein_id}/fold-variant")
+def fold_variant(protein_id: int, body: FoldVariantBody):
+    """Fold the WT or one variant with Boltz. The finished model attaches
+    to this protein by itself, named after the variant."""
+    from features.boltz.router import submit_job, SubmitJob, AA_LETTERS
     with get_db() as conn:
         _ensure_stat_columns(conn)
         p = conn.execute("SELECT * FROM proteins WHERE id=?", (protein_id,)).fetchone()
         if not p:
             raise HTTPException(404, "Protein not found")
         p = dict(p)
-        links = _links_for(conn, protein_id)
-        names = {}
-        for l in links + ([{"dna_kind": p.get("dna_kind"), "dna_id": p.get("dna_id")}]
-                          if p.get("dna_kind") else []):
-            k = (l.get("dna_kind") or "").lower()
-            if k in DNA_KINDS and (k, l.get("dna_id")) not in names:
-                comp = _get_dna_component(k, l.get("dna_id"))
-                names[(k, l.get("dna_id"))] = comp.get("name") or ""
-    items = []
-    seen = set()
-    for l in links:
-        k = (l["dna_kind"] or "").lower()
-        seen.add((k, l["dna_id"]))
-        items.append({"link_id": l["id"], "kind": k, "id": l["dna_id"],
-                      "name": names.get((k, l["dna_id"]), ""),
-                      "architecture": l.get("architecture") or "",
-                      "start": l.get("coding_start"), "end": l.get("coding_end"),
-                      "strand": l.get("strand") or 1, "annotated": bool(l.get("annotated"))})
-    pk = (p.get("dna_kind") or "").lower()
-    if pk and (pk, p.get("dna_id")) not in seen:
-        items.insert(0, {"link_id": None, "kind": pk, "id": p.get("dna_id"),
-                         "name": names.get((pk, p.get("dna_id")), ""), "architecture": "",
-                         "start": p.get("coding_start"), "end": p.get("coding_end"),
-                         "strand": p.get("strand") or 1, "annotated": False,
-                         "primary": True})
-    return {"items": items}
+        if body.link_id:
+            l = conn.execute("SELECT * FROM protein_links WHERE id=? AND protein_id=?",
+                             (body.link_id, protein_id)).fetchone()
+            if not l:
+                raise HTTPException(404, "Variant not found")
+            seq, label = l["variant_seq"] or "", l["variant_label"] or "variant"
+            if not seq:
+                raise HTTPException(400, "This variant has no sequence yet. Open the protein "
+                                         "page again to work it out, or re-add the record.")
+        else:
+            seq, label = p.get("protein_seq") or "", "WT"
+        if not seq:
+            raise HTTPException(400, "Nothing to fold")
+        bad = sorted(set(c for c in seq if c not in AA_LETTERS))
+        if bad:
+            raise HTTPException(400, "Boltz will not accept %s in this sequence (usually an "
+                                     "ambiguous base in the DNA)." % ", ".join(bad))
+        if _fold_state(conn, seq, protein_id)["state"] == "busy":
+            raise HTTPException(409, "Already folding")
+        name = "%s \u2014 %s" % (p.get("name") or "protein", label)
+    job = submit_job(SubmitJob(
+        name=name, protein_sequence=seq, protein_id=protein_id, source="protein",
+        source_ref=name,
+        parameters={"copies": 1, "intent": "monomer", "use_msa": bool(body.use_msa),
+                    "attach_protein_id": protein_id}))
+    return {"ok": True, "job_id": (job or {}).get("id"),
+            "dispatched": bool((job or {}).get("dispatched"))}
 
 
 class FindVariantsBody(BaseModel):
