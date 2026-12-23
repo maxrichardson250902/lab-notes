@@ -17,7 +17,7 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from core.database import register_table, get_db, ensure_column
@@ -705,8 +705,7 @@ def calculation_history():
 @router.delete("/protein/calculations/{calc_id}")
 def delete_calculation(calc_id: int):
     with get_db() as conn:
-        if not conn.execute("DELETE FROM protein_calculations WHERE id=?", (calc_id,)).rowcount:
-            raise HTTPException(404, "Calculation not found")
+        conn.execute("DELETE FROM protein_calculations WHERE id=?", (calc_id,))
         conn.commit()
     return {"ok": True}
 
@@ -1684,7 +1683,7 @@ def apply_annotation(body: ApplyAnnotationBody):
     table = info[0]
     with get_db() as conn:
         if not _table_exists(conn, table):
-            raise HTTPException(404, "No such table")
+            continue
         cols = {c[1] for c in conn.execute("PRAGMA table_info(%s)" % table).fetchall()}
         col = "use" if "use" in cols else ("description" if "description" in cols else None)
         if not col:
@@ -1745,6 +1744,7 @@ def gb_annotate(kind: str, dna_id: int, body: GbEditBody):
             n = _gbh.apply_edits(path, body.edits or {}, body.additions or [],
                                  body.deletions or [])
         except ValueError as e:
+            conn.rollback()
             raise HTTPException(400, str(e))
         except Exception as e:
             # The snapshot is already stored, so the file can be restored
@@ -1763,6 +1763,7 @@ def gb_revision(revision_id: int):
         row = conn.execute("SELECT * FROM gb_revisions WHERE id=?", (revision_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Revision not found")
+    row = dict(row)
     return PlainTextResponse(row["content"], media_type="chemical/seq-na-genbank",
                              headers={"Content-Disposition":
                                       'attachment; filename="%s_%s_rev%d.gb"'
@@ -1772,16 +1773,18 @@ def gb_revision(revision_id: int):
 @router.post("/protein/gb/history/{revision_id}/revert")
 def gb_revert(revision_id: int):
     with get_db() as conn:
-        row = _gbh.revert(conn, kind, dna_id, revision_id)
-    return {"ok": True, "kind": row["kind"], "id": row["id"], "reverted_from": revision_id}
+        try:
+            row = _gbh.revert(conn, revision_id)
+        except ValueError as e:
+            raise HTTPException(404, str(e))
+        conn.commit()
+    return {"ok": True, "kind": row["kind"], "dna_id": row["dna_id"],
+            "restored_from": revision_id,
+            "note": "The version replaced by this revert was snapshotted first."}
 
 
 @router.delete("/protein/gb/history/{revision_id}")
 def gb_delete_revision(revision_id: int):
-    with get_db() as conn:
-        row = conn.execute("SELECT * FROM gb_revisions WHERE id=?", (revision_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Revision not found")
     with get_db() as conn:
         conn.execute("DELETE FROM gb_revisions WHERE id=?", (revision_id,))
         conn.commit()
