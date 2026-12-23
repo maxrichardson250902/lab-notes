@@ -286,7 +286,7 @@ def _protein_stats(protein):
         "composition": {c: {"count": counts[c], "percent": round(100.0 * counts[c] / length, 1)}
                         for c in sorted(counts)},
         "aromaticity_percent": round(100.0 * (counts.get("F", 0) + counts.get("H", 0)
-                                              + counts.get("W", 0) + counts.get("Y", 0)) / length, 1),
+                                             + counts.get("W", 0) + counts.get("Y", 0)) / length, 1),
         "extinction_coefficient": 5500 * counts.get("W", 0) + 1490 * counts.get("Y", 0) + 125 * counts.get("C", 0),
         "charged_positive": counts.get("K", 0) + counts.get("R", 0) + counts.get("H", 0),
         "charged_negative": counts.get("D", 0) + counts.get("E", 0),
@@ -479,8 +479,8 @@ class UpdateProtein(BaseModel):
     description: Optional[str] = None
     dna_kind: Optional[str] = None
     dna_id: Optional[int] = None
-    coding_start: Optional[int] = None
-    coding_end: Optional[int] = None
+    coding_start: Optional[str] = None
+    coding_end: Optional[str] = None
     project: Optional[str] = None
     notes: Optional[str] = None
 
@@ -689,7 +689,7 @@ def calculate(body: CalculateRequest):
         conn.execute(
             "INSERT INTO protein_calculations (input_kind, input_length, protein_length, mw_da, kda, pi, created) "
             "VALUES (?,?,?,?,?,?,?)",
-            (kind, len(raw), stats.get("length", 0), stats.get("kda"), stats.get("pi"), now))
+            (kind, len(raw), stats.get("length", 0), stats.get("mw_da"), stats.get("kda"), stats.get("pi"), now))
         conn.commit()
     return {"input_kind": kind, "input_length": len(raw), "protein": protein_seq,
             "translation": translation, "stats": stats}
@@ -798,11 +798,11 @@ def delete_structure(structure_id: int):
 #
 # Chosen over fetching by UniProt cross-reference because a protein row here
 # links to a DNA component, not an accession — there is often no accession to
-# look up. Sequence search works from what it actually has.
+# look up. Sequence search works from what we actually have.
 #
 # Identity matters: a 28%-identity hit is a fold relative, not "the structure
-# of this protein". The percentage is returned so the UI can show it
-# rather than presenting hits as if they were all equivalent.
+# of this protein". The percentage is returned so the UI can show it rather
+# than presenting hits as if they were all equivalent.
 
 RCSB_SEARCH = "https://search.rcsb.org/rcsbsearch/v2/query"
 RCSB_ENTRY = "https://data.rcsb.org/rest/v1/core/entry/"
@@ -1355,9 +1355,9 @@ def get_thumbnail(protein_id: int):
 
 @router.delete("/protein/proteins/{protein_id}/thumbnail")
 def delete_thumbnail(protein_id: int):
-    if not os.path.isfile(_thumb_path(protein_id)):
-        raise HTTPException(404, "No thumbnail")
-    os.remove(_thumb_path(protein_id))
+    path = _thumb_path(protein_id)
+    if os.path.isfile(path):
+        os.remove(path)
     return {"ok": True}
 
 
@@ -1551,11 +1551,12 @@ def decompose_protein(body: DecomposeBody):
     return d
 
 
-# ── LLM annotation assistant ──────────────────────────────────────────────────
+# ── LLM annotation assistant ────────────────────────────────────────────────
 # Reads a scan's results and proposes tidier names, a short "use" line, and
 # links between things. Everything it returns is a SUGGESTION — nothing is
-# written until it is accepted. The model runs on the same 3090 as Boltz, so
-# this will wait if a fold is mid-run.
+# written until the user accepts it. The model runs on the same 3090 as
+# Boltz, so it cannot be called while a fold is running; that contention is
+# handled by the Boltz runner waiting, not here.
 
 class LlmAnnotateBody(BaseModel):
     items: list                      # trimmed scan items
@@ -1618,7 +1619,7 @@ def llm_annotate(body: LlmAnnotateBody):
                 for m in it["matches"][:4]))
         lines.append(" | ".join(str(b) for b in bits))
 
-    prompt = "\n".join(lines)
+    prompt = "Coding sequences:\n" + "\n".join(lines)
     if (body.instruction or "").strip():
         prompt += "\n\nExtra instruction from the user: " + body.instruction.strip()[:400]
 
@@ -1629,7 +1630,7 @@ def llm_annotate(body: LlmAnnotateBody):
 
     text = (raw or "").strip()
     # Models wrap JSON in fences often enough that stripping them is worth
-    # the three lines; it is not worth a failed request.
+    # the three lines; a hard failure here would waste a GPU round trip.
     if text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
@@ -1683,7 +1684,7 @@ def apply_annotation(body: ApplyAnnotationBody):
     table = info[0]
     with get_db() as conn:
         if not _table_exists(conn, table):
-            continue
+            raise HTTPException(404, "No such table")
         cols = {c[1] for c in conn.execute("PRAGMA table_info(%s)" % table).fetchall()}
         col = "use" if "use" in cols else ("description" if "description" in cols else None)
         if not col:
@@ -1696,7 +1697,7 @@ def apply_annotation(body: ApplyAnnotationBody):
     return {"ok": True, "column": col}
 
 
-# ── Annotation editing with history ──────────────────────────────────────────
+# ── Annotation editing with history ─────────────────────────────────────────
 # Every write snapshots the whole .gb file first, so any change can be
 # reverted exactly. Only the FEATURES table is rewritten — sequence and
 # header are left alone.
@@ -1817,7 +1818,7 @@ def annotate_cds(body: AnnotateCdsBody):
     for f in existing:
         if f["type"] == (body.type or "CDS") and f["start"] == body.start and f["end"] == body.end:
             raise HTTPException(409, "A %s feature already covers %d-%d (%s)"
-                                   % (f["type"], body.start, body.end, f["name"] or "unnamed"))
+                                  % (f["type"], f["start"], f["end"], f["name"] or "unnamed"))
     with get_db() as conn:
         rev = _gbh.snapshot(conn, body.kind, body.dna_id, path, "cds-scan",
                             "Before annotating %s at %d-%d" % (body.name, body.start, body.end))
