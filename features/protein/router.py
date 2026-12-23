@@ -91,6 +91,18 @@ _LINK_COLUMNS = [
     # its name ("His6 fusion"). The WT is the protein row itself.
     ("variant_seq", "TEXT DEFAULT ''"),
     ("variant_label", "TEXT DEFAULT ''"),
+    ("mutations", "TEXT DEFAULT ''"),     # set when this record carries a MUTANT of the protein
+]
+
+# The engineering tree. A protein can have a parent: a mutant of it, a homolog
+# of it, or a derivative (extended, truncated, re-linkered). The mutations are
+# worked out by alignment against the parent, and numbered from the first
+# residue AFTER the start Met (add 1 for numbering that counts Met).
+_TREE_COLUMNS = [
+    ("parent_id", "INTEGER"),
+    ("relation", "TEXT DEFAULT ''"),
+    ("mutations", "TEXT DEFAULT ''"),
+    ("identity", "REAL"),
 ]
 
 router = APIRouter(prefix="/api", tags=["protein"])
@@ -420,6 +432,133 @@ def _translation_for_row(row):
     return comp, tr
 
 
+def _kmer_set(seq, k=4):
+    seq = _mods.met_key(seq or "")
+    return {seq[i:i + k] for i in range(max(0, len(seq) - k + 1))}
+
+
+def _differs_only_at_ends(cmp_, ref_len, reach=4, max_overhang=8):
+    """True when two proteins differ only within a few residues of an end.
+
+    A Golden Gate gBlock's reading frame runs through its overhang, so it
+    encodes the protein plus (or minus) a residue or two, and the aligner may
+    line one of those up against the protein's last residue as a substitution.
+    That is the overhang, not a mutation. A difference deep inside the
+    protein IS a mutation, and an indel never counts.
+    """
+    if cmp_ is None or cmp_.get("n_indel"):
+        return False
+    if abs(cmp_.get("n_ext", 0)) + abs(cmp_.get("c_ext", 0)) > max_overhang:
+        return False
+    subs = [m for m in cmp_.get("mutations") or []]
+    if len(subs) > 3:
+        return False
+    for m in subs:
+        mm = re.match(r"^[A-Z](\d+)[A-Z]$", m)
+        if not mm:
+            return False
+        pos = int(mm.group(1))
+        if not (pos <= reach or pos > ref_len - reach):
+            return False
+    return True
+
+
+_ALIGNER = None
+
+
+def _aligner():
+    global _ALIGNER
+    if _ALIGNER is None:
+        from Bio import Align
+        from Bio.Align import substitution_matrices
+        al = Align.PairwiseAligner()
+        al.substitution_matrix = substitution_matrices.load("BLOSUM62")
+        al.open_gap_score, al.extend_gap_score = -10.0, -0.5
+        # Overhangs are free: a longer or shorter construct is a truncation or
+        # an extension, not a pile of mismatches.
+        try:
+            al.end_gap_score = 0.0                      # newer Biopython
+        except AttributeError:
+            al.target_end_gap_score = 0.0               # older Biopython
+            al.query_end_gap_score = 0.0
+        _ALIGNER = al
+    return _ALIGNER
+
+
+def _compare_proteins(ref, cand):
+    """How `cand` differs from `ref`, ignoring the start Met on both.
+
+    Returns {kind, identity, mutations, summary, n_sub, n_indel, n_ext, c_ext}
+    with kind one of identical | point_mutant | extension | truncation |
+    derivative | homolog | unrelated. Mutations are substitutions numbered on
+    `ref` ("G31W"), internal indels as "del31-33" / "ins34+AG"; terminal
+    differences are reported separately as n_ext / c_ext (positive = cand is
+    longer there, negative = shorter).
+    """
+    a, b = _mods.met_key(ref), _mods.met_key(cand)
+    if not a or not b:
+        return None
+    out = {"kind": "", "identity": 0.0, "mutations": [], "summary": "", "n_sub": 0,
+           "n_indel": 0, "n_ext": 0, "c_ext": 0}
+    if a == b:
+        out.update(kind="identical", identity=100.0, summary="identical")
+        return out
+    if len(a) == len(b):
+        subs = [(i + 1, x, y) for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        out["mutations"] = ["%s%d%s" % (x, i, y) for i, x, y in subs]
+        out["n_sub"] = len(subs)
+        out["identity"] = round(100.0 * (len(a) - len(subs)) / len(a), 2)
+    else:
+        aln = _aligner().align(a, b)[0]
+        tb, qb = aln.aligned
+        matches, muts, indel_notes = 0, [], []
+        for (ts, te), (qs, qe) in zip(tb, qb):
+            for k in range(te - ts):
+                x, y = a[ts + k], b[qs + k]
+                if x == y:
+                    matches += 1
+                else:
+                    muts.append("%s%d%s" % (x, ts + k + 1, y))
+        out["n_sub"] = len(muts)
+        for i in range(1, len(tb)):
+            t_gap, q_gap = tb[i][0] - tb[i - 1][1], qb[i][0] - qb[i - 1][1]
+            at = int(tb[i - 1][1])
+            if t_gap:
+                muts.append("del%d-%d" % (at + 1, at + t_gap)); out["n_indel"] += 1
+            if q_gap:
+                muts.append("ins%d+%s" % (at, b[int(qb[i - 1][1]):int(qb[i - 1][1]) + q_gap])); out["n_indel"] += 1
+        out["mutations"] = muts
+        out["n_ext"] = int(qb[0][0]) - int(tb[0][0])               # +k: cand extends the N-terminus
+        out["c_ext"] = (len(b) - int(qb[-1][1])) - (len(a) - int(tb[-1][1]))
+        out["identity"] = round(100.0 * matches / max(len(a), len(b)), 2)
+    # name it
+    ends = out["n_ext"] != 0 or out["c_ext"] != 0
+    if out["n_sub"] + out["n_indel"] == 0 and ends:
+        net = out["n_ext"] + out["c_ext"]
+        out["kind"] = "extension" if net > 0 else "truncation"
+    elif (out["n_sub"] <= 8 and out["identity"] >= 95.0 and not out["n_indel"] and not ends):
+        out["kind"] = "point_mutant"
+    elif out["identity"] >= 90.0:
+        out["kind"] = "derivative"
+    elif out["identity"] >= 30.0:
+        out["kind"] = "homolog"
+    else:
+        out["kind"] = "unrelated"
+    bits = []
+    if out["mutations"]:
+        shown = out["mutations"][:6]
+        bits.append(", ".join(shown) + (" +%d more" % (len(out["mutations"]) - 6) if len(out["mutations"]) > 6 else ""))
+    if out["n_ext"]:
+        bits.append("%+d aa at the N-terminus" % out["n_ext"])
+    if out["c_ext"]:
+        bits.append("%+d aa at the C-terminus" % out["c_ext"])
+    out["summary"] = "; ".join(bits) or "no differences"
+    if out["kind"] in ("homolog", "unrelated"):
+        # A list of dozens of substitutions says nothing; the count and identity do.
+        out["summary"] = "%d differences" % (out["n_sub"] + out["n_indel"])
+    return out
+
+
 def _trim_initiator_met(conn, row):
     """Remove the initiator Met from a stored protein by moving its coding span
     three nucleotides in, then check that the new span translates to EXACTLY
@@ -495,7 +634,7 @@ CARD_COLOURS = [
 
 
 def _ensure_stat_columns(conn):
-    for col, decl in _STAT_COLUMNS:
+    for col, decl in _STAT_COLUMNS + _TREE_COLUMNS:
         ensure_column(conn, "proteins", col, decl)
     if _table_exists(conn, "protein_links"):
         for col, decl in _LINK_COLUMNS:
@@ -692,6 +831,10 @@ def delete_protein(protein_id: int):
     with get_db() as conn:
         if not conn.execute("SELECT 1 FROM proteins WHERE id=?", (protein_id,)).fetchone():
             raise HTTPException(404, "Protein not found")
+        # Its children move up to ITS parent (or become roots), not vanish.
+        par = conn.execute("SELECT parent_id FROM proteins WHERE id=?", (protein_id,)).fetchone()
+        conn.execute("UPDATE proteins SET parent_id=? WHERE parent_id=?",
+                     ((par["parent_id"] if par else None), protein_id))
         conn.execute("DELETE FROM proteins WHERE id=?", (protein_id,))
         conn.commit()
     return {"ok": True}
@@ -1198,15 +1341,39 @@ def cds_scan(body: CdsScanRequest):
     # is usually the cleanest description of the protein (its "use" says what
     # it IS), but it only ever appeared on a card as a match against the whole
     # tagged construct, so its note never reached the name suggestions.
-    gb_index = {}
+    gb_entries = []
     for (gkind, gid), gfound in by_record.items():
         if gkind != "gblock":
             continue
         grow = by_key.get((gkind, gid)) or {}
         guse = (grow.get("use") or grow.get("description") or grow.get("notes") or "").strip()
+        info = {"id": gid, "name": grow.get("name") or "", "use": guse}
         for ge in gfound:
-            gb_index.setdefault(_group_key(ge), {})[gid] = {
-                "id": gid, "name": grow.get("name") or "", "use": guse}
+            gcore = _group_key(ge)
+            gb_entries.append((_kmer_set(gcore), gcore, info))
+
+    def _gblocks_for(core):
+        """gBlocks that encode this protein. NOT by exact sequence: a Golden
+        Gate gBlock's reading frame runs through its 3' overhang (AGGT -> an
+        extra Arg), so it encodes the protein plus a residue or two that the
+        plasmid turns into a scar. Same protein = identical, or differing only
+        by a few residues at the ends, with nothing different inside."""
+        mine = _kmer_set(core)
+        found = {}
+        if not mine:
+            return []
+        for ks, gcore, info in gb_entries:
+            if info["id"] in found:
+                continue
+            if gcore == core:
+                found[info["id"]] = info
+                continue
+            if not ks or len(mine & ks) < 0.6 * min(len(mine), len(ks)):
+                continue
+            c_ = _compare_proteins(core, gcore)
+            if c_ and c_["kind"] != "unrelated" and _differs_only_at_ends(c_, len(_mods.met_key(core))):
+                found[info["id"]] = info
+        return list(found.values())
 
     # Everything already in the protein library, so the scan can say "you
     # have this one" instead of offering to create a duplicate.
@@ -1228,6 +1395,35 @@ def cds_scan(body: CdsScanRequest):
         lib.append({"id": r["id"], "name": r["name"], "colour": r.get("colour") or "",
                     "protein": r["protein_seq"],
                     "core": _mods.met_key(_mods.core_of(r["protein_seq"], module_lib) or r["protein_seq"])})
+
+    _kmers = _kmer_set
+
+    lib_kmers = [(lp, _kmers(lp["protein"])) for lp in lib]
+
+    def _nearest_library(seq):
+        """The closest library protein and how it differs, or None. A shared
+        4-mer filter picks a few candidates; only those are aligned."""
+        mine = _kmers(seq)
+        if not mine or not lib_kmers:
+            return None
+        scored = []
+        for lp, ks in lib_kmers:
+            if ks:
+                scored.append((len(mine & ks) / float(min(len(mine), len(ks))), lp))
+        scored.sort(key=lambda t: -t[0])
+        best = None
+        for frac, lp in scored[:3]:
+            if frac < 0.08:
+                break
+            c_ = _compare_proteins(lp["protein"], seq)
+            if c_ and c_["kind"] not in ("unrelated",) and (best is None or c_["identity"] > best[1]["identity"]):
+                best = (lp, c_)
+        if not best:
+            return None
+        lp, c_ = best
+        return {"id": lp["id"], "name": lp["name"], "colour": lp.get("colour") or "",
+                "kind": c_["kind"], "identity": c_["identity"], "summary": c_["summary"],
+                "mutations": ", ".join(c_["mutations"])}
 
     # Which (protein, record) pairs are already linked, so a card can say
     # "linked" instead of offering to add the same record again.
@@ -1279,7 +1475,7 @@ def cds_scan(body: CdsScanRequest):
                                    (by_key.get((first_kind_of(g), first_id_of(g))) or {}).get("description")])),
             module_lib)
         src_row = by_key.get((first_kind_of(g), first_id_of(g))) or {}
-        gblocks = sorted(gb_index.get(g.get("group_key"), {}).values(), key=lambda x: x["name"])
+        gblocks = sorted(_gblocks_for(g.get("group_key") or ""), key=lambda x: x["name"])
         gb_noted = [x for x in gblocks if x["use"]]
         suggested = _mods.suggest_poi_name(
             gb_noted or [by_key.get((o.get("kind"), o.get("id"))) or {} for o in g["occurrences"]],
@@ -1359,6 +1555,9 @@ def cds_scan(body: CdsScanRequest):
             })
         seg_items.sort(key=lambda x: x["aa_start"])
         core_seg = next((s for s in seg_items if s["is_core"]), None)
+        near_library = None
+        if core_seg and not core_seg.get("library"):
+            near_library = _nearest_library(core_seg["protein"])
         if core_seg:
             poi_nt, poi_start, poi_end = (core_seg["nt"], core_seg["genomic_start"],
                                           core_seg["genomic_end"])
@@ -1396,6 +1595,7 @@ def cds_scan(body: CdsScanRequest):
             "poi_start": poi_start,
             "poi_end": poi_end,
             "suggested_name": suggested,
+            "near_library": near_library,
             "gblocks": gblocks,
             "gblock_use": " | ".join("%s: %s" % (x["name"], x["use"]) for x in gb_noted[:3]),
             "name_options": _mods.name_options(
@@ -1508,6 +1708,7 @@ def cds_scan(body: CdsScanRequest):
         "hidden_standard": hidden_standard,
         "common_threshold": threshold,
         "catalogue_size": len(catalogue),
+        "gblocks_scanned": sum(1 for (k, _i) in by_record if k == "gblock"),
         "records_scanned": len([r for r in records if r["has_sequence"]]),
         "skipped": skipped[:50],
         "relation_counts": counts,
@@ -2306,7 +2507,7 @@ _FEATURE_COLOURS = {"tag": "#7b8cde", "carrier": "#b07cc6", "protease": "#e08a5b
                     "vector": "#9aa0a6", "scar": "#d4a017", "linker": "#b3a695"}
 
 
-def _locate_piece(kind, dna_id, cds_start, cds_end, strand, poi_seq, module_lib):
+def _locate_piece(kind, dna_id, cds_start, cds_end, strand, poi_seq, module_lib, fuzzy=False):
     """Find `poi_seq` inside the CDS at cds_start..cds_end of a record.
 
     Returns {"ok": True, aa_start, aa_end, span, features, architecture,
@@ -2348,6 +2549,20 @@ def _locate_piece(kind, dna_id, cds_start, cds_end, strand, poi_seq, module_lib)
             if m.get("category") == "carrier" and _mods.met_key(m.get("protein")) == _mods.met_key(poi_seq):
                 a0, a1 = m["start"] + 1, m["end"]
                 break
+    mutant = None
+    if a0 is None and fuzzy:
+        # No exact copy. Is there a POINT MUTANT of it (same length, a few
+        # substitutions)? Pick the stretch with the highest identity.
+        best = None
+        for sg in d.get("segments") or []:
+            cmp_ = _compare_proteins(poi_seq, sg.get("protein"))
+            if cmp_ and cmp_["kind"] == "point_mutant" and (best is None or cmp_["identity"] > best[1]["identity"]):
+                best = (sg, cmp_)
+        if best:
+            sg, mutant = best
+            a0, a1 = sg["start"], sg["end"]
+            if sg.get("scar"):
+                scar = (sg["end"] + 1, sg.get("raw_end") or sg["end"] + sg["scar_len"], sg["scar"])
     if a0 is None:
         return {"ok": False, "reason": "this protein is not in that CDS"}
 
@@ -2377,9 +2592,21 @@ def _locate_piece(kind, dna_id, cds_start, cds_end, strand, poi_seq, module_lib)
             "features": feats, "architecture": d.get("architecture") or "",
             "cds_span": (cds_start, cds_end), "strand": strand,
             "poi_protein": matched,
+            "mutant": bool(mutant), "mutations": (mutant or {}).get("mutations") or [],
+            "mutations_text": ", ".join((mutant or {}).get("mutations") or []),
             # The variant as it is after Met aminopeptidase, so it matches the WT.
             "cds_protein": _mods.drop_initiator_met(protein),
-            "label": _variant_label(protein, matched, d, a0, a1)}
+            "label": (_mutant_label(mutant, d, a0, a1) if mutant
+                      else _variant_label(protein, matched, d, a0, a1))}
+
+
+def _mutant_label(cmp_, d, a0, a1):
+    """"G31W mutant", or "G31W, A45T mutant . His6 fusion" when it is tagged."""
+    muts = cmp_.get("mutations") or []
+    head = ", ".join(muts[:3]) + (" +%d" % (len(muts) - 3) if len(muts) > 3 else "")
+    names = [m["name"] for m in sorted(d.get("modules") or [], key=lambda m: m["start"])
+             if m.get("category") in ("tag", "carrier") and not (m["start"] + 1 == a0 and m["end"] == a1)]
+    return "%s mutant" % head + ((" \u00b7 " + " + ".join(names) + " fusion") if names else "")
 
 
 def _variant_label(protein, poi_seq, d, a0, a1):
@@ -2402,15 +2629,15 @@ def _upsert_link(conn, protein_id, kind, dna_id, loc, annotated):
         "SELECT id FROM protein_links WHERE protein_id=? AND dna_kind=? AND dna_id=? "
         "AND coding_start=? AND coding_end=?", (protein_id, kind, dna_id, cs, ce)).fetchone()
     vals = (loc["architecture"], loc["cds_span"][0], loc["cds_span"][1], 1 if annotated else 0,
-            loc.get("cds_protein") or "", loc.get("label") or "")
+            loc.get("cds_protein") or "", loc.get("label") or "", loc.get("mutations_text") or "")
     if row:
         conn.execute("UPDATE protein_links SET architecture=?, cds_start=?, cds_end=?, "
-                     "annotated=?, variant_seq=?, variant_label=? WHERE id=?", vals + (row["id"],))
+                     "annotated=?, variant_seq=?, variant_label=?, mutations=? WHERE id=?", vals + (row["id"],))
         return False
     conn.execute(
         "INSERT INTO protein_links (protein_id, dna_kind, dna_id, coding_start, coding_end, "
         "strand, cds_name, created, architecture, cds_start, cds_end, annotated, "
-        "variant_seq, variant_label) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "variant_seq, variant_label, mutations) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (protein_id, kind, dna_id, cs, ce, loc["strand"], "", datetime.utcnow().isoformat()) + vals)
     return True
 
@@ -2474,6 +2701,47 @@ class AdoptBody(BaseModel):
     project: Optional[str] = ""
     protein_id: Optional[int] = None
     annotate: Optional[bool] = True
+    # A NEW protein can hang off a parent in the engineering tree.
+    parent_id: Optional[int] = None
+    relation: Optional[str] = None          # mutant | homolog | derivative; worked out if omitted
+    # Linking into an existing protein's table: also accept records carrying a
+    # point mutant of it (shown as "G31W mutant" rows, promotable later).
+    allow_mutants: Optional[bool] = False
+
+
+def _set_parent(conn, child_id, parent_id, parent_seq, child_seq, relation=None):
+    """Hang a protein off a parent and record how it differs. Refuses a cycle."""
+    if int(child_id) == int(parent_id):
+        raise HTTPException(400, "A protein cannot be its own parent")
+    # Walk up from the proposed parent: if we reach the child it would loop.
+    seen, cur = set(), int(parent_id)
+    while cur and cur not in seen:
+        if cur == int(child_id):
+            raise HTTPException(400, "That would make a loop: the parent is already a descendant of this protein")
+        seen.add(cur)
+        up = conn.execute("SELECT parent_id FROM proteins WHERE id=?", (cur,)).fetchone()
+        cur = up["parent_id"] if up and up["parent_id"] else 0
+    cmp_ = _compare_proteins(parent_seq, child_seq) or {"kind": "unrelated", "identity": None, "mutations": [], "summary": ""}
+    rel = (relation or _RELATION_OF.get(cmp_["kind"], "derivative"))
+    # A list of 44 substitutions says nothing about a homolog; the identity does.
+    if cmp_["kind"] in ("homolog", "unrelated"):
+        muts = "%d differences" % (cmp_.get("n_sub", 0) + cmp_.get("n_indel", 0)) if cmp_["kind"] == "homolog" else ""
+    else:
+        muts = ", ".join(cmp_["mutations"])
+    if cmp_.get("n_ext") or cmp_.get("c_ext"):
+        extra = []
+        if cmp_["n_ext"]:
+            extra.append("%+d N-term" % cmp_["n_ext"])
+        if cmp_["c_ext"]:
+            extra.append("%+d C-term" % cmp_["c_ext"])
+        muts = (muts + "; " if muts else "") + ", ".join(extra)
+    conn.execute("UPDATE proteins SET parent_id=?, relation=?, mutations=?, identity=? WHERE id=?",
+                 (int(parent_id), rel, muts, cmp_.get("identity"), int(child_id)))
+
+
+_RELATION_OF = {"point_mutant": "mutant", "extension": "derivative", "truncation": "derivative",
+                "derivative": "derivative", "homolog": "homolog", "identical": "derivative",
+                "unrelated": "homolog"}
 
 
 @router.post("/protein/adopt")
@@ -2498,6 +2766,14 @@ def adopt_poi(body: AdoptBody):
                 continue
             loc = _locate_piece(kind, o.get("id"), o.get("start"), o.get("end"),
                                 o.get("strand", 1), poi, module_lib)
+            if not loc["ok"] and body.allow_mutants and body.protein_id:
+                # Compare against the PROTEIN's own sequence, not whatever the
+                # browser sent, so the mutations are named against the parent.
+                prow = conn.execute("SELECT protein_seq FROM proteins WHERE id=?",
+                                    (body.protein_id,)).fetchone()
+                if prow and prow["protein_seq"]:
+                    loc = _locate_piece(kind, o.get("id"), o.get("start"), o.get("end"),
+                                        o.get("strand", 1), prow["protein_seq"], module_lib, fuzzy=True)
             if loc["ok"]:
                 located.append((kind, o.get("id"), o.get("name") or "", loc))
             else:
@@ -2536,6 +2812,14 @@ def adopt_poi(body: AdoptBody):
             created = True
         row = dict(conn.execute("SELECT * FROM proteins WHERE id=?", (pid,)).fetchone())
         row = _refresh_row_stats(conn, row)
+        if created and body.parent_id:
+            par = conn.execute("SELECT id, protein_seq FROM proteins WHERE id=?", (body.parent_id,)).fetchone()
+            if not par:
+                conn.execute("DELETE FROM proteins WHERE id=?", (pid,))
+                conn.commit()
+                raise HTTPException(404, "The parent protein no longer exists")
+            _set_parent(conn, pid, par["id"], par["protein_seq"], row.get("protein_seq") or "", body.relation)
+            row = dict(conn.execute("SELECT * FROM proteins WHERE id=?", (pid,)).fetchone())
         poi_made = located[0][3].get("poi_protein") or poi
         if created and row.get("protein_seq") and row["protein_seq"] != poi_made:
             # The stored span must translate back to exactly this protein;
@@ -2551,7 +2835,8 @@ def adopt_poi(body: AdoptBody):
             n_added, why = (0, "annotation off")
             if body.annotate is not False:
                 try:
-                    n_added, why = _annotate_record(conn, kind, dna_id, row["name"],
+                    fname = row["name"] + ((" " + loc["mutations_text"]) if loc.get("mutations_text") else "")
+                    n_added, why = _annotate_record(conn, kind, dna_id, fname,
                                                     row.get("colour"), loc)
                 except Exception as e:
                     n_added, why = 0, "could not write the map: %s" % e
@@ -2643,7 +2928,8 @@ def protein_variants(protein_id: int):
                     "architecture": l.get("architecture") or "", "length": len(seq) or None,
                     "start": l.get("coding_start"), "end": l.get("coding_end"),
                     "strand": l.get("strand") or 1, "annotated": bool(l.get("annotated")),
-                    "has_sequence": bool(seq), "fold": _fold_state(conn, seq, protein_id)}
+                    "has_sequence": bool(seq), "fold": _fold_state(conn, seq, protein_id),
+                    "mutations": l.get("mutations") or "", "is_mutant": bool(l.get("mutations"))}
 
         items = [item(l, k, n) for (l, k, n) in rows]
         wt_row = next((i for i in items if i["label"] == "WT"), None)
@@ -2659,7 +2945,22 @@ def protein_variants(protein_id: int):
             wt["dna"] = {"link_id": None, "kind": pk, "id": p.get("dna_id"),
                          "name": (_get_dna_component(pk, p.get("dna_id")) or {}).get("name") or "",
                          "origin": True}
-    return {"wt": wt, "items": items}
+        parent = None
+        if p.get("parent_id"):
+            pr = conn.execute("SELECT id, name FROM proteins WHERE id=?", (p["parent_id"],)).fetchone()
+            if pr:
+                parent = {"id": pr["id"], "name": pr["name"], "relation": p.get("relation") or "",
+                          "mutations": p.get("mutations") or "", "identity": p.get("identity")}
+        children = []
+        for c_ in conn.execute("SELECT * FROM proteins WHERE parent_id=? ORDER BY name", (protein_id,)).fetchall():
+            c_ = dict(c_)
+            children.append({"id": c_["id"], "name": c_["name"], "relation": c_.get("relation") or "",
+                             "mutations": c_.get("mutations") or "", "identity": c_.get("identity"),
+                             "seq_len": c_.get("seq_len"), "colour": c_.get("colour") or "",
+                             "variant_count": conn.execute("SELECT COUNT(*) AS n FROM protein_links WHERE protein_id=?",
+                                                           (c_["id"],)).fetchone()["n"],
+                             "fold": _fold_state(conn, c_.get("protein_seq") or "", c_["id"])})
+    return {"wt": wt, "items": items, "parent": parent, "children": children}
 
 
 class FoldVariantBody(BaseModel):
@@ -2709,6 +3010,7 @@ def fold_variant(protein_id: int, body: FoldVariantBody):
 
 class FindVariantsBody(BaseModel):
     kinds: Optional[list] = None
+    include_mutants: Optional[bool] = True
 
 
 @router.post("/protein/proteins/{protein_id}/find-variants")
@@ -2744,18 +3046,131 @@ def find_variants(protein_id: int, body: FindVariantsBody):
         for e in _cds.collect_cds(rec, min_aa=max(10, len(poi)), include_unannotated=True):
             if e["aa_len"] < len(poi) - 1:
                 continue
-            if _mods.met_key(poi) not in e["protein"] and not any(
-                    _mods.met_key(poi) == _mods.met_key(m.get("protein")) for m in _mods.decompose(e["protein"], module_lib)["modules"]):
-                continue
-            loc = _locate_piece(rec["kind"], rec["id"], e.get("start"), e.get("end"),
-                                e.get("strand", 1), poi, module_lib)
-            if not loc["ok"]:
+            loc = None
+            if _mods.met_key(poi) in e["protein"] or any(
+                    _mods.met_key(poi) == _mods.met_key(m.get("protein"))
+                    for m in _mods.decompose(e["protein"], module_lib)["modules"]):
+                loc = _locate_piece(rec["kind"], rec["id"], e.get("start"), e.get("end"),
+                                    e.get("strand", 1), poi, module_lib)
+            if (not loc or not loc["ok"]) and body.include_mutants:
+                # Not an exact copy: is it a point mutant of it?
+                loc = _locate_piece(rec["kind"], rec["id"], e.get("start"), e.get("end"),
+                                    e.get("strand", 1), poi, module_lib, fuzzy=True)
+            if not loc or not loc["ok"]:
                 continue
             found.append({"kind": rec["kind"], "id": rec["id"], "name": rec["name"],
                           "use": rec.get("use") or rec.get("description") or "",
                           "architecture": loc["architecture"], "start": e.get("start"),
                           "end": e.get("end"), "strand": e.get("strand", 1),
+                          "mutant": bool(loc.get("mutant")), "mutations": loc.get("mutations_text") or "",
+                          "poi_protein": loc.get("poi_protein") or "",
                           "linked": (rec["kind"], rec["id"]) in have})
             break
-    found.sort(key=lambda f: (f["linked"], f["name"]))
+    found.sort(key=lambda f: (f["linked"], f["mutant"], f["name"]))
     return {"items": found, "scanned": scanned, "protein": p.get("name")}
+
+
+
+# ── The engineering tree ─────────────────────────────────────────────────────
+# Homologs sit at the top, point mutants under them, fusions (the DNA records)
+# under each. A parent link is just proteins.parent_id.
+
+class ParentBody(BaseModel):
+    parent_id: Optional[int] = None         # None = make it a root
+    relation: Optional[str] = None
+
+
+@router.put("/protein/proteins/{protein_id}/parent")
+def set_protein_parent(protein_id: int, body: ParentBody):
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        row = conn.execute("SELECT * FROM proteins WHERE id=?", (protein_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Protein not found")
+        if not body.parent_id:
+            conn.execute("UPDATE proteins SET parent_id=NULL, relation='', mutations='', identity=NULL WHERE id=?",
+                         (protein_id,))
+            conn.commit()
+            return {"ok": True, "parent_id": None}
+        par = conn.execute("SELECT * FROM proteins WHERE id=?", (body.parent_id,)).fetchone()
+        if not par:
+            raise HTTPException(404, "Parent protein not found")
+        _set_parent(conn, protein_id, par["id"], par["protein_seq"] or "", row["protein_seq"] or "", body.relation)
+        conn.commit()
+        out = dict(conn.execute("SELECT parent_id, relation, mutations, identity FROM proteins WHERE id=?",
+                                (protein_id,)).fetchone())
+    return {"ok": True, **out}
+
+
+class PromoteBody(BaseModel):
+    link_id: int
+    name: Optional[str] = ""
+
+
+@router.post("/protein/proteins/{protein_id}/promote")
+def promote_variant(protein_id: int, body: PromoteBody):
+    """Move a MUTANT row out of this protein's table into its own protein,
+    with its own card, structure and variants, still hanging off this one in
+    the tree. A small mutation that has turned into a project."""
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        _modules_ready(conn)
+        par = conn.execute("SELECT * FROM proteins WHERE id=?", (protein_id,)).fetchone()
+        if not par:
+            raise HTTPException(404, "Protein not found")
+        par = dict(par)
+        l = conn.execute("SELECT * FROM protein_links WHERE id=? AND protein_id=?", (body.link_id, protein_id)).fetchone()
+        if not l:
+            raise HTTPException(404, "That row is not in this protein's table")
+        l = dict(l)
+        if not l.get("mutations"):
+            raise HTTPException(400, "Only a mutant row can be moved out: a fusion of the same protein "
+                                     "has nothing to separate from it")
+        module_lib = _mods.load_modules(conn)
+        loc = _locate_piece((l["dna_kind"] or "").lower(), l["dna_id"], l.get("cds_start"), l.get("cds_end"),
+                            l.get("strand") or 1, par.get("protein_seq") or "", module_lib, fuzzy=True)
+        if not loc.get("ok") or not loc.get("mutant"):
+            raise HTTPException(400, "Could not find the mutant in that record any more: %s" % loc.get("reason", ""))
+        mutant_seq = loc["poi_protein"]
+        name = (body.name or "").strip() or ("%s %s" % (par["name"], loc["mutations_text"])).strip()
+    # Create the child as its own protein (adopt handles span, links, round-trip check)...
+    child = adopt_poi(AdoptBody(
+        poi_sequence=mutant_seq, name=name, project=par.get("project") or "", annotate=False,
+        parent_id=protein_id, relation="mutant",
+        occurrences=[{"kind": (l["dna_kind"] or "").lower(), "id": l["dna_id"],
+                      "start": l.get("cds_start"), "end": l.get("cds_end"), "strand": l.get("strand") or 1}]))
+    # ...then take the row out of this protein's table: it lives under the child now.
+    with get_db() as conn:
+        conn.execute("DELETE FROM protein_links WHERE id=?", (body.link_id,))
+        conn.commit()
+    return {"ok": True, "protein_id": child["protein_id"], "name": child["name"]}
+
+
+@router.get("/protein/tree")
+def protein_tree():
+    """Every protein with its parent and how it differs, plus its fusion rows,
+    so the page can draw and search the whole engineering tree in one go."""
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        rows = [dict(r) for r in conn.execute("SELECT * FROM proteins ORDER BY name").fetchall()]
+        links = {}
+        if _table_exists(conn, "protein_links"):
+            for l in conn.execute("SELECT * FROM protein_links ORDER BY id").fetchall():
+                links.setdefault(l["protein_id"], []).append(dict(l))
+        nodes = []
+        for r in rows:
+            fusions = []
+            for l in links.get(r["id"], []):
+                k = (l["dna_kind"] or "").lower()
+                nm = (_get_dna_component(k, l["dna_id"]) or {}).get("name") if k in DNA_KINDS else ""
+                fusions.append({"link_id": l["id"], "label": l.get("variant_label") or "unknown build",
+                                "kind": k, "id": l["dna_id"], "name": nm or "",
+                                "mutations": l.get("mutations") or "",
+                                "fold": _fold_state(conn, l.get("variant_seq") or "", r["id"])["state"]})
+            nodes.append({"id": r["id"], "name": r["name"], "parent_id": r.get("parent_id"),
+                          "relation": r.get("relation") or "", "mutations": r.get("mutations") or "",
+                          "identity": r.get("identity"), "seq_len": r.get("seq_len"),
+                          "colour": r.get("colour") or "",
+                          "fold": _fold_state(conn, r.get("protein_seq") or "", r["id"])["state"],
+                          "fusions": fusions})
+    return {"nodes": nodes}

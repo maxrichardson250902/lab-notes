@@ -1971,3 +1971,75 @@ Bulk add: new **gBlock use** column beside the plasmid use, cells wrap, the
 dialog is 1500px wide (was 980) and the list 72vh tall; cards show a
 "gBlock gMR24 — ..." line.
 <!-- END (gblock-use) -->
+
+<!-- BEGIN (engineering-tree) -->
+## The engineering tree: parents, mutants, homologs, promote
+
+**Model.** `proteins` gains `parent_id`, `relation` (mutant | homolog |
+derivative), `mutations`, `identity`. A protein is a node; its DNA records
+(fusions) are its `protein_links` rows. So the levels are homolog (root) ->
+mutant -> fusion records. `_set_parent` refuses a loop (walks up from the
+proposed parent) and computes relation/mutations/identity by comparison.
+Deleting a protein re-parents its children to ITS parent (or root); nothing
+dangles. `protein_links` gains `mutations`.
+
+**Comparison.** `_compare_proteins(ref, cand)` ignores the start Met on both,
+then: same length -> substitutions; otherwise a Biopython `PairwiseAligner`
+(BLOSUM62, gap -10/-0.5, FREE end gaps so an extension/truncation is not a
+pile of mismatches; `end_gap_score` with a fallback for older Biopython).
+Returns kind (identical | point_mutant | extension | truncation |
+derivative | homolog | unrelated), identity, mutations named on the REFERENCE
+("G31W", "del61-63", "ins80+AG"), and n_ext / c_ext. Homologs summarise as
+"N differences": a 44-item substitution list says nothing. **Numbering counts
+from the first residue after the start Met** (add 1 for Met-counting
+numbering); the UI says so in tooltips.
+
+**Where it shows.**
+- Scan cards: `near_library` (closest library protein by a 4-mer prefilter,
+  only the top 3 aligned) replaces the old "Similar to" banner: "Not the same
+  protein as X, but extension +2 aa at the C-terminus (98.8%)" with "Add as
+  related to X". This is why a 241 aa POI would not auto-link to a 238 aa
+  protein: auto-link is exact-sequence only, correctly.
+- Add dialog + bulk dialog: **Related to** select, preselected from
+  `near_library` when identity >= 50 and not unrelated.
+- Protein page: tree line (parent + Set parent), the table, a "Derived from
+  this protein" list. Find more records now also offers POINT MUTANTS
+  (`_locate_piece(..., fuzzy=True)`: same length, <= 8 substitutions, >= 95%):
+  **Add to table as mutant** (a link row labelled "E31W mutant . His6 fusion")
+  or **Own protein**. A mutant row has **Make its own protein**
+  (`POST /protein/proteins/{id}/promote`): creates a child with a parent link
+  via adopt and removes the row; fusions of the same protein cannot be promoted.
+- **Tree** mode: `GET /protein/tree`; search matches names, relations,
+  mutations, fusion labels and record names, expands ancestors and highlights.
+- Library cards show "mutant of X . E31W".
+
+**Not done**: homologs are linked by hand or by the Related-to default; there
+is no automatic family clustering. Mutants differing by indels or extensions
+are derived PROTEINS, never table rows.
+<!-- END (engineering-tree) -->
+
+<!-- BEGIN (gblock-match) -->
+## Golden Gate gBlocks match by protein, tolerating the overhang
+
+The gBlock use column was empty for real gBlocks. gblock-use indexed gBlocks
+by the EXACT POI key, but a Golden Gate gBlock's reading frame runs through its
+3' overhang (`AGGT` -> one extra Arg), so it encodes the protein plus a residue
+or two (89 aa vs the plasmid's 88). In the plasmid the same overhang becomes
+the scar, which is trimmed off. Exact equality never matched, and the earlier
+test used a clean gBlock with no overhang.
+
+`_gblocks_for(core)` now compares every gBlock ORF against the card's POI with
+`_compare_proteins` after a 4-mer prefilter, and accepts it via
+`_differs_only_at_ends`: no indels, <= 8 residues of net overhang, and at most
+3 substitutions that all sit within 4 residues of an end (the aligner can line
+an overhang residue up against the protein's last residue as a substitution).
+Anything deeper inside is a MUTATION and does not match: a point mutant's
+gBlock belongs on the mutant's own card. A single change within 4 residues of
+an end is indistinguishable from the overhang and is treated as the same
+protein. A `GSGS...` tail is a linker module, so it is stripped by `core_of`
+and still matches.
+
+The scan response has `gblocks_scanned`. The bulk dialog says WHY the gBlock
+column is empty: "No gBlocks were scanned ... tick gBlocks under Match against",
+or "N were scanned but none encode these proteins", or how many have a note.
+<!-- END (gblock-match) -->
