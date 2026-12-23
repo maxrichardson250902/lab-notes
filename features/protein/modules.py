@@ -57,10 +57,8 @@ ALIASES = {
     "FLAG": "FLAG-tag, DYKDDDDK, 3xFLAG",
     "Myc": "c-Myc, myc-tag",
     "HA": "HA-tag, haemagglutinin, hemagglutinin",
-    "TEV site": "TEV, TEV protease site, ENLYFQ, TEV cleavage",
-    "3C/PreScission": "3C, PreScission, HRV3C, HRV 3C",
-    "Thrombin": "thrombin site, LVPRGS",
-    "Enterokinase": "EK, enteropeptidase",
+    "V5": "V5-tag",
+    "S-tag": "S tag",
     "Avi": "AviTag, BirA site",
     "S-tag": "S tag",
     "V5": "V5-tag",
@@ -96,7 +94,7 @@ BUILTIN = [
     ("TEV site",   "protease", "ENLYFQ",     0, "Cuts after Q; ENLYFQ/G or /S"),
     ("3C/PreScission", "protease", "LEVLFQGP", 0, "Cuts between Q and G"),
     ("Thrombin",   "protease", "LVPRGS",     0, "Cuts between R and G"),
-    ("Enterokinase", "protease", "DDDDK",    0, "Cuts after K"),
+    ("Enterokinase", "protease", "DDDDK",     0, "Cuts after K"),
     ("Sortase",    "protease", "LPETGG",     0, ""),
     ("GS linker",  "linker",   "GGGGS",      0, "Repeat unit"),
     ("GSG linker", "linker",   "GSGSGS",     0, ""),
@@ -174,6 +172,13 @@ def decompose(protein, modules, min_core=20):
     `downstream_of_protease` and `preceded_by`, and the caller can show
     and add each one on its own instead of guessing which one is meant.
 
+    A trailing "AR" directly in front of an affinity tag is a cloning
+    scar, not protein: it is trimmed from the segment (so the core is the
+    100-aa protein, not the 102-aa scarred form) and recorded on the
+    segment as `scar` / `scar_len` / `raw_end` / `next_module` /
+    `next_module_len`, so the UI can still show the scarred and tagged
+    forms.
+
     Overlaps are resolved longest-first, which is why `load_modules`
     orders by length: His8 wins over His6 at the same position, and a
     carrier wins over a linker that happens to sit inside it.
@@ -212,6 +217,25 @@ def decompose(protein, modules, min_core=20):
     if pos < len(protein):
         gaps.append((pos, len(protein)))
     gaps = [g for g in gaps if (g[1] - g[0]) >= min_core]
+    # Cloning scars: a trailing "AR" left by the assembly method, sitting
+    # directly in front of an affinity tag. Hard-coded on purpose — it is
+    # the scar this lab's constructs carry, and the protein of interest is
+    # the stretch BEFORE it (100 aa, not 102). Trim it from the segment so
+    # the core, the map and "Add to library" all use the clean protein;
+    # the segment keeps scar / raw_end / next_module so the UI can still
+    # show the scarred and tagged forms. Only in front of a tag module: an
+    # "AR" before a protease site, or at the very end of the chain, is
+    # sequence, not a scar.
+    hit_by_start = {h["start"]: h for h in kept}
+    scar_info = {}
+    for gi, (s, e) in enumerate(gaps):
+        nxt = hit_by_start.get(e)
+        if (nxt and nxt.get("category") == "tag" and e - s - 2 >= min_core
+                and protein[e - 2:e] == "AR"):
+            scar_info[gi] = {"scar": "AR", "scar_len": 2, "raw_end": e,
+                             "next_module": nxt["name"],
+                             "next_module_len": nxt["end"] - nxt["start"]}
+            gaps[gi] = (s, e - 2)
     core_idx = (max(range(len(gaps)), key=lambda i: gaps[i][1] - gaps[i][0])
                 if gaps else -1)
     core_start, core_end = gaps[core_idx] if core_idx >= 0 else (0, 0)
@@ -240,6 +264,7 @@ def decompose(protein, modules, min_core=20):
         for h in kept:
             if h["end"] <= s:
                 preceded_by = h["name"]
+        info = scar_info.get(idx, {})
         segments.append({
             "start": s + 1, "end": e, "length": e - s,
             "protein": protein[s:e],
@@ -247,6 +272,11 @@ def decompose(protein, modules, min_core=20):
             "downstream_of_protease": any(
                 h.get("category") == "protease" and h["end"] <= s for h in kept),
             "preceded_by": preceded_by,
+            "scar": info.get("scar", ""),
+            "scar_len": info.get("scar_len", 0),
+            "raw_end": info.get("raw_end", e),
+            "next_module": info.get("next_module", ""),
+            "next_module_len": info.get("next_module_len", 0),
         })
 
     parts = []
@@ -256,6 +286,9 @@ def decompose(protein, modules, min_core=20):
         parts.append((seg["start"] - 1,
                       "POI(%d aa)" % seg["length"] if seg["is_core"]
                       else "%d aa" % seg["length"]))
+        if seg.get("scar"):
+            # The scar sits between the trimmed segment and the tag.
+            parts.append((seg["end"], "AR scar"))
     parts.sort()
     architecture = " - ".join(p[1] for p in parts)
 
