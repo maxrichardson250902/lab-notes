@@ -60,6 +60,8 @@ var _prCds = { running: false, result: null, error: null, seqFor: null,
 var _prPdbHits = null, _prPdbTotal = null, _prBoltzCds = null;
 var _prModules = { items: null, open: false };
 var _prLlm = { busy: false, byKey: {}, note: '' };
+// The engineering tree: homologs at the top, mutants under them, fusions under each.
+var _prTree = { nodes: null, q: '', open: {}, all: false };
 var _prAnno = { lastRev: null, lastLabel: '', history: null, forKey: null };
 
 var _prCols = 6;
@@ -168,12 +170,20 @@ async function renderProtein(el) {
   h += '<div class="pr-top">';
   h += '<h2 class="pr-title">Protein</h2>';
   h += '<span class="pr-modes">';
-  [['library', 'Library'], ['cds', 'CDS scan']].forEach(function(m) {
+  [['library', 'Library'], ['tree', 'Tree'], ['cds', 'CDS scan']].forEach(function(m) {
     h += '<button class="pr-tog' + (_prMode === m[0] ? ' on' : '') + '" data-act="mode" data-val="' + m[0] + '">' + m[1] + '</button>';
   });
   h += '</span>';
   if (_prMode === 'library') h += '<div class="pr-count">' + _pr.filtered.length + ' of ' + _pr.proteins.length + '</div>';
   h += '</div>';
+
+  if (_prMode === 'tree') {
+    h += _prTreeViewHTML() + '</div>';
+    el.innerHTML = h + _prStyles();
+    _prBindRoot();
+    _prTreeBind();
+    return;
+  }
 
   if (_prMode === 'cds') {
     h += _prCdsViewHTML() + '</div>';
@@ -255,6 +265,11 @@ function _prCardHTML(p) {
   if (p.project) sub.push(esc(p.project));
   if (p.dna_kind) sub.push(esc(p.dna_kind) + ' #' + esc(String(p.dna_id)));
   h += '<div class="pr-card-sub">' + (sub.join(' \u00b7 ') || '<span class="muted">no DNA linked</span>') + '</div>';
+  if (p.parent_id) {
+    var par = _pr.proteins.filter(function(x) { return x.id === p.parent_id; })[0];
+    h += '<div class="pr-card-sub" title="Its place in the engineering tree">\u21b3 ' + esc(p.relation || 'derived') + ' of ' + esc(par ? par.name : '#' + p.parent_id) +
+         (p.mutations ? ' \u00b7 ' + esc(p.mutations.length > 30 ? p.mutations.slice(0, 29) + '\u2026' : p.mutations) : '') + '</div>';
+  }
   h += '</div>';
   h += '<button class="pr-x" data-act="delete" data-id="' + p.id + '" title="Delete">\u00d7</button>';
   h += '</div>';
@@ -1493,8 +1508,19 @@ function _prCdsItemHTML(it) {
          '<button class="pr-btn" data-act="cds-seq" data-key="' + esc(it.key) + '">' + (open ? 'Hide map' : 'Map') + '</button></div>';
   }
   // Only worth a banner when it is a near miss, not an exact piece match.
+  var nl = it.near_library, nearShown = false;
+  if (nl && !anyLib && nl.kind !== 'unrelated') {
+    nearShown = true;
+    var poiSeg = _prCardPoi(it);
+    h += '<div class="pr-known pr-near"><i style="background:' + (nl.colour || '#8a7f72') + '"></i>' +
+         '<span>Not the same protein as <strong>' + esc(nl.name) + '</strong>, but <span class="pr-chip pr-rel-' + (nl.kind === 'point_mutant' ? 'mutant' : (nl.kind === 'homolog' ? 'homolog' : 'derivative')) + '">' + esc((nl.kind || '').replace('_', ' ')) + '</span> ' +
+         '<span class="pr-tn-mut" title="Numbered from the first residue after the start Met">' + esc(nl.summary) + '</span> <span class="muted pr-hint">' + nl.identity + '% identical</span></span>' +
+         '<span class="pr-spacer"></span>' +
+         (poiSeg ? '<button class="pr-btn primaryish" data-act="cds-adopt" data-key="' + esc(it.key) + '" data-aa="' + poiSeg.aa_start + '" title="Add it as its own protein, related to ' + esc(nl.name) + '">Add as related to ' + esc(nl.name) + '</button>' : '') +
+         '<button class="pr-btn" data-act="open-protein" data-id="' + nl.id + '">Open ' + esc(nl.name) + '</button></div>';
+  }
   var lm = it.library_match;
-  if (lm && !anyLib) {
+  if (lm && !anyLib && !nearShown) {
     h += '<div class="pr-known"><i style="background:' + (lm.colour || '#8a7f72') + '"></i>Similar to <strong>' + esc(lm.name) + '</strong> in your library' +
          '<span class="pr-chip">' + esc(lm.relation) + (lm.identity_percent ? ' \u00b7 ' + lm.identity_percent + '%' : '') + '</span>' +
          '<span class="pr-spacer"></span><button class="pr-btn" data-act="open-protein" data-id="' + lm.id + '">Open it</button></div>';
@@ -1691,6 +1717,12 @@ function _prAddDialog(o) {
       }
       h += '<label class="pr-label" style="margin-top:.6rem">Project</label>' +
            '<input id="pr-dlg-proj" class="pr-input pr-dlg-wide" list="global-projects" value="' + esc(o.project || '') + '">';
+      if ((o.parents || []).length) {
+        h += '<label class="pr-label" style="margin-top:.6rem">Related to <span class="muted pr-hint">(its parent in the engineering tree)</span></label>' +
+             '<select id="pr-dlg-parent" class="pr-input pr-dlg-wide"><option value="">None \u2014 a new root protein</option>';
+        o.parents.forEach(function(pp) { h += '<option value="' + pp.id + '"' + (o.parentId === pp.id ? ' selected' : '') + '>' + esc(pp.name) + '</option>'; });
+        h += '</select>' + (o.parentNote ? '<div class="muted pr-hint" style="margin-top:.25rem">' + esc(o.parentNote) + '</div>' : '');
+      }
     }
     h += '<div class="pr-label" style="margin-top:.7rem">' + o.records.length + ' record' + (o.records.length === 1 ? '' : 's') + ' will be linked</div><div class="pr-dlg-recs">';
     o.records.forEach(function(r) {
@@ -1707,7 +1739,8 @@ function _prAddDialog(o) {
     function accept() {
       var nm = nameBox ? nameBox.value.trim() : '';
       if (!linking && !nm) { nameBox.focus(); nameBox.classList.add('bad'); return; }
-      finish({ name: nm, project: (bg.querySelector('#pr-dlg-proj') || {}).value || '' });
+      finish({ name: nm, project: (bg.querySelector('#pr-dlg-proj') || {}).value || '',
+               parent_id: Number((bg.querySelector('#pr-dlg-parent') || {}).value) || null });
     }
     function onKey(e) {
       if (e.key === 'Escape') finish(null);
@@ -1743,15 +1776,22 @@ function _prNewCandidates() {
 
 function _prBulkAddDialog(rows) {
   var real = rows.filter(function(r) { return !r.junk; }).length;
+  var parentOpts = _prParentChoices();
   return new Promise(function(resolve) {
     var bg = document.createElement('div');
     bg.className = 'pr-modal-bg';
     var h = '<div class="pr-modal pr-modal-wide" role="dialog"><div class="pr-modal-h">Add <span id="pr-bulk-n">' + real + '</span> proteins to the library</div>';
+    // An empty gBlock column should say WHY, not just show dashes.
+    var scanned = (_prCds.result && _prCds.result.gblocks_scanned) || 0;
+    var withGb = rows.filter(function(r) { return !r.junk && (r.it.gblocks || []).some(function(g) { return g.use; }); }).length;
+    if (!scanned) h += '<div class="pr-warn" style="margin:-.3rem 0 .5rem">No gBlocks were scanned, so there are no gBlock notes to suggest from. Tick <strong>gBlocks</strong> under More options \u2192 Match against, then scan again.</div>';
+    else if (!withGb) h += '<div class="pr-warn" style="margin:-.3rem 0 .5rem">' + scanned + ' gBlocks were scanned, but none encodes these proteins, or the ones that do have no use note.</div>';
+    else h += '<div class="muted pr-hint" style="margin:-.3rem 0 .5rem">' + withGb + ' of ' + real + ' have a gBlock note (a Golden Gate gBlock matches even though its overhang adds a residue or two).</div>';
     if (rows.length > real) h += '<div class="muted pr-hint" style="margin:-.3rem 0 .5rem">' + (rows.length - real) + ' more at the bottom look like the same DNA read in another frame, so they are unticked.</div>';
     h += '<div class="pr-row" style="margin-bottom:.4rem"><button type="button" class="pr-linkbtn" data-b="all">Select all</button>' +
          '<button type="button" class="pr-linkbtn" data-b="none">None</button>' +
          '<span class="muted pr-hint">Enter moves to the next name. Click a name box for other suggestions.</span></div>';
-    h += '<div class="pr-bulk"><table class="pr-bulk-t"><thead><tr><th></th><th>Records</th><th>gBlock use</th><th>Plasmid use</th><th>aa</th><th>Name</th></tr></thead><tbody>';
+    h += '<div class="pr-bulk"><table class="pr-bulk-t"><thead><tr><th></th><th>Records</th><th>gBlock use</th><th>Plasmid use</th><th>aa</th><th>Name</th><th>Related to</th></tr></thead><tbody>';
     rows.forEach(function(r, i) {
       var it = r.it, occ = it.occurrences || [];
       var recs = occ.slice(0, 2).map(function(o) { return o.name || (o.kind + ' #' + o.id); }).join(', ') + (occ.length > 2 ? ' +' + (occ.length - 2) : '');
@@ -1767,13 +1807,17 @@ function _prBulkAddDialog(rows) {
           (gbs.length > 2 ? '<div class="muted">+' + (gbs.length - 2) + ' more</div>' : '')
         : '<span class="muted">\u2014</span>';
       var gbTip = gbs.map(function(g) { return g.name + ': ' + g.use; }).join('\n');
+      var nr = it.near_library, nrOk = nr && nr.kind !== 'unrelated' && nr.identity >= 50;
+      var parentCell = '<select class="pr-input pr-bulk-parent" title="' + esc(nr ? 'Closest in the library: ' + nr.name + ' \u2014 ' + nr.summary + ' (' + nr.identity + '%)' : 'Nothing close in the library') + '">' +
+        '<option value="">\u2014</option>' + parentOpts.map(function(pp) { return '<option value="' + pp.id + '"' + (nrOk && nr.id === pp.id ? ' selected' : '') + '>' + esc(pp.name) + '</option>'; }).join('') + '</select>';
       h += '<tr data-i="' + i + '"' + (r.junk ? ' class="pr-bulk-junk"' : '') + '><td><input type="checkbox" class="pr-bulk-on"' + (r.junk ? '' : ' checked') + '></td>' +
            '<td title="' + esc(tip) + '">' + esc(recs) + '</td>' +
            '<td class="pr-bulk-gb" title="' + esc(gbTip) + '">' + gbCell + '</td>' +
            '<td class="pr-bulk-use" title="' + esc(use) + '">' + esc(use) + '</td>' +
            '<td class="muted">' + r.seg.length + '</td>' +
            '<td><input class="pr-input pr-bulk-name" list="pr-bulk-dl-' + i + '" value="' + esc(first) + '" placeholder="name">' +
-           '<datalist id="pr-bulk-dl-' + i + '">' + opts.map(function(n) { return '<option value="' + esc(n) + '">'; }).join('') + '</datalist></td></tr>';
+           '<datalist id="pr-bulk-dl-' + i + '">' + opts.map(function(n) { return '<option value="' + esc(n) + '">'; }).join('') + '</datalist></td>' +
+           '<td>' + parentCell + '</td></tr>';
     });
     h += '</tbody></table></div>';
     h += '<label class="pr-check" style="margin-top:.6rem"><input type="checkbox" id="pr-bulk-annot"> Also write each protein\u2019s tags and scar onto its records\u2019 maps <span class="muted pr-hint">(a restore point is saved first for every file)</span></label>';
@@ -1794,7 +1838,8 @@ function _prBulkAddDialog(rows) {
         var inp = tr.querySelector('.pr-bulk-name'), nm = inp.value.trim();
         inp.classList.toggle('bad', !nm);
         if (!nm) { bad = bad || inp; return; }
-        picks.push({ row: rows[Number(tr.getAttribute('data-i'))], name: nm });
+        picks.push({ row: rows[Number(tr.getAttribute('data-i'))], name: nm,
+                     parent_id: Number((tr.querySelector('.pr-bulk-parent') || {}).value) || null });
       });
       if (bad) { bad.focus(); return; }
       if (!picks.length) { finish(null); return; }
@@ -1833,7 +1878,7 @@ async function _prBulkAdd() {
     try {
       var r = await api('POST', '/api/protein/adopt', {
         poi_sequence: pk.row.seg.protein, name: pk.name, project: it.source.project || '',
-        annotate: choice.annotate,
+        annotate: choice.annotate, parent_id: pk.parent_id || null,
         occurrences: (it.occurrences || []).map(function(o) { return { kind: o.kind, id: o.id, start: o.start, end: o.end, strand: o.strand }; })
       });
       pk.row.seg.library = { id: r.protein_id, name: r.name, colour: '', all_linked: true, all_annotated: !!choice.annotate };
@@ -1846,6 +1891,113 @@ async function _prBulkAdd() {
   _pr.loaded = false;
   await _prLoadAll();
   await renderProtein(document.getElementById('content'));
+}
+
+// ── The tree ─────────────────────────────────────────────────────────────
+async function _prLoadTree() {
+  try { _prTree.nodes = (await api('GET', '/api/protein/tree')).nodes || []; }
+  catch (e) { _prTree.nodes = []; toast('Could not load the tree: ' + (e.message || e), true); }
+  await renderProtein(document.getElementById('content'));
+}
+
+function _prHl(text, q) {
+  text = String(text == null ? '' : text);
+  if (!q) return esc(text);
+  var at = text.toLowerCase().indexOf(q);
+  if (at < 0) return esc(text);
+  return esc(text.slice(0, at)) + '<mark>' + esc(text.slice(at, at + q.length)) + '</mark>' + esc(text.slice(at + q.length));
+}
+
+function _prRelChip(n) {
+  if (!n.parent_id && !n.relation) return '';
+  var label = n.relation === 'homolog' && n.identity ? 'homolog ' + Math.round(n.identity) + '%' : (n.relation || 'derived');
+  return '<span class="pr-chip pr-rel-' + esc(n.relation || 'x') + '">' + esc(label) + '</span>';
+}
+
+function _prFoldChip(state) {
+  return state === 'done' ? '<span class="pr-chip ok">folded</span>'
+       : state === 'busy' ? '<span class="pr-chip run">folding\u2026</span>'
+       : '<span class="pr-chip">not folded</span>';
+}
+
+function _prTreeBodyHTML() {
+  var nodes = _prTree.nodes || [];
+  if (!nodes.length) return '<div class="pr-empty">No proteins yet. Add some from the CDS scan.</div>';
+  var q = (_prTree.q || '').trim().toLowerCase();
+  var by = {}, kids = {};
+  nodes.forEach(function(n) { by[n.id] = n; });
+  nodes.forEach(function(n) {
+    var up = (n.parent_id && by[n.parent_id]) ? n.parent_id : 0;
+    (kids[up] = kids[up] || []).push(n);
+  });
+  function selfHit(n) { return !!q && [n.name, n.relation, n.mutations].join(' ').toLowerCase().indexOf(q) >= 0; }
+  function fusHit(f) { return !!q && [f.label, f.name, f.mutations, f.kind].join(' ').toLowerCase().indexOf(q) >= 0; }
+  var vis = {};
+  function calc(n) {
+    var v = selfHit(n) || (n.fusions || []).some(fusHit);
+    (kids[n.id] || []).forEach(function(c) { if (calc(c)) v = true; });
+    vis[n.id] = v; return v;
+  }
+  (kids[0] || []).forEach(calc);
+
+  var shown = 0;
+  function row(n, depth) {
+    if (q && !vis[n.id]) return '';
+    shown++;
+    var kc = kids[n.id] || [], fus = n.fusions || [];
+    var open = q ? true : (_prTree.all || !!_prTree.open[n.id]);
+    var h = '<div class="pr-tn' + (q && !selfHit(n) ? ' dim' : '') + '" style="margin-left:' + (depth * 1.5) + 'rem">';
+    h += (kc.length || fus.length)
+      ? '<button class="pr-tn-c" data-act="tree-toggle" data-id="' + n.id + '">' + (open ? '\u25be' : '\u25b8') + '</button>'
+      : '<span class="pr-tn-c"></span>';
+    h += '<i class="pr-tn-dot" style="background:' + (n.colour || '#8a7f72') + '"></i>';
+    h += '<button class="pr-tn-name" data-act="open-protein" data-id="' + n.id + '">' + _prHl(n.name, q) + '</button>';
+    h += _prRelChip(n);
+    if (n.mutations) h += '<span class="pr-tn-mut" title="' + esc(n.mutations) + '">' + _prHl(n.mutations.length > 44 ? n.mutations.slice(0, 43) + '\u2026' : n.mutations, q) + '</span>';
+    h += '<span class="muted pr-hint">' + (n.seq_len || '?') + ' aa</span>';
+    h += _prFoldChip(n.fold);
+    if (fus.length) h += '<span class="pr-chip" title="DNA records carrying this protein">' + fus.length + ' record' + (fus.length === 1 ? '' : 's') + '</span>';
+    if (kc.length) h += '<span class="pr-chip">' + kc.length + ' derived</span>';
+    h += '</div>';
+    if (open) {
+      fus.forEach(function(f) {
+        if (q && !selfHit(n) && !fusHit(f)) return;
+        h += '<div class="pr-tf" style="margin-left:' + ((depth + 1) * 1.5) + 'rem"><span class="pr-var-ind">\u21b3</span>' +
+             '<span>' + _prHl(f.label, q) + '</span><span class="muted pr-hint">' + _prHl(f.name || (f.kind + ' #' + f.id), q) + '</span>' +
+             (f.mutations ? '<span class="pr-tn-mut">' + _prHl(f.mutations, q) + '</span>' : '') + _prFoldChip(f.fold) + '</div>';
+      });
+      kc.forEach(function(c) { h += row(c, depth + 1); });
+    }
+    return h;
+  }
+  var out = (kids[0] || []).map(function(n) { return row(n, 0); }).join('');
+  if (q && !shown) return '<div class="pr-empty">Nothing matches \u201c' + esc(_prTree.q) + '\u201d. Searches names, mutations, fusions and record names.</div>';
+  return out;
+}
+
+function _prTreeViewHTML() {
+  var nodes = _prTree.nodes, roots = 0, recs = 0;
+  (nodes || []).forEach(function(n) { if (!n.parent_id) roots++; recs += (n.fusions || []).length; });
+  var h = '<div class="pr-scanbox pr-scanbar">';
+  h += '<input id="pr-tree-q" class="pr-input" style="min-width:20rem;flex:1" placeholder="Search names, mutations (G31W), fusions (His6), records\u2026" value="' + esc(_prTree.q) + '">';
+  h += '<button class="pr-btn" data-act="tree-all">Expand all</button><button class="pr-btn" data-act="tree-none">Collapse all</button>';
+  h += '<span class="muted pr-hint">' + (nodes ? nodes.length + ' proteins \u00b7 ' + roots + ' root' + (roots === 1 ? '' : 's') + ' \u00b7 ' + recs + ' DNA records' : 'loading\u2026') + '</span></div>';
+  h += '<div class="pr-treehelp muted pr-hint">Homologs at the top, mutants and other derivatives under them, and under each the DNA records that carry it (fusions). ' +
+       'Mutation numbers count from the first residue after the start Met.</div>';
+  h += '<div id="pr-tree-body" class="pr-tree">' + (nodes ? _prTreeBodyHTML() : '<div class="muted pr-hint">Loading\u2026</div>') + '</div>';
+  return h;
+}
+
+// Typing filters in place: re-rendering the page would drop focus.
+function _prTreeBind() {
+  var q = document.getElementById('pr-tree-q');
+  if (!q || q._bound) return;
+  q._bound = true;
+  q.addEventListener('input', function() {
+    _prTree.q = q.value;
+    var b = document.getElementById('pr-tree-body');
+    if (b) b.innerHTML = _prTreeBodyHTML();
+  });
 }
 
 // Cards whose protein is already in the library but whose records are not
@@ -1902,9 +2054,17 @@ async function _prAdopt(key, aaStart) {
   var sgl = _prLlm.byKey[it.key];
   if (sgl && sgl.name) options.unshift({ name: sgl.name, source: 'LLM suggestion' });
   if (seg.role === 'carrier' && seg.carrier_name) options.unshift({ name: seg.carrier_name, source: 'carrier name' });
+  // The closest protein already in the library, and how this one differs. A
+  // mutant, extension or homolog should hang off it rather than start a
+  // separate, unrelated root.
+  var near = !seg.library ? it.near_library : null;
+  var nearOk = near && near.kind !== 'unrelated' && near.identity >= 50;
   var choice = await _prAddDialog({
     libraryName: seg.library ? seg.library.name : '',
     options: options,
+    parents: seg.library ? [] : _prParentChoices(),
+    parentId: nearOk ? near.id : null,
+    parentNote: near ? 'Differs from ' + near.name + ': ' + near.summary + ' (' + near.identity + '% identical). The relation and differences are worked out for you.' : '',
     project: it.source.project || '',
     records: (it.occurrences || []).map(function(o) {
       return { label: (o.name || (o.kind + ' #' + o.id)), arch: o.architecture || '' };
@@ -1915,7 +2075,8 @@ async function _prAdopt(key, aaStart) {
   try {
     var r = await api('POST', '/api/protein/adopt', {
       poi_sequence: seg.protein, occurrences: occs, name: name,
-      project: choice.project || '', protein_id: seg.library ? seg.library.id : null, annotate: true
+      project: choice.project || '', protein_id: seg.library ? seg.library.id : null, annotate: true,
+      parent_id: seg.library ? null : (choice.parent_id || null)
     });
     seg.library = { id: r.protein_id, name: r.name, colour: (seg.library && seg.library.colour) || '', all_linked: true, all_annotated: true };
     var msg = (r.created ? 'Added ' : 'Linked ') + r.name + ' \u00b7 ' + r.linked.length + ' record' + (r.linked.length === 1 ? '' : 's') +
@@ -1964,26 +2125,116 @@ async function _prLoadVariants(id) {
   try {
     var d = await api('GET', '/api/protein/proteins/' + id + '/variants');
     var wt = d.wt, items = d.items || [], anyBusy = wt.fold.state === 'busy';
-    var h = '<table class="dna-table pr-log pr-vartable"><thead><tr><th>Variant</th><th>Built as</th><th>DNA file</th><th>Folded</th><th></th></tr></thead><tbody>';
+    var h = _prTreeLineHTML(id, d.parent);
+    h += '<table class="dna-table pr-log pr-vartable"><thead><tr><th>Variant</th><th>Built as</th><th>DNA file</th><th>Folded</th><th></th></tr></thead><tbody>';
     h += '<tr class="pr-wt"><td><strong>WT</strong> <span class="pr-chip ok">base</span><div class="muted pr-hint">' + esc(wt.name || '') + ' \u00b7 ' + wt.length + ' aa</div></td>' +
          '<td>' + wt.length + ' aa, no tags</td><td>' + _prDnaCell(wt.dna) + '</td><td>' + _prFoldCell(wt.fold, id, null, wt.length > 0) + '</td><td></td></tr>';
     items.forEach(function(v) {
       if (v.fold.state === 'busy') anyBusy = true;
-      h += '<tr><td><span class="pr-var-ind">\u21b3</span> ' + esc(v.label) +
+      h += '<tr' + (v.is_mutant ? ' class="pr-mutrow"' : '') + '><td><span class="pr-var-ind">\u21b3</span> ' + esc(v.label) +
            '<div class="muted pr-hint">' + (v.length ? v.length + ' aa' : '') + '</div></td>' +
            '<td>' + esc((v.architecture || '').replace(/ - /g, ' \u2013 ') || '\u2014') + '</td>' +
            '<td>' + _prDnaCell({ kind: v.kind, id: v.id, name: v.name }) + (v.annotated ? ' <span class="pr-chip ok" title="Tags and scar are annotated on this map">annotated</span>' : '') + '</td>' +
            '<td>' + _prFoldCell(v.fold, id, v.link_id, v.has_sequence) + '</td>' +
-           '<td><button class="pr-btn" data-act="var-unlink" data-id="' + id + '" data-link="' + v.link_id + '">Unlink</button></td></tr>';
+           '<td>' + (v.is_mutant ? '<button class="pr-btn primaryish" data-act="var-promote" data-id="' + id + '" data-link="' + v.link_id + '" title="Give this mutant its own card, structure and variants. It stays under this protein in the tree.">Make its own protein</button> ' : '') +
+           '<button class="pr-btn" data-act="var-unlink" data-id="' + id + '" data-link="' + v.link_id + '">Unlink</button></td></tr>';
     });
     if (!items.length) h += '<tr><td colspan="5" class="muted pr-hint">No variants yet. Scan for this protein, or use Find more records.</td></tr>';
-    h += '</tbody></table><div id="pr-var-cands">' + _prCandidatesHTML(id) + '</div>';
+    h += '</tbody></table>';
+    h += _prChildrenHTML(d.children || []);
+    h += '<div id="pr-var-cands">' + _prCandidatesHTML(id) + '</div>';
+    (d.children || []).forEach(function(c) { if (c.fold && c.fold.state === 'busy') anyBusy = true; });
     box.innerHTML = h;
     // Poll while something is folding, so Fold turns into Open by itself.
     if (anyBusy) _prVar.timer = setTimeout(function() {
       if (document.getElementById('pr-variants')) _prLoadVariants(id);
     }, 15000);
   } catch (e) { box.innerHTML = '<div class="muted pr-hint">Could not load variants: ' + esc(e.message || '') + '</div>'; }
+}
+
+// Where this protein sits in the tree, and the controls to change it.
+function _prTreeLineHTML(id, parent) {
+  var others = _pr.proteins.filter(function(x) { return x.id !== id; })
+    .sort(function(a, b) { return (a.name || '').localeCompare(b.name || ''); });
+  var h = '<div class="pr-treeline">';
+  if (parent) {
+    h += '<span class="pr-chip pr-rel-' + esc(parent.relation || 'x') + '">' + esc(parent.relation || 'derived') + '</span> of ' +
+         '<button class="pr-linkbtn" data-act="open-protein" data-id="' + parent.id + '">' + esc(parent.name) + '</button>' +
+         (parent.mutations ? ' <span class="pr-tn-mut" title="Numbered from the first residue after the start Met">' + esc(parent.mutations) + '</span>' : '') +
+         (parent.identity ? ' <span class="muted pr-hint">' + Number(parent.identity).toFixed(1) + '% identical</span>' : '');
+  } else {
+    h += '<span class="muted">Root protein (no parent)</span>';
+  }
+  h += '<span class="pr-spacer"></span><select id="pr-parent-sel" class="pr-select" title="The protein this one is a mutant, homolog or derivative of"><option value="">\u2014 no parent (root) \u2014</option>';
+  others.forEach(function(o) { h += '<option value="' + o.id + '"' + (parent && parent.id === o.id ? ' selected' : '') + '>' + esc(o.name) + '</option>'; });
+  h += '</select><button class="pr-btn" data-act="parent-save" data-id="' + id + '">Set parent</button></div>';
+  return h;
+}
+
+function _prChildrenHTML(children) {
+  if (!children.length) return '';
+  var h = '<div class="pr-sec" style="margin-top:.8rem">Derived from this protein</div>' +
+          '<table class="dna-table pr-log"><thead><tr><th>Protein</th><th>Relation</th><th>Differences</th><th>Folded</th><th>Records</th><th></th></tr></thead><tbody>';
+  children.forEach(function(c) {
+    h += '<tr><td><button class="pr-linkbtn" data-act="open-protein" data-id="' + c.id + '">' + esc(c.name) + '</button><div class="muted pr-hint">' + (c.seq_len || '?') + ' aa</div></td>' +
+         '<td><span class="pr-chip pr-rel-' + esc(c.relation || 'x') + '">' + esc(c.relation === 'homolog' && c.identity ? 'homolog ' + Math.round(c.identity) + '%' : (c.relation || 'derived')) + '</span></td>' +
+         '<td>' + (c.mutations ? '<span class="pr-tn-mut">' + esc(c.mutations) + '</span>' : '<span class="muted">\u2014</span>') + '</td>' +
+         '<td>' + _prFoldChip(c.fold && c.fold.state) + '</td><td>' + c.variant_count + '</td>' +
+         '<td><button class="pr-btn" data-act="open-protein" data-id="' + c.id + '">Open</button></td></tr>';
+  });
+  return h + '</tbody></table>';
+}
+
+async function _prSetParent(id) {
+  var sel = document.getElementById('pr-parent-sel');
+  try {
+    var r = await api('PUT', '/api/protein/proteins/' + id + '/parent', { parent_id: sel && sel.value ? Number(sel.value) : null });
+    toast(r.parent_id ? 'Parent set \u00b7 ' + (r.relation || '') + (r.mutations ? ' \u00b7 ' + r.mutations : '') : 'Now a root protein');
+    _pr.loaded = false; await _prLoadAll();
+    await renderProtein(document.getElementById('content'));
+  } catch (e) { toast('Could not set the parent: ' + (e.message || e), true); }
+}
+
+async function _prPromote(id, linkId) {
+  var p = _prById(id);
+  if (!confirm('Give this mutant its own protein card?\n\nIt keeps its DNA record, gets its own structure and variants table, and stays under "' + (p ? p.name : 'this protein') + '" in the tree.')) return;
+  try {
+    var r = await api('POST', '/api/protein/proteins/' + id + '/promote', { link_id: Number(linkId) });
+    toast('Created ' + r.name + ' \u2014 opening it');
+    _pr.loaded = false; await _prLoadAll();
+    _pr.openId = r.protein_id;
+    await renderProtein(document.getElementById('content'));
+  } catch (e) { toast('Could not move it out: ' + (e.message || e), true); }
+}
+
+// A mutant found by Find more records, added as its OWN protein straight away.
+async function _prCandidateOwn(id, idx) {
+  var p = _prById(id), c = (_prVar.cands || [])[idx];
+  if (!p || !c) return;
+  var choice = await _prAddDialog({
+    libraryName: '', project: p.project || '',
+    options: [{ name: (p.name + ' ' + (c.mutations || '')).trim(), source: 'parent name + mutations' }],
+    records: [{ label: c.name, arch: c.architecture }],
+    parents: _prParentChoices(), parentId: id,
+    parentNote: 'A mutant of ' + p.name + (c.mutations ? ' (' + c.mutations + ')' : '') + '. The relation and differences are worked out for you.'
+  });
+  if (!choice) return;
+  try {
+    var r = await api('POST', '/api/protein/adopt', {
+      poi_sequence: c.poi_protein, name: choice.name, project: choice.project || '', annotate: true,
+      parent_id: choice.parent_id || null,
+      occurrences: [{ kind: c.kind, id: c.id, start: c.start, end: c.end, strand: c.strand }]
+    });
+    toast('Added ' + r.name + ' as its own protein');
+    c.linked = true;
+    _pr.loaded = false; await _prLoadAll();
+    await _prLoadVariants(id);
+  } catch (e) { toast('Could not add: ' + (e.message || e), true); }
+}
+
+function _prParentChoices() {
+  return _pr.proteins.slice().sort(function(a, b) { return (a.name || '').localeCompare(b.name || ''); })
+    .map(function(x) { return { id: x.id, name: x.name }; });
 }
 
 async function _prFoldVariant(id, linkId) {
@@ -2019,13 +2270,17 @@ function _prCandidatesHTML(id) {
   var fresh = c.map(function(x, i) { return { x: x, i: i }; }).filter(function(r) { return !r.x.linked; });
   var h = '<div class="pr-sec" style="margin-top:.7rem">Found in the DNA manager</div>';
   if (!fresh.length) return h + '<div class="muted pr-hint">Nothing new \u2014 every record carrying this protein is already linked.</div>';
+  var exact = fresh.filter(function(r) { return !r.x.mutant; });
   fresh.forEach(function(r) {
+    var m = r.x.mutant;
     h += '<div class="pr-var"><span class="pr-var-n">' + esc(r.x.name || (r.x.kind + ' #' + r.x.id)) + '</span>' +
+         (m ? '<span class="pr-tn-mut" title="Differences from this protein, numbered from the first residue after the start Met">' + esc(r.x.mutations) + '</span>' : '') +
          '<span class="pr-var-a">' + esc((r.x.architecture || '').replace(/ - /g, ' \u2013 ')) + '</span>' +
          '<span class="muted pr-hint">' + esc(r.x.use || '') + '</span><span class="pr-spacer"></span>' +
-         '<button class="pr-btn" data-act="var-link" data-id="' + id + '" data-i="' + r.i + '">Link</button></div>';
+         '<button class="pr-btn" data-act="var-link" data-id="' + id + '" data-i="' + r.i + '">' + (m ? 'Add to table as mutant' : 'Link') + '</button>' +
+         (m ? '<button class="pr-btn primaryish" data-act="var-own" data-id="' + id + '" data-i="' + r.i + '" title="Its own card from the start; stays under this protein in the tree">Own protein</button>' : '') + '</div>';
   });
-  return h + '<div class="pr-row" style="margin-top:.4rem"><button class="pr-btn primaryish" data-act="var-link-all" data-id="' + id + '">Link all ' + fresh.length + '</button></div>';
+  return h + (exact.length > 1 ? '<div class="pr-row" style="margin-top:.4rem"><button class="pr-btn primaryish" data-act="var-link-all" data-id="' + id + '">Link all ' + exact.length + ' exact</button></div>' : '');
 }
 
 async function _prFindVariants(id) {
@@ -2044,12 +2299,12 @@ async function _prFindVariants(id) {
 
 async function _prLinkCandidates(id, indexes) {
   var p = _prById(id);
-  var list = (_prVar.cands || []).filter(function(x, i) { return !x.linked && (indexes === null || indexes.indexOf(i) >= 0); });
+  var list = (_prVar.cands || []).filter(function(x, i) { return !x.linked && (indexes === null ? !x.mutant : indexes.indexOf(i) >= 0); });
   if (!p || !list.length) return;
   if (!confirm('Link ' + list.length + ' record' + (list.length === 1 ? '' : 's') + ' to "' + p.name + '"?\n\nThis writes the protein, its tags and any cloning scar onto each map. A restore point is saved first for every file.')) return;
   try {
     var r = await api('POST', '/api/protein/adopt', {
-      poi_sequence: p.protein_seq, protein_id: id, annotate: true,
+      poi_sequence: p.protein_seq, protein_id: id, annotate: true, allow_mutants: true,
       occurrences: list.map(function(x) { return { kind: x.kind, id: x.id, start: x.start, end: x.end, strand: x.strand }; })
     });
     toast('Linked ' + r.linked.length + ' \u00b7 ' + r.features_added + ' features written' + ((r.skipped || []).length ? ' \u00b7 ' + r.skipped.length + ' skipped' : ''));
@@ -2398,7 +2653,10 @@ function _prRootClick(ev) {
   var id = btn.getAttribute('data-id');
   var content = document.getElementById('content');
 
-  if (act === 'mode') { _prMode = btn.getAttribute('data-val'); _pr.openId = null; renderProtein(content); }
+  if (act === 'mode') {
+    _prMode = btn.getAttribute('data-val'); _pr.openId = null;
+    if (_prMode === 'tree') _prLoadTree(); else renderProtein(content);
+  }
   else if (act === 'open') { _pr.openId = Number(id); renderProtein(content); }
   else if (act === 'back') { _pr.openId = null; _prClearDock(); renderProtein(content); }
   else if (act === 'new-protein') { _pr.editingId = 'new'; _pr.dnaPick = null; _pr.openId = null; renderProtein(content); }
@@ -2460,6 +2718,12 @@ function _prRootClick(ev) {
     renderProtein(content);
   }
   else if (act === 'cds-make') _prCreateFromCds(btn.getAttribute('data-key'));
+  else if (act === 'tree-toggle') {
+    var tid = btn.getAttribute('data-id'); _prTree.open[tid] = !_prTree.open[tid];
+    var tb = document.getElementById('pr-tree-body'); if (tb) tb.innerHTML = _prTreeBodyHTML();
+  }
+  else if (act === 'tree-all') { _prTree.all = true; _prTree.open = {}; var tb2 = document.getElementById('pr-tree-body'); if (tb2) tb2.innerHTML = _prTreeBodyHTML(); }
+  else if (act === 'tree-none') { _prTree.all = false; _prTree.open = {}; var tb3 = document.getElementById('pr-tree-body'); if (tb3) tb3.innerHTML = _prTreeBodyHTML(); }
   else if (act === 'done-toggle') { _prCds.doneOpen = !_prCds.doneOpen; renderProtein(content); }
   else if (act === 'done-expand') {
     var dk = btn.getAttribute('data-key');
@@ -2485,6 +2749,9 @@ function _prRootClick(ev) {
     else { renderProtein(content); setTimeout(focusEditor, 60); }
   }
   else if (act === 'var-find') _prFindVariants(Number(id));
+  else if (act === 'parent-save') _prSetParent(Number(id));
+  else if (act === 'var-promote') _prPromote(Number(id), btn.getAttribute('data-link'));
+  else if (act === 'var-own') _prCandidateOwn(Number(id), Number(btn.getAttribute('data-i')));
   else if (act === 'var-fold') _prFoldVariant(Number(id), btn.getAttribute('data-link'));
   else if (act === 'var-open') _prOpenVariantModel(Number(id), Number(btn.getAttribute('data-job')), btn.getAttribute('data-sid'));
   else if (act === 'var-dna') {
@@ -2719,6 +2986,17 @@ function _prStyles() {
   '.pr-vartable td{vertical-align:middle}.pr-wt td{background:#f6faf5;border-bottom:2px solid #cfe0cd}' +
   '.pr-var-ind{color:#b3a695;margin-right:.2rem}' +
   '.pr-modal-wide{width:min(1500px,98vw);max-height:94vh}' +
+  '.pr-treeline{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin-bottom:.6rem;font-size:.84rem}' +
+  '.pr-mutrow td{background:#fcf7f4}.pr-near{background:#f6f3fb;border-color:#ddd2e8;color:#4a3f35}.pr-bulk-parent{min-width:11rem;max-width:15rem}' +
+  '.pr-tree{margin-top:.6rem}.pr-tn{display:flex;align-items:center;gap:.45rem;padding:.28rem .4rem;border-bottom:1px dotted #e7e0d4;font-size:.84rem}' +
+  '.pr-tn.dim{opacity:.55}.pr-tn:hover{background:#faf8f4}.pr-tn-c{width:1.1rem;background:none;border:none;color:#8a7f72;cursor:pointer;padding:0;font-size:.8rem}' +
+  '.pr-tn-dot{width:9px;height:9px;border-radius:50%;flex:none}' +
+  '.pr-tn-name{background:none;border:none;padding:0;font:600 .86rem inherit;font-family:inherit;color:#2f6f9f;cursor:pointer;text-decoration:underline}' +
+  '.pr-tn-mut{font-family:"SF Mono",Monaco,Consolas,monospace;font-size:.7rem;color:#8a5b4a;background:#f6ece7;border-radius:3px;padding:.05rem .35rem}' +
+  '.pr-tf{display:flex;align-items:center;gap:.5rem;padding:.18rem .4rem;font-size:.78rem;color:#6b6054}' +
+  '.pr-tree mark{background:#fff0a8;padding:0}.pr-treehelp{margin:.2rem 0 .3rem}' +
+  '.pr-rel-mutant{background:#f6ece7;color:#8a5b4a;border-color:#e6d2c7}.pr-rel-homolog{background:#eef0fa;color:#4a4f8a;border-color:#d6daf0}' +
+  '.pr-rel-derivative{background:#f3eef7;color:#64497e;border-color:#ddd2e8}' +
   '.pr-bulk{max-height:72vh;overflow:auto;border:1px solid #e7e0d4;border-radius:6px;background:#fff}' +
   '.pr-bulk-t{width:100%;border-collapse:collapse;font-size:.78rem}' +
   '.pr-bulk-t th{position:sticky;top:0;background:#f6f3ee;text-align:left;font-size:.6rem;letter-spacing:.09em;text-transform:uppercase;color:#8a7f72;padding:.3rem .5rem;border-bottom:1px solid #e7e0d4}' +
