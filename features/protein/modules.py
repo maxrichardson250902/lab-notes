@@ -495,6 +495,15 @@ def suggest_poi_name(records, cds_name, modules):
     name = " ".join(words).strip(" -+,")
     if len(name) >= 2:
         return name
+    # No shared opening ("SmaO with His tag" / "bare SmaO"): fall back to the
+    # words EVERY note contains, in the first note's order, minus tag words.
+    if len(firsts) > 1:
+        shared = [w for w in firsts[0]
+                  if all(w.lower() in [x.lower() for x in other] for other in firsts[1:])]
+        shared = [w for w in shared if w.lower().strip("-+,()") not in tag_words]
+        name = " ".join(shared).strip(" -+,")
+        if len(name) >= 2:
+            return name
     return suggest_name((records or [{}])[0], cds_name)
 
 

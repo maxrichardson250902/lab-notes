@@ -378,6 +378,19 @@ def _translation_for_row(row):
     # the sequence is reverse-complemented and the span is mirrored onto the
     # new coordinate frame: forward [s, e] becomes [L-e+1, L-s+1].
     cstart, cend = row.get("coding_start"), row.get("coding_end")
+    # A CDS across the origin of a circular record is stored with
+    # coding_start > coding_end (e.g. 2951..60). Join the two pieces in
+    # forward orientation, then translate that as an ordinary span.
+    if cstart and cend and int(cend) < int(cstart):
+        fwd = _clean_dna(comp.get("sequence") or "")
+        if int(cstart) > len(fwd) or int(cend) > len(fwd):
+            return comp, {"ok": False, "protein": "", "warnings": ["Coding span is outside the sequence."]}
+        joined = fwd[int(cstart) - 1:] + fwd[:int(cend)]
+        if int(row.get("strand") or 1) == -1:
+            joined = _revcomp_dna(joined)
+        comp = dict(comp)
+        comp["sequence"], comp["cds_sequence"] = joined, None
+        return comp, _translate_from_start(joined, 1, len(joined))
     if int(row.get("strand") or 1) == -1:
         comp = dict(comp)
         fwd = _clean_dna(comp.get("sequence") or "")
@@ -1076,6 +1089,9 @@ class CdsScanRequest(BaseModel):
     ignore_tags: Optional[bool] = True
     # Collapse constructs that share a protein of interest into one row.
     group_by_core: Optional[bool] = True
+    # Link records that carry a protein already in the library. Creates
+    # nothing and never writes a .gb.
+    auto_link: Optional[bool] = False
 
 
 @router.post("/protein/cds-scan")
@@ -1159,13 +1175,15 @@ def cds_scan(body: CdsScanRequest):
 
     # Which (protein, record) pairs are already linked, so a card can say
     # "linked" instead of offering to add the same record again.
-    linked_pairs = set()
+    linked_pairs, annotated_pairs = set(), set()
     with get_db() as conn:
         for r in conn.execute("SELECT id, dna_kind, dna_id FROM proteins").fetchall():
             linked_pairs.add((r["id"], (r["dna_kind"] or "").lower(), r["dna_id"]))
         if _table_exists(conn, "protein_links"):
-            for r in conn.execute("SELECT protein_id, dna_kind, dna_id FROM protein_links").fetchall():
+            for r in conn.execute("SELECT protein_id, dna_kind, dna_id, annotated FROM protein_links").fetchall():
                 linked_pairs.add((r["protein_id"], (r["dna_kind"] or "").lower(), r["dna_id"]))
+                if r["annotated"]:
+                    annotated_pairs.add((r["protein_id"], (r["dna_kind"] or "").lower(), r["dna_id"]))
 
     def _piece_status(seq, occurrences):
         """Is this exact protein in the library, and are all the records
@@ -1174,8 +1192,9 @@ def cds_scan(body: CdsScanRequest):
             if lp["protein"] == seq:
                 recs = [(o["kind"], o["id"]) for o in occurrences]
                 done = all((lp["id"], (k or "").lower(), i) in linked_pairs for k, i in recs)
+                marked = all((lp["id"], (k or "").lower(), i) in annotated_pairs for k, i in recs)
                 return {"id": lp["id"], "name": lp["name"], "colour": lp["colour"],
-                        "all_linked": done}
+                        "all_linked": done, "all_annotated": marked}
         return None
 
     arch_cache = {}
@@ -1347,6 +1366,31 @@ def cds_scan(body: CdsScanRequest):
         })
 
     items.sort(key=lambda it: (it["occurrence_count"], -it["match_count"], -it["aa_len"]))
+
+    # Auto-link: a record carrying a protein that is ALREADY in the library
+    # is linked to it, unless it is already linked. Nothing new is created.
+    # Database only (never writes a .gb). Idempotent: linking twice changes
+    # nothing, so it cannot duplicate.
+    auto = {"linked": [], "skipped": []}
+    if body.auto_link:
+        for it in items:
+            seg = (next((x for x in it["segments"] if x.get("role") == "poi" and x.get("is_core")), None)
+                   or next((x for x in it["segments"] if x.get("role") == "poi"), None))
+            lib_hit = seg.get("library") if seg else None
+            if not lib_hit or lib_hit["all_linked"]:
+                continue
+            occs = [{"kind": o["kind"], "id": o["id"], "start": o["start"], "end": o["end"],
+                     "strand": o["strand"]} for o in it["occurrences"]]
+            try:
+                r = adopt_poi(AdoptBody(poi_sequence=seg["protein"], occurrences=occs,
+                                        protein_id=lib_hit["id"], annotate=False))
+                lib_hit["all_linked"] = True
+                auto["linked"].append({"name": lib_hit["name"], "protein_id": lib_hit["id"],
+                                       "records": len(r["linked"]),
+                                       "skipped": len(r.get("skipped") or [])})
+            except HTTPException as e:
+                auto["skipped"].append({"name": lib_hit["name"], "reason": str(e.detail)[:160]})
+
     counts = {}
     for it in items:
         for m in it["matches"]:
@@ -1364,6 +1408,7 @@ def cds_scan(body: CdsScanRequest):
         "relation_counts": counts,
         "sources": sources, "targets": targets, "min_aa": min_aa,
         "min_identity": min_identity,
+        "auto": auto,
     }
 
 
@@ -2165,18 +2210,19 @@ def _locate_piece(kind, dna_id, cds_start, cds_end, strand, poi_seq, module_lib)
         cds_start, cds_end = int(cds_start), int(cds_end)
     except (TypeError, ValueError):
         return {"ok": False, "reason": "no coordinates"}
-    if cds_end <= cds_start:
-        return {"ok": False, "reason": "spans the origin of the circular sequence"}
+    if cds_end == cds_start:
+        return {"ok": False, "reason": "empty coding span"}
     comp = _get_dna_component(kind, dna_id)
     if not comp.get("found"):
         return {"ok": False, "reason": "record not found"}
     seq = _clean_dna(comp.get("sequence") or "")
     if not seq:
         return {"ok": False, "reason": "record has no sequence"}
-    if cds_end > len(seq):
+    if cds_end > len(seq) or cds_start > len(seq):
         return {"ok": False, "reason": "CDS runs past the end of the sequence"}
     strand = -1 if int(strand or 1) == -1 else 1
-    nt = seq[cds_start - 1:cds_end]
+    # cds_end < cds_start means the CDS crosses position 1 of a circular map.
+    nt = seq[cds_start - 1:cds_end] if cds_end > cds_start else seq[cds_start - 1:] + seq[:cds_end]
     if strand == -1:
         nt = _revcomp_dna(nt)
     protein, _ = _cds.translate_nt(nt)
@@ -2199,7 +2245,7 @@ def _locate_piece(kind, dna_id, cds_start, cds_end, strand, poi_seq, module_lib)
         return {"ok": False, "reason": "this protein is not in that CDS"}
 
     def span(x, y):
-        return _cds.genomic_span_for_aa(cds_start, cds_end, strand, x, y)
+        return _cds.genomic_span_circular(cds_start, cds_end, strand, x, y, len(seq))
 
     poi_span = span(a0, a1)
     if not poi_span[0]:
@@ -2271,7 +2317,19 @@ def _annotate_record(conn, kind, dna_id, protein_name, colour, loc):
     existing_spans = {(f["type"], f["start"], f["end"]) for f in _gbh.read_features(path)}
     adds = []
     ps, pe = loc["span"]
-    if ("CDS", ps, pe) not in existing_spans and (ps, pe, protein_name.lower()) not in existing:
+    # A CDS already annotated at this protein (same start codon, ending at most
+    # a stop codon later) counts as annotated: adding "SmaO" over it would put
+    # two overlapping CDS features on the map.
+    already = False
+    for f in _gbh.read_features(path):
+        if f["type"] != "CDS" or f["strand"] != loc["strand"]:
+            continue
+        if loc["strand"] == 1 and f["start"] == ps and 0 <= f["end"] - pe <= 3:
+            already = True
+        if loc["strand"] == -1 and f["end"] == pe and 0 <= ps - f["start"] <= 3:
+            already = True
+    if (not already and ("CDS", ps, pe) not in existing_spans
+            and (ps, pe, protein_name.lower()) not in existing):
         adds.append({"name": protein_name, "type": "CDS", "start": ps, "end": pe,
                      "strand": loc["strand"], "colour": colour or "#5b7a5e",
                      "note": "Protein of interest (lab-notes)"})
