@@ -496,3 +496,52 @@ def suggest_poi_name(records, cds_name, modules):
     if len(name) >= 2:
         return name
     return suggest_name((records or [{}])[0], cds_name)
+
+
+def clean_name(text, modules):
+    """Tidy a free-text label into a protein-name candidate: drop a leading
+    "Product:"-style prefix and trailing tag words / connectors
+    ("SmaO with His tag" -> "SmaO")."""
+    text = re.sub(r"^\s*[A-Za-z ]{2,20}:\s*", "", text or "").strip()
+    tag_words = set(_NAME_FILLER) | {"his", "strep", "flag", "his6", "6xhis", "histag"}
+    for m in modules or []:
+        for key in [m.get("name") or ""] + (m.get("aliases") or "").split(","):
+            for w in re.split(r"[^A-Za-z0-9]+", key):
+                if len(w) >= 2:
+                    tag_words.add(w.lower())
+    words = text.split()
+    while words and (words[-1].lower().strip("-+,()") in tag_words or not words[-1].strip("-+,()")):
+        words = words[:-1]
+    return " ".join(words).strip(" -+,")
+
+
+def name_options(records, occurrences, common, modules, limit=8):
+    """Every plausible name for a protein, with where it came from, best
+    first: the shared name, the map annotation labels, each record's "use"
+    note (raw and tag-stripped), then the lab identifiers as a last resort.
+    """
+    out, seen = [], set()
+
+    def add(text, source):
+        text = (text or "").strip()
+        if not (2 <= len(text) <= 80) or text.lower() in seen:
+            return
+        seen.add(text.lower())
+        out.append({"name": text, "source": source})
+
+    add(common, "shared by the records")
+    for o in occurrences or []:
+        lab = (o.get("cds_name") or "").strip()
+        if lab:
+            add(clean_name(lab, modules), "map annotation \u00b7 %s" % (o.get("name") or ""))
+    for r in records or []:
+        who = r.get("name") or ""
+        for key in ("use", "description", "notes"):
+            first = suggest_name({key: r.get(key)}, "")
+            if first and first != who:
+                add(clean_name(first, modules), "%s \u00b7 %s" % (key, who))
+                add(first, "%s \u00b7 %s" % (key, who))
+                break
+    for o in occurrences or []:
+        add(o.get("name"), "record name")
+    return out[:limit]

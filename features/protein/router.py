@@ -1311,6 +1311,12 @@ def cds_scan(body: CdsScanRequest):
             "poi_start": poi_start,
             "poi_end": poi_end,
             "suggested_name": suggested,
+            "name_options": _mods.name_options(
+                [by_key.get((o.get("kind"), o.get("id"))) or {} for o in g["occurrences"]],
+                g["occurrences"], suggested, module_lib),
+            "record_use": " | ".join(filter(None, [
+                ((by_key.get((o.get("kind"), o.get("id"))) or {}).get("use") or "").strip()[:120]
+                for o in g["occurrences"][:3]])),
             # What the annotation TEXT names, independent of sequence
             # matching — an annotation can say "MBP (MalE native)" long
             # before the MBP sequence is in the library.
