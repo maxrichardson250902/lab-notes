@@ -283,7 +283,7 @@ function create(el, opt) {
     if (!S || !vis.surface || L.surface) return Promise.resolve(true); if (making && making.S === S) return making.job; const mine = S;
     const job = surfaceAsync(S).then(m => { if (making && making.S === mine) making = null; if (dead || S !== mine) return false; layer('surface', m); ask(); return true; }, e => { if (making && making.S === mine) making = null; throw e; }); making = { S: mine, job }; return job;
   }
-  const mats = () => { const [x, y, z, w] = cam.q, R = [1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y), 2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)], c = cam.c, t = k => -(R[k] * c[0] + R[3 + k] * c[1] + R[6 + k] * c[2]);
+  const mats = () => { const [x, y, z, w] = cam.q, R = [1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y), 2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x), 2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)], c = cam.c, t = k => -(R[k] * c[0] + R[3 + k] * c[1] + R[6 + k] * c[2]);
     const M = [R[0], R[1], R[2], 0, R[3], R[4], R[5], 0, R[6], R[7], R[8], 0, t(0) + cam.x, t(1) + cam.y, t(2) - cam.d, 1], f = 1 / Math.tan(.26), rad = S ? S.radius * 2.2 : 10, n = Math.max(1, S && S.close ? cam.d - S.slab : cam.d - rad), g = cam.d + rad; return { M, P: [f * H / W, 0, 0, 0, 0, f, 0, 0, 0, 0, (g + n) / (n - g), -1, 0, 0, 2 * g * n / (n - g), 0] }; };
   function size(k) { const w = Math.max(1, Math.round(W * k)), h = Math.max(1, Math.round(H * k)); if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; } }
   function draw(pick, k) {

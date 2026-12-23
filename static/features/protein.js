@@ -3,7 +3,7 @@
 // Three views, switched by state rather than by routing:
 //   library  — full-width card grid, each card a "top trumps" tile with a
 //              structure thumbnail once one exists
-//   detail   — one protein, full screen: big 3D viewer, a wide table of
+//   detail   — one protein, full screen: the 3D viewer panel, a wide table of
 //              values, and a BOTTOM DOCK of tool panels (Analyze, Boltz,
 //              Structures, Informatics). This mirrors the Cloning page's
 //              dock mode: one panel at a time, full width, pinned to the
@@ -11,10 +11,12 @@
 //   cds      — scan DNA records for coding sequences and match them across
 //              the library at the amino acid level.
 //
-// Thumbnails: the browser renders the structure with 3Dmol anyway, so when
-// it does it posts a PNG snapshot back to the server. That avoids needing a
-// headless GL renderer in the container and costs one small write per
-// structure instead of one per card.
+// The viewer is ribbon.js + ribbon-ui.js (plain scripts, no dependencies),
+// loaded from /static/features/ the first time a structure is opened.
+//
+// Thumbnails: the browser renders the structure (Ribbon.snapshot) and posts a
+// PNG back to the server. That avoids needing a headless GL renderer in the
+// container and costs one small write per structure instead of one per card.
 //
 // Event handling is delegation-based throughout: controls carry data-act and
 // a single listener dispatches, so no handler attributes are built out of JS
@@ -29,8 +31,11 @@ var _pr = {
 };
 
 var _pv = {
-  lib: null, loading: null, viewers: {}, mode: {}, style: {},
-  structureFor: {}, meta: {}, text: {}, shot: {}
+  loading: null,       // promise while ribbon.js / ribbon-ui.js are loading
+  cur: null,           // the ONE live viewer: { id, host, ui, sid }
+  structureFor: {},    // protein id -> chosen structure id
+  text: {},            // structure id -> file text, so switching back is instant
+  shot: {}             // protein id -> a card picture was already attempted
 };
 
 var _prMode = 'library';
@@ -46,7 +51,6 @@ var _PR_DOCK_TABS = [
 ];
 
 // Residue selection in the sequence box, mirrored into the 3D viewer.
-var _pvSel = {};
 
 var _prCds = { running: false, result: null, error: null, seqFor: null,
                doneOpen: false, doneExpand: {},   // the "already in your library" section
@@ -70,42 +74,31 @@ try {
   if (_sc) _prCols = Math.max(1, Math.min(10, parseInt(_sc, 10) || 6));
 } catch (e) {}
 
-var _PLDDT_BANDS = [
-  { min: 90, colour: '#0053d6', label: 'Very high (>90)' },
-  { min: 70, colour: '#65cbf3', label: 'Confident (70-90)' },
-  { min: 50, colour: '#ffdb13', label: 'Low (50-70)' },
-  { min: 0,  colour: '#ff7d45', label: 'Very low (<50)' }
-];
-
-/* ── 3Dmol, loaded on demand ──────────────────────────────────────────── */
-var _PV_SOURCES = [
-  'https://unpkg.com/3dmol@2.4.2/build/3Dmol-min.js',
-  'https://cdn.jsdelivr.net/npm/3dmol@2.4.2/build/3Dmol-min.js',
-  'https://3Dmol.org/build/3Dmol-min.js'
-];
+/* ── the structure viewer: ribbon.js + ribbon-ui.js ───────────────────────
+   Plain scripts, no dependencies. build.py inlines them ahead of this file
+   (FEATURE_ORDER: "ribbon", "ribbon-ui"), so window.Ribbon and window.RibbonUI
+   exist at boot and nothing is fetched. If they are somehow missing (an entry
+   dropped from FEATURE_ORDER), they are loaded from /static/features/ instead
+   of leaving the page without a 3D view. */
+var _PV_SCRIPTS = ['/static/features/ribbon.js?v=4', '/static/features/ribbon-ui.js?v=4'];
 
 function _pvLoadScript(src) {
   return new Promise(function(resolve, reject) {
-    var s = document.createElement('script');
-    s.src = src;
-    s.onload = resolve;
-    s.onerror = function() { reject(new Error('failed ' + src)); };
-    document.head.appendChild(s);
+    var el = document.createElement('script');
+    el.src = src;
+    el.onload = resolve;
+    el.onerror = function() { reject(new Error('could not load ' + src)); };
+    document.head.appendChild(el);
   });
 }
 
 function _pvEnsureLib() {
-  if (window.$3Dmol) { _pv.lib = window.$3Dmol; return Promise.resolve(window.$3Dmol); }
+  if (window.Ribbon && window.RibbonUI) return Promise.resolve();
   if (_pv.loading) return _pv.loading;
-  var chain = Promise.reject();
-  _PV_SOURCES.forEach(function(src) {
-    chain = chain.catch(function() { return _pvLoadScript(src); });
-  });
-  _pv.loading = chain.then(function() {
-    if (!window.$3Dmol) throw new Error('3Dmol did not register');
-    _pv.lib = window.$3Dmol;
-    return window.$3Dmol;
-  }).catch(function(err) { _pv.loading = null; throw err; });
+  _pv.loading = _pvLoadScript(_PV_SCRIPTS[0]).then(function() { return _pvLoadScript(_PV_SCRIPTS[1]); })
+    .then(function() {
+      if (!(window.Ribbon && window.RibbonUI)) throw new Error('the viewer scripts did not register');
+    }).catch(function(err) { _pv.loading = null; throw err; });
   return _pv.loading;
 }
 
@@ -325,48 +318,37 @@ async function _prRenderDetail(el) {
 
   if (p.description) h += '<div class="pr-ddesc">' + esc(p.description) + '</div>';
 
-  // ── viewer
-  h += '<div class="pr-viewer-bar">';
+  // ── viewer. The panel (ribbon-ui.js) brings its own toolbar, colour
+  // modes, legend, selection and sequence list; this bar only holds what the
+  // panel does not: which structure to show, the card picture, copying.
   if (structs.length) {
     var chosen = _pv.structureFor[p.id] || structs[0].id;
+    h += '<div class="pr-viewer-bar">';
     h += '<select class="pr-select pr-vsel" data-act="pick-structure" data-id="' + p.id + '">';
     structs.forEach(function(s) {
       h += '<option value="' + s.id + '"' + (Number(chosen) === Number(s.id) ? ' selected' : '') + '>' +
            esc(s.name || s.filename) + '</option>';
     });
     h += '</select>';
-    h += '<span class="pr-vgroup">';
-    [['cartoon', 'Ribbon'], ['stick', 'Sticks'], ['sphere', 'Spheres'], ['line', 'Wire']].forEach(function(o) {
-      h += '<button class="pr-tog' + ((_pv.style[p.id] || 'cartoon') === o[0] ? ' on' : '') + '" data-act="vstyle" data-id="' + p.id + '" data-val="' + o[0] + '">' + o[1] + '</button>';
-    });
-    h += '</span><span class="pr-vgroup">';
-    [['entry', 'Entry'], ['entry', 'Entry'], ['entry', 'Entry'], ['entry', 'Entry'], ['entry', 'Entry']].forEach(function(o) {
-      h += '<button class="pr-tog' + ((_pv.mode[p.id] || 'entry') === o[0] ? ' on' : '') + '" data-act="vmode" data-id="' + p.id + '" data-val="' + o[0] + '">' + o[1] + '</button>';
-    });
-    h += '</span>';
-    h += '<button class="pr-btn" data-act="vreset" data-id="' + p.id + '">Recentre</button>';
     h += '<button class="pr-btn" data-act="vshot" data-id="' + p.id + '" title="Use the current view as this protein\u2019s card picture">Set card image</button>';
+    h += '<button class="pr-btn" data-act="copy-seq" data-id="' + p.id + '" title="Copy this protein\u2019s sequence">Copy sequence</button>';
+    h += '</div>';
+    h += '<div class="pr-viewer pr-viewer-big" id="pr-viewer-' + p.id + '"><div class="pr-viewer-msg">Loading viewer\u2026</div></div>';
   } else {
-    h += '<span class="muted pr-hint">No structure yet \u2014 upload one or pull a PDB entry from the Structures tab, or run Boltz.</span>';
+    h += '<div class="pr-viewer-bar"><span class="muted pr-hint">No structure yet \u2014 upload one or pull a PDB entry from the Structures tab, or run Boltz.</span></div>';
   }
-  h += '</div>';
-  h += '<div class="pr-viewer pr-viewer-big" id="pr-viewer-' + p.id + '"><div class="pr-viewer-msg">' +
-       (structs.length ? 'Loading viewer\u2026' : 'Nothing to show yet.') + '</div></div>';
-  h += '<div class="pr-legend" id="pr-legend-' + p.id + '"></div>';
 
   if (!structs.length) h += _prNoStructurePrompt(p);
 
   h += '<div class="pr-vtable">' + _prValuesRow(p) + '</div>';
 
-  // ── sequence, selectable and mirrored into the viewer
-  h += '<div class="pr-sect"><div class="pr-sect-h">Sequence' +
-       '<span class="pr-selinfo" id="pr-selinfo"></span>' +
-       '<span class="pr-spacer"></span>' +
-       '<button class="pr-btn" data-act="sel-clear">Clear selection</button>' +
-       '<button class="pr-btn" data-act="copy-seq" data-id="' + p.id + '">Copy all</button></div>';
-  h += _prSeqBoxHTML(p);
-  h += '<div class="pr-panel-note">Drag across residues to highlight them in the 3D view. Numbering assumes the model starts at residue 1.</div>';
-  h += '</div>';
+  // ── sequence. With a structure the viewer's own list shows it (and links
+  // to the 3D view). Without one there is no panel, so show it plainly.
+  if (!structs.length && p.protein_seq) {
+    h += '<div class="pr-sect"><div class="pr-sect-h">Sequence<span class="pr-spacer"></span>' +
+         '<button class="pr-btn" data-act="copy-seq" data-id="' + p.id + '">Copy</button></div>' +
+         '<div class="pr-seqplain">' + esc(p.protein_seq.replace(/(.{10})/g, '$1 ').trim()) + '</div></div>';
+  }
 
   // ── analysis, inline
   h += '<div class="pr-sect pr-two"><div><div class="pr-sect-h">Composition</div>' + _prCompositionHTML(p) + '</div>';
@@ -389,7 +371,6 @@ async function _prRenderDetail(el) {
   h += '</div>';
   el.innerHTML = h + _prStyles();
   _prBindRoot();
-  _prBindSeqBox();
   _prVar.cands = null; _prVar.busy = false;
   _prLoadVariants(p.id);
   _prRenderDock();
@@ -429,21 +410,6 @@ function _prNoStructurePrompt(p) {
   h += '<button class="pr-btn" data-act="pdb-suggest" data-id="' + p.id + '">Find in PDB</button>';
   h += '</div></div>';
   return h;
-}
-
-// One span per residue so a drag can be mapped to residue numbers and
-// pushed into 3Dmol as a selection.
-function _prSeqBoxHTML(p) {
-  var seq = p.protein_seq || '';
-  if (!seq) return '<div class="muted pr-hint">No translated sequence.</div>';
-  var sel = _pvSel[p.id];
-  var h = '<div class="pr-seqbox" id="pr-seqbox" data-id="' + p.id + '">';
-  for (var i = 0; i < seq.length; i++) {
-    if (i % 10 === 0) h += '<span class="pr-aa-num">' + (i + 1) + '</span>';
-    var on = sel && (i + 1) >= sel.from && (i + 1) <= sel.to;
-    h += '<span class="pr-aa' + (on ? ' sel' : '') + '" data-i="' + (i + 1) + '">' + seq[i] + '</span>';
-  }
-  return h + '</div>';
 }
 
 function _prStructuresInline(p) {
@@ -491,62 +457,6 @@ function _prJobLogHTML(p) {
     h += '</td></tr>';
   });
   return h + '</tbody></table>';
-}
-
-// Selection in the sequence box -> 3Dmol. Residue indices are 1-based and
-// assume the model numbers from 1, which Boltz output does.
-function _prBindSeqBox() {
-  var box = document.getElementById('pr-seqbox');
-  if (!box) return;
-  var id = Number(box.getAttribute('data-id'));
-  var dragging = false, anchor = null;
-  function idx(t) { return t && t.classList && t.classList.contains('pr-aa') ? Number(t.getAttribute('data-i')) : null; }
-  function paint(from, to) {
-    box.querySelectorAll('.pr-aa').forEach(function(el) {
-      var i = Number(el.getAttribute('data-i'));
-      el.classList.toggle('sel', i >= from && i <= to);
-    });
-    var info = document.getElementById('pr-selinfo');
-    var p = _prById(id) || {};
-    var sub = (p.protein_seq || '').slice(from - 1, to);
-    if (info) info.textContent = from === to ? ('residue ' + from + ' \u00b7 ' + sub)
-                                             : (from + '\u2013' + to + ' \u00b7 ' + (to - from + 1) + ' aa \u00b7 ' +
-                                                (sub.length > 30 ? sub.slice(0, 30) + '\u2026' : sub));
-  }
-  box.addEventListener('mousedown', function(ev) {
-    var i = idx(ev.target);
-    if (!i) return;
-    dragging = true; anchor = i;
-    _pvSel[id] = { from: i, to: i };
-    paint(i, i); _pvHighlight(id);
-    ev.preventDefault();
-  });
-  box.addEventListener('mousemove', function(ev) {
-    if (!dragging) return;
-    var i = idx(ev.target);
-    if (!i) return;
-    var from = Math.min(anchor, i), to = Math.max(anchor, i);
-    _pvSel[id] = { from: from, to: to };
-    paint(from, to);
-  });
-  document.addEventListener('mouseup', function() {
-    if (!dragging) return;
-    dragging = false;
-    _pvHighlight(id);
-  });
-}
-
-function _pvHighlight(id) {
-  var viewer = _pv.viewers[id];
-  if (!viewer) return;
-  viewer.setStyle({}, _pvStyleSpec(id));
-  viewer.setStyle({ hetflag: true }, { sphere: { scale: 0.32, colorscheme: 'Jmol' } });
-  var sel = _pvSel[id];
-  if (sel) {
-    var spec = { resi: sel.from + '-' + sel.to };
-    viewer.setStyle(spec, { cartoon: { color: '#c0392b' }, stick: { radius: 0.22, color: '#c0392b' } });
-  }
-  viewer.render();
 }
 
 /* ── tool windows: float or dock ──────────────────────────────────────────
@@ -929,8 +839,64 @@ function _prPdbHitsHTML(p) {
   return h;
 }
 
+/* ── clipboard ────────────────────────────────────────────────────────── */
+// navigator.clipboard only exists on https and localhost, so on a lab server
+// reached over plain http the old copy buttons silently did nothing. Fall
+// back to a hidden textarea and execCommand, which works there.
+function _prCopy(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  return new Promise(function(resolve, reject) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    ta.remove();
+    if (ok) resolve(); else reject(new Error('the browser blocked copying'));
+  });
+}
+
 /* ── viewer ───────────────────────────────────────────────────────────── */
+// Browsers allow only about 16 live WebGL views, so the viewer is disposed
+// before every re-mount, when its host is replaced or detached, and on
+// unload. There is only ever one.
+function _pvDispose() {
+  var c = _pv.cur;
+  _pv.cur = null;
+  if (c && c.ui) { try { c.ui.dispose(); } catch (e) { /* already gone */ } }
+}
+
+// Another view rendering over the page removes the host without telling us,
+// and the panel would keep its graphics memory. Watch for that.
+var _pvWatching = false;
+function _pvWatchHost() {
+  if (_pvWatching || typeof MutationObserver === 'undefined') return;
+  _pvWatching = true;
+  new MutationObserver(function() {
+    if (_pv.cur && !document.body.contains(_pv.cur.host)) _pvDispose();
+  }).observe(document.body, { childList: true, subtree: true });
+  window.addEventListener('pagehide', _pvDispose);
+}
+
+// 'plddt' for predictions, 'bfactor' for crystal structures. Said outright
+// whenever the page knows where the file came from; left out otherwise, so
+// the viewer inspects the file and decides.
+function _pvKind(struct) {
+  var src = struct.source || '';
+  if (/rcsb/i.test(src)) return 'bfactor';
+  if (/boltz|alphafold|colabfold/i.test(src + ' ' + (struct.name || ''))) return 'plddt';
+  return undefined;
+}
+
 async function _prMountViewer(id) {
+  // Callers read the id from an attribute, so it can arrive as a string, and
+  // the lookups below compare strictly. (The structure picker passed a string,
+  // so choosing another structure showed "Nothing to show" even before this
+  // viewer replaced the old one.)
+  id = Number(id);
   var p = _prById(id);
   if (!p) return;
   var host = document.getElementById('pr-viewer-' + id);
@@ -947,7 +913,8 @@ async function _prMountViewer(id) {
   }
   try { await _pvEnsureLib(); }
   catch (e) {
-    host.innerHTML = '<div class="pr-viewer-msg">Could not load the 3D viewer library \u2014 the browser needs to reach a CDN.</div>';
+    host.innerHTML = '<div class="pr-viewer-msg">Could not load the structure viewer (' + esc(e.message || '') +
+                     '). Check that /static/features/ribbon.js and ribbon-ui.js are being served.</div>';
     return;
   }
   var text = _pv.text[sid];
@@ -962,125 +929,60 @@ async function _prMountViewer(id) {
       return;
     }
   }
-  if (_pv.viewers[id]) { try { _pv.viewers[id].clear(); } catch (e) {} delete _pv.viewers[id]; }
-  host.innerHTML = '';
-  var viewer = _pv.lib.createViewer(host, { backgroundColor: '#f7f4ee' });
-  _pv.viewers[id] = viewer;
-  var fmt = (struct.file_kind === 'cif') ? 'cif' : 'pdb';
-  try { viewer.addModel(text, fmt); }
-  catch (e) { host.innerHTML = '<div class="pr-viewer-msg">3Dmol could not parse this ' + esc(fmt) + ' file.</div>'; return; }
+  // The page may have re-rendered while the file was downloading.
+  if (document.getElementById('pr-viewer-' + id) !== host || !document.body.contains(host)) return;
 
-  _pv.meta[id] = _pvInspect(viewer, struct);
-  if (!_pv.mode[id]) _pv.mode[id] = _pv.meta[id].looksPredicted ? 'plddt' : 'entry';
-  _pvApply(id);
-  if (_pvSel[id]) _pvHighlight(id);
-  viewer.zoomTo();
-  viewer.render();
-  _prRefreshViewerBar(id);
-  // First render of a structure with no card picture yet: capture one.
+  var fmt = (struct.file_kind === 'cif') ? 'cif' : 'pdb';
+  var kind = _pvKind(struct);
+  var opt = { text: text, format: fmt, name: struct.name || struct.filename || p.name };
+  if (kind) opt.kind = kind;
+
+  _pvWatchHost();
+  var cur = _pv.cur, ok;
+  if (cur && cur.host === host && document.body.contains(host)) {
+    // Same panel, another structure: load into it rather than mounting again.
+    ok = await cur.ui.load(opt);
+    cur.sid = sid;
+  } else {
+    _pvDispose();
+    host.innerHTML = '';
+    var ui = RibbonUI.mount(host, opt);
+    _pv.cur = { id: id, host: host, ui: ui, sid: sid };
+    ok = true;
+  }
+  if (ok === false) {
+    host.innerHTML = '<div class="pr-viewer-msg">The viewer could not read this ' + esc(fmt) + ' file.</div>';
+    return;
+  }
+  // First time this structure is shown and there is no card picture yet.
   if (!p.has_thumbnail && !_pv.shot[id]) {
     _pv.shot[id] = true;
-    setTimeout(function() { _prCaptureThumb(id, true); }, 700);
+    setTimeout(function() { _prAutoThumb(id, text, fmt, kind); }, 400);
   }
 }
 
-function _pvInspect(viewer, struct) {
-  var atoms = [];
-  try { atoms = viewer.getModel().selectedAtoms({}); } catch (e) { atoms = []; }
-  var bs = [], chains = {};
-  atoms.forEach(function(a) {
-    if (typeof a.b === 'number') bs.push(a.b);
-    if (a.chain) chains[a.chain] = 1;
-  });
-  var max = bs.length ? Math.max.apply(null, bs) : 0;
-  var min = bs.length ? Math.min.apply(null, bs) : 0;
-  var mean = bs.length ? bs.reduce(function(x, y) { return x + y; }, 0) / bs.length : 0;
-  var fromRcsb = /rcsb/i.test(struct.source || '');
-  return { atoms: atoms.length, chains: Object.keys(chains).sort(), bMin: min, bMax: max,
-           bMean: mean, fromRcsb: fromRcsb,
-           looksPredicted: !fromRcsb && bs.length > 0 && max <= 100 && mean > 25 };
-}
-
-function _pvStyleSpec(id) {
-  var p = _prById(id) || {};
-  var style = _pv.style[id] || 'cartoon';
-  var mode = _pv.mode[id] || 'entry';
-  var spec = {}, col = {};
-  if (mode === 'entry') col = { color: _prColour(p) };
-  else if (mode === 'chain') col = { colorscheme: 'chainHetatm' };
-  else if (mode === 'spectrum') col = { color: 'spectrum' };
-  else if (mode === 'plddt') {
-    col = { colorfunc: function(atom) {
-      for (var i = 0; i < _PLDDT_BANDS.length; i++) if (atom.b >= _PLDDT_BANDS[i].min) return _PLDDT_BANDS[i].colour;
-      return _PLDDT_BANDS[_PLDDT_BANDS.length - 1].colour;
-    } };
-  } else if (mode === 'bfactor') {
-    var meta = _pv.meta[id] || { bMin: 0, bMax: 100 };
-    var lo = meta.bMin, hi = meta.bMax || 1;
-    col = { colorfunc: function(atom) {
-      var t = hi > lo ? (atom.b - lo) / (hi - lo) : 0;
-      return 'rgb(' + Math.round(255 * t) + ',80,' + Math.round(255 * (1 - t)) + ')';
-    } };
-  }
-  if (style === 'cartoon') spec.cartoon = Object.assign({}, col);
-  else if (style === 'stick') spec.stick = Object.assign({ radius: 0.15 }, col);
-  else if (style === 'sphere') spec.sphere = Object.assign({ scale: 0.3 }, col);
-  else spec.line = Object.assign({}, col);
-  return spec;
-}
-
-function _pvApply(id) {
-  var viewer = _pv.viewers[id];
-  if (!viewer) return;
-  viewer.setStyle({}, _pvStyleSpec(id));
-  // Ligands and metals stay visible whatever the backbone style — an Fe
-  // site vanishes entirely under a pure cartoon.
-  viewer.setStyle({ hetflag: true }, { sphere: { scale: 0.32, colorscheme: 'Jmol' } });
-  viewer.render();
-  _pvLegend(id);
-}
-
-function _pvLegend(id) {
-  var el = document.getElementById('pr-legend-' + id);
-  if (!el) return;
-  var mode = _pv.mode[id] || 'entry', meta = _pv.meta[id] || {}, h = '';
-  if (mode === 'plddt') {
-    h += '<span class="pr-leg-title">pLDDT confidence</span>';
-    _PLDDT_BANDS.forEach(function(b) {
-      h += '<span class="pr-leg"><i style="background:' + b.colour + '"></i>' + b.label + '</span>';
-    });
-    if (meta.fromRcsb) h += '<span class="pr-leg-warn">This file is from RCSB \u2014 its B-factors are crystallographic, not pLDDT, so this colouring means nothing here.</span>';
-    else if (!meta.looksPredicted) h += '<span class="pr-leg-warn">These B-factors do not look like pLDDT (range ' +
-      Number(meta.bMin || 0).toFixed(1) + '\u2013' + Number(meta.bMax || 0).toFixed(1) + ').</span>';
-  } else if (mode === 'bfactor') {
-    h += '<span class="pr-leg-title">B-factor</span>';
-    h += '<span class="pr-leg"><i style="background:rgb(255,80,0)"></i>low / ordered</span>';
-    h += '<span class="pr-leg"><i style="background:rgb(255,80,0)"></i>high / mobile</span>';
-  } else if (mode === 'chain') {
-    h += '<span class="pr-leg-title">Chains</span><span class="pr-leg-note">' + esc((meta.chains || []).join(', ') || '\u2014') + '</span>';
-  }
-  if (meta.atoms) h += '<span class="pr-leg-note">' + meta.atoms + ' atoms</span>';
-  el.innerHTML = h;
-}
-
-function _prRefreshViewerBar(id) {
-  var root = document.getElementById('pr-root');
-  if (!root) return;
-  root.querySelectorAll('[data-act="vmode"]').forEach(function(b) {
-    b.classList.toggle('on', b.getAttribute('data-val') === (_pv.mode[id] || 'entry'));
-  });
-  root.querySelectorAll('[data-act="vstyle"]').forEach(function(b) {
-    b.classList.toggle('on', b.getAttribute('data-val') === (_pv.style[id] || 'cartoon'));
-  });
-}
-
-// Snapshot the live canvas and store it server-side as this protein's card
-// picture. 3Dmol's pngURI() reads the WebGL canvas directly.
-async function _prCaptureThumb(id, quiet) {
-  var viewer = _pv.viewers[id];
-  if (!viewer) { if (!quiet) toast('Open the viewer first', true); return; }
+// Card pictures are stills, never live viewers. Made once and stored.
+async function _prAutoThumb(id, text, fmt, kind) {
+  id = Number(id);
+  var p = _prById(id);
+  if (!p || p.has_thumbnail || !window.Ribbon) return;
   var uri;
-  try { uri = viewer.pngURI(); } catch (e) { uri = null; }
+  try { uri = Ribbon.snapshot(text, fmt, { width: 480, height: 360, color: kind === 'plddt' ? 'plddt' : 'chain' }); }
+  catch (e) { uri = null; }
+  if (!uri) return;
+  try {
+    await api('POST', '/api/protein/proteins/' + id + '/thumbnail', { png: uri });
+    p.has_thumbnail = true;
+  } catch (e) { /* the card just keeps its placeholder */ }
+}
+
+// "Set card image": whatever the live view shows right now.
+async function _prCaptureThumb(id, quiet) {
+  id = Number(id);
+  var cur = _pv.cur;
+  if (!cur || cur.id !== id) { if (!quiet) toast('Open the viewer first', true); return; }
+  var uri;
+  try { uri = cur.ui.png(480, 360); } catch (e) { uri = null; }
   if (!uri) { if (!quiet) toast('Could not capture the view', true); return; }
   try {
     await api('POST', '/api/protein/proteins/' + id + '/thumbnail', { png: uri });
@@ -2256,7 +2158,7 @@ async function _prOpenVariantModel(id, jobId, sid) {
     _pr.structures = (await api('GET', '/api/protein/structures')).items || [];
     var st = _pr.structures.filter(function(x) { return Number(x.protein_id) === Number(id) && x.source === 'Boltz job ' + jobId; })[0];
     if (!st) { toast('Could not find the model for that job', true); return; }
-    _pv.structureFor[id] = st.id; delete _pv.mode[id];
+    _pv.structureFor[id] = st.id;
     await renderProtein(document.getElementById('content'));
     var v = document.getElementById('pr-viewer-' + id);
     if (v && v.scrollIntoView) v.scrollIntoView({ block: 'start' });
@@ -2624,7 +2526,6 @@ function _prBindRoot() {
     else if (t.getAttribute('data-act') === 'pick-structure') {
       var pid = t.getAttribute('data-id');
       _pv.structureFor[pid] = t.value;
-      delete _pv.mode[pid];
       _prMountViewer(pid);
     }
   });
@@ -2789,7 +2690,7 @@ function _prRootClick(ev) {
   }
   else if (act === 'cds-copy') {
     var cit = _prCdsFind(btn.getAttribute('data-key'));
-    if (cit && navigator.clipboard) navigator.clipboard.writeText(cit.protein).then(function() { toast('Sequence copied'); });
+    if (cit) _prCopy(cit.protein).then(function() { toast('Sequence copied'); }, function(e) { toast('Could not copy: ' + e.message, true); });
   }
   else if (act === 'job-results') _prJobResults(id);
   else if (act === 'job-attach') _prJobAttachUI(id);
@@ -2805,11 +2706,6 @@ function _prRootClick(ev) {
     if (typeof openFoldLauncher === 'function') {
       openFoldLauncher(pp && pp.protein_seq ? { sequence: pp.protein_seq, label: pp.name } : {});
     } else toast('Fold launcher not loaded', true);
-  }
-  else if (act === 'sel-clear') {
-    delete _pvSel[Number(id || _pr.openId)];
-    delete _pvSel[_pr.openId];
-    renderProtein(content);
   }
   else if (act === 'open-boltz') { _prw.open.boltz = true; _prw.front = 'boltz'; _prRenderDock(); }
   else if (act === 'quick-fold') {
@@ -2832,17 +2728,13 @@ function _prPanelAction(btn, act) {
   else if (act === 'pdb-suggest') _prPdbSuggest(id);
   else if (act === 'pdb-fetch') _prPdbFetch(id, btn.getAttribute('data-pdb'));
   else if (act === 'refresh-one') _prRefreshStats(id);
-  else if (act === 'vstyle') { _pv.style[id] = btn.getAttribute('data-val'); _pvApply(id); _prRefreshViewerBar(id); }
-  else if (act === 'vmode') { _pv.mode[id] = btn.getAttribute('data-val'); _pvApply(id); _prRefreshViewerBar(id); }
-  else if (act === 'vreset') { var v = _pv.viewers[id]; if (v) { v.zoomTo(); v.render(); } }
   else if (act === 'vshot') _prCaptureThumb(id, false);
   else if (act === 'copy-seq') {
     var p = _prById(id);
-    if (p && p.protein_seq && navigator.clipboard) navigator.clipboard.writeText(p.protein_seq).then(function() { toast('Sequence copied'); });
+    if (p && p.protein_seq) _prCopy(p.protein_seq).then(function() { toast('Sequence copied'); }, function(e) { toast('Could not copy: ' + e.message, true); });
   }
   else if (act === 'view-structure') {
     _pv.structureFor[id] = btn.getAttribute('data-sid');
-    delete _pv.mode[id];
     _prMountViewer(id);
   }
   else if (act === 'del-structure') {
@@ -2910,19 +2802,13 @@ function _prStyles() {
   '.pr-ddesc{color:#6b6054;font-size:.85rem;margin:0 0 .6rem;line-height:1.4}' +
   '.pr-viewer-bar{display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;margin-bottom:.5rem}' +
   '.pr-vsel{max-width:18rem}' +
-  '.pr-vgroup{display:inline-flex;border:1px solid #d5cec0;border-radius:4px;overflow:hidden}' +
   '.pr-tog{background:#faf8f4;border:none;border-right:1px solid #e7e0d4;padding:.26rem .55rem;font-size:.73rem;color:#6b6054;cursor:pointer;font-family:inherit}' +
   '.pr-tog:last-child{border-right:none}.pr-tog.on{background:#5b7a5e;color:#fff}' +
   '.pr-viewer{position:relative;width:100%;border:1px solid #d5cec0;border-radius:6px;background:#f7f4ee;overflow:hidden}' +
   // Sized off the viewport so the viewer fills the screen, minus the dock.
-  '.pr-viewer-big{height:calc(100vh - var(--pr-dock-h,46px) - 330px);min-height:320px}' +
+  '.pr-viewer-big{height:min(900px,calc(100vh - var(--pr-dock-h,46px) - 120px));min-height:640px}' +
+  '.pr-seqplain{font-family:"SF Mono",Monaco,Consolas,monospace;font-size:.82rem;line-height:1.7;background:#fff;border:1px solid #d5cec0;border-radius:6px;padding:.6rem;max-height:220px;overflow:auto;word-break:break-all;user-select:text}' +
   '.pr-viewer-msg{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);color:#8a7f72;font-size:.84rem;text-align:center;padding:1rem;max-width:80%}' +
-  '.pr-legend{display:flex;gap:.7rem;flex-wrap:wrap;align-items:center;margin:.4rem 0;font-size:.71rem;color:#6b6054}' +
-  '.pr-leg{display:inline-flex;align-items:center;gap:.25rem}' +
-  '.pr-leg i{width:11px;height:11px;border-radius:2px;display:inline-block}' +
-  '.pr-leg-title{font-size:.63rem;letter-spacing:.1em;text-transform:uppercase;color:#8a7f72}' +
-  '.pr-leg-note{color:#8a7f72}' +
-  '.pr-leg-warn{color:#8a5b4a;background:#f6ece7;border:1px solid #e6d2c7;border-radius:4px;padding:.15rem .4rem}' +
   '.pr-vtable{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:1px;background:#e7e0d4;border:1px solid #e7e0d4;border-radius:6px;overflow:hidden}' +
   '.pr-vcell{background:#fff;padding:.5rem .55rem}' +
   '.pr-vlabel{font-size:.58rem;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72}' +
@@ -2931,12 +2817,6 @@ function _prStyles() {
   '.pr-sect{background:#fdfcfa;border:1px solid #d5cec0;border-radius:8px;padding:.8rem .9rem;margin-top:.8rem}' +
   '.pr-sect-h{display:flex;align-items:center;gap:.5rem;font-size:.66rem;letter-spacing:.11em;text-transform:uppercase;color:#8a7f72;margin-bottom:.6rem}' +
   '.pr-two{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1.2rem;align-items:start}' +
-  '.pr-selinfo{font-family:"SF Mono",Monaco,Consolas,monospace;font-size:.72rem;color:#c0392b;letter-spacing:0;text-transform:none}' +
-  '.pr-seqbox{font-family:"SF Mono",Monaco,Consolas,monospace;font-size:.82rem;line-height:1.75;background:#fff;border:1px solid #d5cec0;border-radius:6px;padding:.6rem;max-height:220px;overflow:auto;user-select:none;word-break:break-all}' +
-  '.pr-aa{display:inline-block;width:1ch;cursor:pointer;color:#4a3f35;border-radius:2px}' +
-  '.pr-aa:hover{background:#e7e0d4}' +
-  '.pr-aa.sel{background:#c0392b;color:#fff}' +
-  '.pr-aa-num{display:inline-block;color:#b3a695;font-size:.62rem;margin:0 .35rem 0 .5rem;user-select:none}' +
   '.pr-prompt{display:flex;align-items:center;gap:1rem;flex-wrap:wrap;justify-content:space-between;background:#f3f6f2;border:1px solid #cfe0cd;border-radius:8px;padding:.7rem .9rem;margin:.2rem 0 .6rem}' +
   '.pr-file.cur{background:#f3f6f2;border-radius:4px;padding-left:.4rem}' +
   '.pr-log{width:100%;font-size:.8rem}' +
@@ -3119,7 +2999,7 @@ function _prStyles() {
   // narrow screens override the chosen column count
   '@media(max-width:1200px){.pr-grid{grid-template-columns:repeat(min(var(--pr-cols,4),4),minmax(0,1fr))}}' +
   '@media(max-width:900px){.pr-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.prw.prw-dock{right:0!important}}' +
-  '@media(max-width:600px){.pr-grid{grid-template-columns:1fr}.pr-viewer-big{height:50vh}}' +
+  '@media(max-width:600px){.pr-grid{grid-template-columns:1fr}}' +
   '</style>';
 }
 
