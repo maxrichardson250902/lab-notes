@@ -467,6 +467,7 @@ def group_by_protein(entries, key_fn=None):
             g["nt"], g["strand"] = e.get("nt") or "", e.get("strand", 1)
             g["start"], g["end"], g["key"] = e.get("start"), e.get("end"), e["key"]
         g["occurrences"].append({
+            "protein": e["protein"],
             "kind": e["source_kind"], "id": e["source_id"],
             "name": e["source_name"], "project": e["source_project"],
             "cds_name": e.get("name") or "", "start": e.get("start"),
@@ -663,7 +664,7 @@ def genomic_span_for_aa(cds_start, cds_end, strand, aa_start, aa_end, wraps=Fals
     if int(strand or 1) == -1:
         span = (cds_end - (aa_end - 1) * 3 - 2, cds_end - (aa_start - 1) * 3)
     else:
-        span = (cds_start + (aa_start - 1) * 3, cds_start + (aa_end - 1) * 3 - 1)
+        span = (cds_start + (aa_start - 1) * 3, cds_start + aa_end * 3 - 1)
     if span[0] < cds_start or span[1] > cds_end or span[0] > span[1]:
         return None, None
     return span

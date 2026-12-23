@@ -366,12 +366,15 @@ async function _prRenderDetail(el) {
        '</div>' + _prStructuresInline(p) + '</div>';
 
   // ── prediction log
+  h += _prVariantsSectionHTML(p);
   h += '<div class="pr-sect"><div class="pr-sect-h">Prediction log</div>' + _prJobLogHTML(p) + '</div>';
 
   h += '</div>';
   el.innerHTML = h + _prStyles();
   _prBindRoot();
   _prBindSeqBox();
+  _prVar.cands = null; _prVar.busy = false;
+  _prLoadVariants(p.id);
   _prRenderDock();
   if (structs.length) _prMountViewer(p.id);
 }
@@ -1086,48 +1089,47 @@ var _PR_SCAN_KINDS = [['plasmid', 'Plasmids'], ['kitpart', 'Kit parts'],
 
 function _prCdsViewHTML() {
   var o = _prCds.opts;
-  var h = '<div class="pr-scanbox">';
-  h += '<div class="pr-scan-grid">';
-
-  h += '<div><div class="pr-sec">Scan for CDSs in</div><div class="pr-scan-row">';
+  var hasResult = _prCds.result && _prCds.result.items && _prCds.result.items.length;
+  // The everyday controls: where to look, how short a protein to ignore,
+  // and the three actions. Everything else is a sensible default behind
+  // "More options" rather than a wall of checkboxes.
+  var h = '<div class="pr-scanbox pr-scanbar">';
+  h += '<span class="pr-scan-lbl">Scan</span>';
   _PR_SCAN_KINDS.forEach(function(k) {
     h += '<button class="pr-tog' + (o.sources.indexOf(k[0]) >= 0 ? ' on' : '') + '" data-act="scan-src" data-val="' + k[0] + '">' + k[1] + '</button>';
   });
+  h += '<label class="pr-mini">Min length (aa)<input id="pr-scan-minaa" class="pr-input pr-num" type="number" min="10" max="5000" value="' + o.min_aa + '"></label>';
+  h += '<span class="pr-spacer"></span>';
+  h += '<button class="pr-btn" data-act="modules">' + (_prModules.open ? 'Hide' : '\u2699') + ' Tags &amp; fusion parts</button>';
+  if (hasResult) {
+    h += '<button class="pr-btn" data-act="llm-annotate"' + (_prLlm.busy ? ' disabled' : '') + '>' +
+         (_prLlm.busy ? 'Asking the model\u2026' : '\u2728 Suggest names') + '</button>';
+  }
+  h += '<button class="btn primary" data-act="run-scan"' + (_prCds.running ? ' disabled' : '') + '>' +
+       (_prCds.running ? 'Scanning\u2026' : 'Find proteins') + '</button>';
   h += '</div>';
-  h += '<div class="pr-sec">Match against</div><div class="pr-scan-row">';
+
+  h += '<details class="pr-adv"><summary>More options</summary><div class="pr-scan-grid">';
+  h += '<div><div class="pr-sec">Match against</div><div class="pr-scan-row">';
   _PR_SCAN_KINDS.forEach(function(k) {
     h += '<button class="pr-tog' + (o.targets.indexOf(k[0]) >= 0 ? ' on' : '') + '" data-act="scan-tgt" data-val="' + k[0] + '">' + k[1] + '</button>';
   });
   h += '</div></div>';
-
   h += '<div><div class="pr-sec">Thresholds</div><div class="pr-scan-row">';
-  h += '<label class="pr-mini">Min length (aa)<input id="pr-scan-minaa" class="pr-input pr-num" type="number" min="10" max="5000" value="' + o.min_aa + '"></label>';
   h += '<label class="pr-mini">Min identity %<input id="pr-scan-ident" class="pr-input pr-num" type="number" min="0" max="100" value="' + o.min_identity + '"></label>';
   h += '<label class="pr-mini">Backbone if in \u2265<input id="pr-scan-thresh" class="pr-input pr-num" type="number" min="2" max="99" value="' + o.common_threshold + '"></label>';
   h += '</div></div>';
-
   h += '<div><div class="pr-sec">Filters</div>';
   [['pr-scan-unann', 'include_unannotated', 'Include unannotated ORFs'],
    ['pr-scan-overlap', 'suppress_overlapping', 'Drop ORFs overlapping an annotated CDS'],
    ['pr-scan-common', 'hide_common', 'Hide backbone parts'],
    ['pr-scan-std', 'hide_standard_parts', 'Hide recognised standard parts'],
-   ['pr-scan-tags', 'ignore_tags', 'Ignore His / Strep / FLAG tags when matching'],
-   ['pr-scan-core', 'group_by_core', 'Collapse tagged and untagged forms into one row'],
-   ['pr-scan-onlym', 'only_with_matches', 'Only CDSs with matches']].forEach(function(c) {
+   ['pr-scan-tags', 'ignore_tags', 'Ignore tags when matching'],
+   ['pr-scan-core', 'group_by_core', 'One row per protein, however it is tagged'],
+   ['pr-scan-onlym', 'only_with_matches', 'Only proteins with related sequences']].forEach(function(c) {
     h += '<label class="pr-check"><input type="checkbox" id="' + c[0] + '"' + (o[c[1]] ? ' checked' : '') + '> ' + c[2] + '</label>';
   });
-  h += '</div>';
-
-  h += '<div class="pr-scan-go">';
-  h += '<button class="pr-btn" data-act="modules">' + (_prModules.open ? 'Hide' : 'Fusion') + ' modules</button>';
-  if (_prCds.result && _prCds.result.items && _prCds.result.items.length) {
-    h += '<button class="pr-btn" data-act="llm-annotate"' + (_prLlm.busy ? ' disabled' : '') + '>' +
-         (_prLlm.busy ? 'Asking the model\u2026' : '\u2728 Suggest names with the LLM') + '</button>';
-  }
-  h += '<button class="btn primary" data-act="run-scan"' + (_prCds.running ? ' disabled' : '') + '>' +
-       (_prCds.running ? 'Scanning\u2026' : 'Run scan') + '</button>';
-  h += '<div class="pr-panel-note">Matching is on the <strong>protein</strong>, so a codon-optimised copy is an exact hit. Identical proteins collapse into one row however many records they sit in.</div>';
-  h += '</div></div></div>';
+  h += '</div></div></details>';
 
   if (_prModules.open) h += _prModulesHTML();
   if (_prCds.error) h += '<div class="pr-warn">' + esc(_prCds.error) + '</div>';
@@ -1151,7 +1153,7 @@ function _prModulesHTML() {
   if (items === null) { h += '<div class="muted pr-hint">Loading\u2026</div>'; return h + '</div>'; }
   var byCat = {};
   items.forEach(function(m) { (byCat[m.category] = byCat[m.category] || []).push(m); });
-  ['carrier', 'tag', 'protease', 'linker'].forEach(function(cat) {
+  ['carrier', 'tag', 'protease', 'linker', 'vector'].forEach(function(cat) {
     var list = byCat[cat] || [];
     h += '<div class="pr-sec" style="margin-top:.5rem">' + cat + ' (' + list.length + ')</div>';
     if (!list.length) h += '<div class="muted pr-hint">None yet.</div>';
@@ -1169,7 +1171,7 @@ function _prModulesHTML() {
   h += '<div class="pr-sec" style="margin-top:.6rem">Add a module</div><div class="pr-row">';
   h += '<input id="pr-mod-name" class="pr-input" placeholder="Name, e.g. MBP" style="width:9rem">';
   h += '<select id="pr-mod-cat" class="pr-select">';
-  ['carrier', 'tag', 'protease', 'linker'].forEach(function(c) { h += '<option value="' + c + '">' + c + '</option>'; });
+  ['carrier', 'tag', 'protease', 'linker', 'vector'].forEach(function(c) { h += '<option value="' + c + '">' + (c === 'vector' ? 'vector (never a POI)' : c) + '</option>'; });
   h += '</select>';
   h += '<button class="pr-btn" data-act="mod-add">Add</button></div>';
   h += '<textarea id="pr-mod-seq" class="pr-seq" rows="3" placeholder="Amino acid sequence" style="margin-top:.35rem"></textarea>';
@@ -1313,93 +1315,65 @@ function _prCdsResultsHTML(res) {
   return h;
 }
 
+// One protein found in the DNA manager. The card answers three questions in
+// order: what is it and how is it built, which records carry it, and what
+// can I do with it. The one action that matters — Add to library — creates
+// the protein, links every record carrying it and annotates their maps, so
+// it is the only prominent button. The rest is under "More".
 function _prCdsItemHTML(it) {
   var open = _prCds.seqFor === it.key;
+  var pieces = it.segments || [];
   var h = '<div class="pr-cds' + (open ? ' open' : '') + '">';
+
   h += '<div class="pr-cds-head"><div>';
-  var shown = it.suggested_name || it.cds_name || 'unnamed ORF';
-  h += '<div class="pr-cds-name">' + esc(shown) +
+  h += '<div class="pr-cds-name">' + esc(it.suggested_name || it.cds_name || 'unnamed protein') +
        (it.standard_part ? '<span class="pr-rel ok">' + esc(it.standard_part) + '</span>' : '') + '</div>';
-  var occ = it.occurrences || [], n = it.occurrence_count || 1;
-  if (n > 1) {
-    var names = occ.map(function(o) { return esc(o.name || (o.kind + ' #' + o.id)); });
-    h += '<div class="pr-card-sub" title="' + esc(names.join(', ')) + '">in ' + n + ' records \u00b7 ' +
-         names.slice(0, 4).join(', ') + (names.length > 4 ? ' +' + (names.length - 4) + ' more' : '') + '</div>';
-  } else {
-    h += '<div class="pr-card-sub">' + esc(it.source.kind) + ' #' + it.source.id + ' \u00b7 ' + esc(it.source.name || '') + '</div>';
-  }
+  h += '<div class="pr-card-sub">' + esc(it.source.kind) + ' #' + it.source.id + ' \u00b7 ' + esc(it.source.name || '') +
+       ((it.occurrence_count || 1) > 1 ? ' \u00b7 +' + ((it.occurrence_count || 1) - 1) + ' more' : '') + '</div>';
   h += '</div><div class="pr-cds-nums">';
   h += '<span class="pr-chip">' + it.aa_len + ' aa</span>';
   if (it.kda) h += '<span class="pr-chip">' + Number(it.kda).toFixed(1) + ' kDa</span>';
-  h += '<span class="pr-chip">' + (it.strand === -1 ? '\u2212' : '+') + ' strand</span>';
-  (it.tags || []).forEach(function(t) {
-    h += '<span class="pr-chip tag" title="' + esc(t.terminus) + '-terminal, position ' + t.position + '">' +
-         esc(t.name) + (t.terminus !== 'internal' ? ' (' + t.terminus + ')' : '') + '</span>';
-  });
-  if (it.wraps) h += '<span class="pr-chip warn">spans origin</span>';
-  if (n > 1) h += '<span class="pr-chip' + (it.is_common ? ' warn' : '') + '">\u00d7' + n + '</span>';
-  if ((it.sources || []).indexOf('annotation') >= 0 && (it.sources || []).indexOf('orf_scan') >= 0)
-    h += '<span class="pr-chip ok">annotated + confirmed</span>';
-  else if ((it.sources || []).indexOf('annotation') >= 0) h += '<span class="pr-chip warn">annotation only</span>';
-  else h += '<span class="pr-chip">unannotated ORF</span>';
+  if (it.wraps) h += '<span class="pr-chip warn" title="Crosses position 1 of a circular map">spans origin</span>';
   h += '</div></div>';
 
-  // How the construct is built, and which pieces are unclaimed segments.
-  // Every segment is shown, not just the longest: a POI can sit after a
-  // protease site and be shorter than the carrier in front of it.
-  if ((it.modules || []).length || (it.segments || []).length) {
+  // How it is built.
+  if ((it.modules || []).length || pieces.length) {
+    var parts = [];
+    (it.modules || []).forEach(function(m) { parts.push({ s: m.start, kind: m.category, name: m.name }); });
+    pieces.forEach(function(sg) {
+      if (sg.role === 'carrier') return;           // already drawn as a module
+      parts.push({ s: sg.aa_start - 1, kind: sg.is_core ? 'poi' : 'segment',
+                   name: (sg.is_core ? 'POI' : 'protein') + ' \u00b7 ' + sg.length + ' aa' });
+      if (sg.scar) parts.push({ s: sg.aa_end, kind: 'scar', name: sg.scar + ' scar' });
+    });
+    parts.sort(function(a, b) { return a.s - b.s; });
     h += '<div class="pr-arch">';
-    var pieces = [];
-    (it.modules || []).forEach(function(m) { pieces.push({ s: m.start, kind: m.category, name: m.name }); });
-    if ((it.segments || []).length) {
-      it.segments.forEach(function(sg) {
-        pieces.push({ s: sg.aa_start - 1, kind: sg.is_core ? 'poi' : 'segment',
-                      name: sg.is_core ? ('POI \u00b7 ' + sg.length + ' aa') :
-                           ((sg.preceded_by ? ('after ' + sg.preceded_by + ' \u00b7 ') : '') + sg.length + ' aa') });
-        if (sg.scar) pieces.push({ s: sg.aa_end, kind: 'scar', name: 'RS scar' });
-      });
-    } else if (it.core_len) {
-      pieces.push({ s: (it.core_start || 1) - 1, kind: 'poi', name: 'POI \u00b7 ' + it.core_len + ' aa' });
-    }
-    pieces.sort(function(a, b) { return a.s - b.s; });
-    pieces.forEach(function(p, i) {
+    parts.forEach(function(p, i) {
       if (i) h += '<span class="pr-arch-j">\u2013</span>';
       h += '<span class="pr-arch-p ' + esc(p.kind) + '">' + esc(p.name) + '</span>';
     });
     h += '</div>';
   }
 
-  // Already in the library? Say so instead of offering to create a
-  // duplicate.
-  var lm = it.library_match;
-  if (lm) {
-    h += '<div class="pr-known"><i style="background:' + (lm.colour || '#8a7f72') + '"></i>';
-    h += 'Already in your library as <strong>' + esc(lm.name) + '</strong>';
-    h += '<span class="pr-chip ' + (lm.relation === 'identical' ? 'ok' : '') + '">' + esc(lm.relation) +
-         (lm.identity_percent ? ' \u00b7 ' + lm.identity_percent + '%' : '') + '</span>';
-    h += '<span class="pr-spacer"></span>';
-    h += '<button class="pr-btn" data-act="open-protein" data-id="' + lm.id + '">Open it</button>';
-    h += '</div>';
-  }
-
-  // Every distinct full-length form that shares this POI.
-  if ((it.variants || []).length > 1) {
-    h += '<div class="pr-vars"><span class="pr-vars-h">' + it.variants.length + ' forms of this protein</span>';
-    it.variants.forEach(function(v) {
-      h += '<div class="pr-var"><span class="pr-chip">' + v.aa_len + ' aa</span>' +
-           '<span class="pr-var-a">' + esc(v.architecture || '\u2014') + '</span>' +
-           '<span class="muted pr-hint">' + esc(v.kind) + ' #' + v.id + '</span></div>';
+  // Which records carry it, and how each one is tagged.
+  var occ = it.occurrences || [];
+  if (occ.length > 1 || (occ[0] && occ[0].architecture && occ[0].architecture.indexOf('\u2013') >= 0)) {
+    h += '<div class="pr-vars"><span class="pr-vars-h">' + occ.length + ' record' + (occ.length === 1 ? '' : 's') + ' carry this protein</span>';
+    occ.forEach(function(o) {
+      h += '<div class="pr-var"><span class="pr-var-n">' + esc(o.name || (o.kind + ' #' + o.id)) + '</span>' +
+           '<span class="pr-var-a">' + esc((o.architecture || '').replace(/ - /g, ' \u2013 ')) + '</span>' +
+           '<span class="muted pr-hint">' + esc(o.kind) + ' #' + o.id + '</span></div>';
     });
     h += '</div>';
   }
 
-  // What the annotation TEXT names, even when we cannot split it yet.
-  if ((it.needs_sequence_for || []).length) {
-    h += '<div class="pr-warn">The annotation mentions <strong>' + esc(it.needs_sequence_for.join(', ')) +
-         '</strong> but there is no sequence for ' + (it.needs_sequence_for.length > 1 ? 'those' : 'that') +
-         ' in the module library, so the construct cannot be split. Paste ' +
-         (it.needs_sequence_for.length > 1 ? 'them' : 'it') + ' into Fusion modules.</div>';
-  }
+  // A part the annotation names but the library cannot recognise yet.
+  (it.needs_sequence_for || []).forEach(function(nm) {
+    h += '<div class="pr-warn pr-warn-act"><span>The annotation mentions <strong>' + esc(nm) +
+         '</strong> but its sequence is not in the library, so it cannot be split off.</span>' +
+         '<button class="pr-btn" data-act="modules-for" data-name="' + esc(nm) + '">Add ' + esc(nm) + ' sequence</button></div>';
+  });
+  (it.issues || []).forEach(function(m) { h += '<div class="pr-warn">' + esc(m) + '</div>'; });
 
   var sg = _prLlm.byKey[it.key];
   if (sg) {
@@ -1408,125 +1382,98 @@ function _prCdsItemHTML(it) {
     if (sg.confidence) h += '<span class="pr-chip ' + (sg.confidence === 'high' ? 'ok' : (sg.confidence === 'low' ? 'warn' : '')) + '">' + esc(sg.confidence) + '</span>';
     if (sg.use) h += '<div class="pr-llm-use">' + esc(sg.use) + '</div>';
     if (sg.reason) h += '<div class="muted pr-hint">' + esc(sg.reason) + '</div>';
-    (sg.links || []).forEach(function(l) {
-      h += '<div class="muted pr-hint">\u2194 ' + esc(l.key) + ' \u2014 ' + esc(l.note) + '</div>';
-    });
+    (sg.links || []).forEach(function(l) { h += '<div class="muted pr-hint">\u2194 ' + esc(l.key) + ' \u2014 ' + esc(l.note) + '</div>'; });
     h += '<div class="pr-row" style="margin-top:.35rem">';
     if (sg.use) h += '<button class="pr-btn" data-act="llm-apply" data-key="' + esc(it.key) + '">Save note to ' + esc(it.source.kind) + ' #' + it.source.id + '</button>';
-    h += '<button class="pr-btn" data-act="llm-drop" data-key="' + esc(it.key) + '">Dismiss</button>';
-    h += '</div></div>';
+    h += '<button class="pr-btn" data-act="llm-drop" data-key="' + esc(it.key) + '">Dismiss</button></div></div>';
   }
 
-  (it.issues || []).forEach(function(m) { h += '<div class="pr-warn">' + esc(m) + '</div>'; });
+  // The proteins in this construct, each with the one action that matters.
+  var anyLib = false;
+  if (pieces.length) {
+    h += '<div class="pr-segs">';
+    pieces.forEach(function(sp) {
+      var lib = sp.library;
+      if (lib) anyLib = true;
+      var label = sp.role === 'carrier' ? (sp.carrier_name + ' (carrier)') : (sp.is_core ? 'POI' : 'protein');
+      h += '<div class="pr-seg"><span class="pr-chip ' + (sp.role === 'carrier' ? 'tag' : 'ok') + '">' + esc(label) + '</span>';
+      h += '<span class="pr-chip">' + sp.length + ' aa</span>';
+      if (sp.scar) h += '<span class="pr-chip warn" title="Trimmed from the POI and annotated separately">+ ' + esc(sp.scar) + ' scar</span>';
+      if (sp.downstream_of_protease) h += '<span class="pr-chip">after ' + esc(sp.preceded_by || 'protease') + '</span>';
+      h += '<span class="pr-spacer"></span>';
+      if (lib) {
+        h += '<span class="pr-known-inline"><i style="background:' + (lib.colour || '#8a7f72') + '"></i>' + esc(lib.name) + '</span>';
+        if (!lib.all_linked) {
+          h += '<button class="pr-btn primaryish" data-act="cds-adopt" data-key="' + esc(it.key) + '" data-aa="' + sp.aa_start + '">Link ' + occ.length + ' record' + (occ.length === 1 ? '' : 's') + '</button>';
+        } else {
+          h += '<span class="pr-chip ok">\u2713 linked</span>';
+        }
+        h += '<button class="pr-btn" data-act="open-protein" data-id="' + lib.id + '">Open</button>';
+      } else if (!it.wraps) {
+        h += '<button class="pr-btn primaryish" data-act="cds-adopt" data-key="' + esc(it.key) + '" data-aa="' + sp.aa_start + '">Add to library</button>';
+      } else {
+        h += '<button class="pr-btn" disabled title="Spans the origin, so it has no single linear span">Add to library</button>';
+      }
+      h += '<button class="pr-btn" data-act="cds-fold-seg" data-key="' + esc(it.key) + '" data-aa="' + sp.aa_start + '">Fold</button>';
+      h += '<button class="pr-btn" data-act="cds-seg-show" data-key="' + esc(it.key) + '" data-aa="' + sp.aa_start + '">Map</button>';
+      h += '</div>';
+    });
+    h += '</div>';
+  } else {
+    h += '<div class="pr-cds-actions"><button class="pr-btn primaryish" data-act="cds-fold" data-key="' + esc(it.key) + '" data-what="full">Fold</button>' +
+         '<button class="pr-btn" data-act="cds-seq" data-key="' + esc(it.key) + '">' + (open ? 'Hide map' : 'Map') + '</button></div>';
+  }
+  // Only worth a banner when it is a near miss, not an exact piece match.
+  var lm = it.library_match;
+  if (lm && !anyLib) {
+    h += '<div class="pr-known"><i style="background:' + (lm.colour || '#8a7f72') + '"></i>Similar to <strong>' + esc(lm.name) + '</strong> in your library' +
+         '<span class="pr-chip">' + esc(lm.relation) + (lm.identity_percent ? ' \u00b7 ' + lm.identity_percent + '%' : '') + '</span>' +
+         '<span class="pr-spacer"></span><button class="pr-btn" data-act="open-protein" data-id="' + lm.id + '">Open it</button></div>';
+  }
 
-  if (!it.matches.length) h += '<div class="muted pr-hint">No related sequence elsewhere in the DNA manager.</div>';
-  else {
-    h += '<div class="pr-matches">';
+  // Everything else, out of the way.
+  h += '<details class="pr-more"><summary>More</summary><div class="pr-cds-actions">';
+  h += '<button class="pr-btn" data-act="cds-seq" data-key="' + esc(it.key) + '">' + (open ? 'Hide map' : 'Whole CDS on map') + '</button>';
+  if (pieces.length) h += '<button class="pr-btn" data-act="cds-fold" data-key="' + esc(it.key) + '" data-what="full">Fold whole construct</button>';
+  pieces.forEach(function(sp) {
+    if (sp.scar) h += '<button class="pr-btn" data-act="cds-fold-seg" data-key="' + esc(it.key) + '" data-aa="' + sp.aa_start + ':scar">Fold POI + ' + esc(sp.scar) + ' scar</button>';
+  });
+  if (!it.wraps) h += '<button class="pr-btn" data-act="cds-make" data-key="' + esc(it.key) + '" data-what="full">Save whole construct as a protein</button>';
+  h += '<button class="pr-btn" data-act="cds-copy" data-key="' + esc(it.key) + '">Copy sequence</button>';
+  if (!it.wraps && it.start && it.end) h += '<button class="pr-btn" data-act="cds-annotate" data-key="' + esc(it.key) + '">Annotate whole CDS</button>';
+  h += '<button class="pr-btn" data-act="cds-history" data-key="' + esc(it.key) + '">Map history</button>';
+  h += '</div>';
+  if ((it.matches || []).length) {
+    h += '<div class="pr-sec">Related sequences</div><div class="pr-matches">';
     it.matches.forEach(function(m) {
       var meta = _PR_RELATIONS[m.relation] || { label: m.relation, cls: '', note: '' };
       var recs = m.records || [];
-      h += '<div class="pr-match"><span class="pr-rel ' + meta.cls + '" title="' + esc(meta.note) + '">' + meta.label + '</span>';
-      var mname = esc(m.name || '');
-      if (m.cds_name) mname += '<span class="muted"> \u00b7 ' + esc(m.cds_name) + '</span>';
-      h += '<span class="pr-match-name" title="' + esc(recs.map(function(r) { return (r.name || '') + ' (' + r.kind + ' #' + r.id + ')'; }).join(', ')) + '">' +
-           mname + ((m.record_count || recs.length) > 1 ? '<span class="muted"> + ' + ((m.record_count || recs.length) - 1) + ' more</span>' :
-           (recs[0] ? '<span class="muted"> \u00b7 ' + esc(recs[0].kind) + ' #' + esc(recs[0].id) + '</span>' : '')) + '</span>';
-      h += '<span class="pr-chip">' + m.identity_percent + '%</span>';
-      if (m.substitution_count) {
-        var subs = m.substitutions.map(function(s) { return s.from + s.position + s.to; });
-        h += '<span class="pr-subs" title="' + esc(subs.join(' ')) + '">' + esc(subs.slice(0, 8).join(' ')) +
-             (subs.length > 8 ? ' +' + (subs.length - 8) : '') + '</span>';
-      }
-      h += '</div>';
+      var subs = (m.substitutions || []).map(function(x) { return x.from + x.position + x.to; });
+      h += '<div class="pr-match"><span class="pr-rel ' + meta.cls + '" title="' + esc(meta.note) + '">' + meta.label + '</span>' +
+           '<span class="pr-match-name">' + esc(m.name || '') +
+           ((m.record_count || recs.length) > 1 ? '<span class="muted"> + ' + ((m.record_count || recs.length) - 1) + ' more</span>' : '') + '</span>' +
+           '<span class="pr-chip">' + m.identity_percent + '%</span>' +
+           (subs.length ? '<span class="pr-subs" title="' + esc(subs.join(' ')) + '">' + esc(subs.slice(0, 8).join(' ')) + (subs.length > 8 ? ' +' + (subs.length - 8) : '') + '</span>' : '') +
+           '</div>';
     });
     h += '</div>';
   }
-
-  h += '<div class="pr-cds-actions">';
-  h += '<button class="pr-btn" data-act="cds-seq" data-key="' + esc(it.key) + '">' + (open ? 'Hide map' : 'Show map') + '</button>';
-  // The POI is what you normally want folded; tags go on afterwards to
-  // check they don't interfere, so the construct is a separate action.
-  if (it.core_len && it.core_len < it.aa_len) {
-    h += '<button class="pr-btn primaryish" data-act="cds-fold" data-key="' + esc(it.key) + '" data-what="core">Fold POI (' + it.core_len + ' aa)</button>';
-    h += '<button class="pr-btn" data-act="cds-fold" data-key="' + esc(it.key) + '" data-what="full">Fold whole construct</button>';
-  } else {
-    h += '<button class="pr-btn primaryish" data-act="cds-fold" data-key="' + esc(it.key) + '" data-what="full">Fold</button>';
-  }
-  var poiOnly = it.poi_start && it.poi_end && it.core_len && it.core_len < it.aa_len;
-  if (it.wraps) h += '<button class="pr-btn" disabled title="Spans the origin, so it has no single linear coding span to store">Create protein \u2014 n/a</button>';
-  else if (it.library_match) h += '<button class="pr-btn" data-act="open-protein" data-id="' + it.library_match.id + '">Open ' + esc(it.library_match.name) + '</button>';
-  else if (poiOnly) {
-    h += '<button class="pr-btn" data-act="cds-make" data-key="' + esc(it.key) + '" data-what="poi">Create POI (' + it.core_len + ' aa)</button>';
-    h += '<button class="pr-btn" data-act="cds-make" data-key="' + esc(it.key) + '" data-what="full">Create whole construct</button>';
-  } else h += '<button class="pr-btn" data-act="cds-make" data-key="' + esc(it.key) + '" data-what="full">Create protein</button>';
-  h += '<button class="pr-btn" data-act="cds-copy" data-key="' + esc(it.key) + '">Copy sequence</button>';
-  // Write this CDS onto the record's map. Only offered for a single
-  // occurrence that doesn't span the origin — a wrapped feature needs a
-  // compound location, which the writer here doesn't make.
-  if (!it.wraps && (it.occurrence_count || 1) >= 1 && it.start && it.end) {
-    h += '<button class="pr-btn" data-act="cds-annotate" data-key="' + esc(it.key) + '">Annotate on map</button>';
-  }
-  h += '<button class="pr-btn" data-act="cds-history" data-key="' + esc(it.key) + '">History</button>';
-  h += '</div>';
-
-  // Each unclaimed segment on its own: show it alone on the map (no tag
-  // annotations), or add just that stretch to the library. This is how a
-  // POI after a TEV site gets in when a longer carrier sits in front of it.
-  // A segment whose trailing RS was trimmed as a cloning scar shows the
-  // hierarchy instead of one number: clean protein, then +RS scar, then
-  // +affinity tag — each level foldable, showable and addable on its own.
-  if ((it.segments || []).length) {
-    h += '<div class="pr-segs"><div class="pr-sec">Segments in this CDS</div>';
-    it.segments.forEach(function(sseg) {
-      var scarred = !!sseg.scar;
-      h += '<div class="pr-seg"><span class="pr-chip">' + sseg.aa_start + '\u2013' + sseg.aa_end + ' aa</span>';
-      h += '<span class="pr-chip">' + sseg.length + ' aa</span>';
-      if (sseg.is_core) h += '<span class="pr-chip ok">POI</span>';
-      if (scarred) h += '<span class="pr-chip warn">RS scar</span>';
-      if (sseg.downstream_of_protease) h += '<span class="pr-chip warn">after ' + esc(sseg.preceded_by || 'protease') + '</span>';
-      else if (sseg.preceded_by) h += '<span class="pr-chip">after ' + esc(sseg.preceded_by) + '</span>';
-      h += '<span class="pr-spacer"></span>';
-      h += '<button class="pr-btn" data-act="cds-fold-seg" data-key="' + esc(it.key) + '" data-aa="' + sseg.aa_start + '">Fold ' + (scarred ? 'clean' : '') + '</button>';
-      if (scarred) h += '<button class="pr-btn" data-act="cds-fold-seg" data-key="' + esc(it.key) + '" data-aa="' + sseg.aa_start + ':scar">Fold with scar</button>';
-      h += '<button class="pr-btn" data-act="cds-seg-show" data-key="' + esc(it.key) + '" data-aa="' + sseg.aa_start + '">Show on map</button>';
-      if (scarred) h += '<button class="pr-btn" data-act="cds-seg-show" data-key="' + esc(it.key) + '" data-aa="' + sseg.aa_start + ':scar">Show with scar</button>';
-      if (sseg.genomic_start && sseg.genomic_end) {
-        h += '<button class="pr-btn" data-act="cds-make-seg" data-key="' + esc(it.key) + '" data-aa="' + sseg.aa_start + '">Add to library</button>';
-        if (scarred) h += '<button class="pr-btn" data-act="cds-make-seg" data-key="' + esc(it.key) + '" data-aa="' + sseg.aa_start + ':scar">Add with scar</button>';
-      } else {
-        h += '<button class="pr-btn" disabled title="Spans the origin, so it has no single linear coding span to store">Add to library</button>';
-      }
-      h += '</div>';
-      if (scarred) {
-        var withScar = (sseg.raw_end || sseg.aa_end) - sseg.aa_start + 1;
-        var hier = 'Clean ' + sseg.length + ' aa \u2192 + RS scar ' + withScar + ' aa';
-        if (sseg.next_module) hier += ' \u2192 + ' + esc(sseg.next_module) + ' ' + (withScar + (sseg.next_module_len || 0)) + ' aa';
-        h += '<div class="muted pr-hint" style="padding:.1rem 0 .3rem">' + hier + '</div>';
-      }
-    });
-    h += '<div class="pr-row" style="margin-top:.3rem"><button class="pr-btn" data-act="cds-map-whole" data-key="' + esc(it.key) + '">Show whole CDS on map</button></div>';
-    h += '</div>';
-  }
+  h += '</details>';
 
   if (_prAnno.forKey === it.key && _prAnno.history) {
-    h += '<div class="pr-hist"><div class="pr-sec" style="margin-top:0">Map revisions for ' +
-         esc(it.source.kind) + ' #' + it.source.id + '</div>';
+    h += '<div class="pr-hist"><div class="pr-sec" style="margin-top:0">Map revisions for ' + esc(it.source.kind) + ' #' + it.source.id + '</div>';
     if (!_prAnno.history.length) h += '<div class="muted pr-hint">No stored revisions yet \u2014 one is taken before each change.</div>';
     _prAnno.history.forEach(function(rv) {
-      h += '<div class="pr-hist-r"><span class="pr-chip' + (rv.is_revert ? ' warn' : '') + '">#' + rv.id + '</span>';
-      h += '<span class="pr-hist-s">' + esc(rv.summary || '') + '</span>';
-      h += '<span class="muted pr-hint">' + esc((rv.created || '').slice(0, 16).replace('T', ' ')) +
-           ' \u00b7 ' + rv.feature_count + ' features \u00b7 ' + esc(rv.source) + '</span>';
-      h += '<span class="pr-spacer"></span>';
-      h += '<a class="pr-link" href="/api/protein/gb/history/' + rv.id + '">Download</a>';
-      h += '<button class="pr-btn" data-act="gb-revert" data-rev="' + rv.id + '" data-key="' + esc(it.key) + '">Revert to this</button>';
-      h += '</div>';
+      h += '<div class="pr-hist-r"><span class="pr-chip' + (rv.is_revert ? ' warn' : '') + '">#' + rv.id + '</span>' +
+           '<span class="pr-hist-s">' + esc(rv.summary || '') + '</span>' +
+           '<span class="muted pr-hint">' + esc((rv.created || '').slice(0, 16).replace('T', ' ')) + ' \u00b7 ' + rv.feature_count + ' features \u00b7 ' + esc(rv.source) + '</span>' +
+           '<span class="pr-spacer"></span><a class="pr-link" href="/api/protein/gb/history/' + rv.id + '">Download</a>' +
+           '<button class="pr-btn" data-act="gb-revert" data-rev="' + rv.id + '" data-key="' + esc(it.key) + '">Revert to this</button></div>';
     });
     h += '</div>';
   }
   if (open) h += '<div class="pr-seqviz" id="pr-seqviz-mount"></div>';
-  h += '</div>';
-  return h;
+  return h + '</div>';
 }
 
 function _prCdsFind(key) {
@@ -1638,49 +1585,151 @@ async function _prRunCdsScan() {
   await renderProtein(document.getElementById('content'));
 }
 
-async function _prCreateFromCds(key, what, aaStart) {
+// Add a protein found in the scan to the library, link every record that
+// carries it, and write the POI, tags and scar onto their maps. The server
+// re-derives all of it from the DNA, so this only says WHICH protein and
+// asks for confirmation, because it edits .gb files (each is snapshotted
+// first, so Map history can undo it).
+async function _prAdopt(key, aaStart) {
   var it = _prCdsFind(key);
   if (!it) return;
-  var start = it.start, end = it.end, labelPart = '', descSuffix = '';
-  if (what === 'poi' && it.poi_start && it.poi_end) {
-    start = it.poi_start; end = it.poi_end;
-    labelPart = ' (POI)';
-    descSuffix = 'POI only, aa ' + (it.core_start || '') + '\u2013' + (it.core_end || '') + ' of the CDS';
-  } else if (aaStart) {
-    var scar = String(aaStart).indexOf(':scar') >= 0;
-    var sseg = (it.segments || []).filter(function(s) { return String(s.aa_start) === String(aaStart).split(':')[0]; })[0];
-    if (!sseg || !sseg.genomic_start || !sseg.genomic_end) {
-      toast('That segment has no single genomic span to store', true);
-      return;
-    }
-    if (scar) {
-      // Extend the clean span by the 6 nt of the RS scar, in the CDS's
-      // direction: forward end grows, minus-strand start shrinks.
-      if (it.strand === -1) { start = sseg.genomic_start - 6; end = sseg.genomic_end; }
-      else { start = sseg.genomic_start; end = sseg.genomic_end + 6; }
-      labelPart = ' (aa ' + sseg.aa_start + '\u2013' + (sseg.raw_end || sseg.aa_end) + ', with RS scar)';
-      descSuffix = 'Segment aa ' + sseg.aa_start + '\u2013' + (sseg.raw_end || sseg.aa_end) + ' of the CDS (with RS scar)' +
-                   (sseg.preceded_by ? ' (after ' + sseg.preceded_by + ')' : '');
-    } else {
-      start = sseg.genomic_start; end = sseg.genomic_end;
-      labelPart = ' (aa ' + sseg.aa_start + '\u2013' + sseg.aa_end + ')';
-      descSuffix = 'Segment aa ' + sseg.aa_start + '\u2013' + sseg.aa_end + ' of the CDS' +
-                   (sseg.preceded_by ? ' (after ' + sseg.preceded_by + ')' : '');
-    }
+  var seg = (it.segments || []).filter(function(x) { return String(x.aa_start) === String(aaStart); })[0];
+  if (!seg) return;
+  var occs = (it.occurrences || []).map(function(o) {
+    return { kind: o.kind, id: o.id, start: o.start, end: o.end, strand: o.strand };
+  });
+  if (!occs.length) { toast('No records to link', true); return; }
+  var name = '';
+  if (!seg.library) {
+    var base = seg.role === 'carrier' ? seg.carrier_name : (it.suggested_name || it.cds_name || (it.source.name + ' protein'));
+    name = prompt('Name for this protein:', base);
+    if (!name) return;
   }
+  var what = seg.library ? ('Link ' + occs.length + ' record' + (occs.length === 1 ? '' : 's') + ' to "' + seg.library.name + '"')
+                         : ('Add "' + name + '" and link ' + occs.length + ' record' + (occs.length === 1 ? '' : 's'));
+  if (!confirm(what + '?\n\nThis writes the protein, its tags and any cloning scar onto each record\u2019s map. ' +
+               'A restore point is saved first for every file (Map history).')) return;
+  try {
+    var r = await api('POST', '/api/protein/adopt', {
+      poi_sequence: seg.protein, occurrences: occs, name: name,
+      project: it.source.project || '', protein_id: seg.library ? seg.library.id : null, annotate: true
+    });
+    seg.library = { id: r.protein_id, name: r.name, colour: (seg.library && seg.library.colour) || '', all_linked: true };
+    var msg = (r.created ? 'Added ' : 'Linked ') + r.name + ' \u00b7 ' + r.linked.length + ' record' + (r.linked.length === 1 ? '' : 's') +
+              ' \u00b7 ' + r.features_added + ' feature' + (r.features_added === 1 ? '' : 's') + ' written';
+    if ((r.skipped || []).length) msg += ' \u00b7 ' + r.skipped.length + ' skipped (' + r.skipped[0].reason + ')';
+    toast(msg);
+    if ((r.notes || []).length) toast(r.notes[0]);
+    _pr.loaded = false;
+    await _prLoadAll();
+    await renderProtein(document.getElementById('content'));
+  } catch (e) { toast('Could not add: ' + (e.message || e), true); }
+}
+
+// ── DNA records for one protein (the protein page) ───────────────────────
+var _prVar = { cands: null, busy: false };
+
+function _prVariantsSectionHTML(p) {
+  return '<div class="pr-sect"><div class="pr-sect-h">DNA records<span class="pr-spacer"></span>' +
+         '<button class="pr-btn" data-act="var-find" data-id="' + p.id + '">Find more records</button></div>' +
+         '<div id="pr-variants"><div class="muted pr-hint">Loading\u2026</div></div></div>';
+}
+
+async function _prLoadVariants(id) {
+  var box = document.getElementById('pr-variants');
+  if (!box) return;
+  try {
+    var d = await api('GET', '/api/protein/proteins/' + id + '/variants');
+    var items = d.items || [];
+    var h = '';
+    if (!items.length) h += '<div class="muted pr-hint">No DNA records linked yet.</div>';
+    else {
+      h += '<table class="dna-table pr-log"><thead><tr><th>Record</th><th>Built as</th><th>Region</th><th>Map</th><th></th></tr></thead><tbody>';
+      items.forEach(function(v) {
+        h += '<tr><td class="dna-cell-name">' + esc(v.name || (v.kind + ' #' + v.id)) + '<div class="muted pr-hint">' + esc(v.kind) + ' #' + v.id + '</div></td>' +
+             '<td>' + esc((v.architecture || '').replace(/ - /g, ' \u2013 ') || '\u2014') + '</td>' +
+             '<td class="muted">' + (v.start || '') + '\u2013' + (v.end || '') + (v.strand === -1 ? ' (\u2212)' : '') + '</td>' +
+             '<td>' + (v.annotated ? '<span class="pr-chip ok">annotated</span>' : '<span class="pr-chip">\u2014</span>') + '</td>' +
+             '<td>' + (v.link_id ? '<button class="pr-btn" data-act="var-unlink" data-id="' + id + '" data-link="' + v.link_id + '">Unlink</button>'
+                                 : '<span class="muted pr-hint">original record</span>') + '</td></tr>';
+      });
+      h += '</tbody></table>';
+    }
+    h += '<div id="pr-var-cands">' + _prCandidatesHTML(id) + '</div>';
+    box.innerHTML = h;
+  } catch (e) { box.innerHTML = '<div class="muted pr-hint">Could not load records: ' + esc(e.message || '') + '</div>'; }
+}
+
+function _prCandidatesHTML(id) {
+  var c = _prVar.cands;
+  if (_prVar.busy) return '<div class="muted pr-hint" style="margin-top:.5rem">Searching the DNA manager\u2026</div>';
+  if (c === null) return '';
+  var fresh = c.map(function(x, i) { return { x: x, i: i }; }).filter(function(r) { return !r.x.linked; });
+  var h = '<div class="pr-sec" style="margin-top:.7rem">Found in the DNA manager</div>';
+  if (!fresh.length) return h + '<div class="muted pr-hint">Nothing new \u2014 every record carrying this protein is already linked.</div>';
+  fresh.forEach(function(r) {
+    h += '<div class="pr-var"><span class="pr-var-n">' + esc(r.x.name || (r.x.kind + ' #' + r.x.id)) + '</span>' +
+         '<span class="pr-var-a">' + esc((r.x.architecture || '').replace(/ - /g, ' \u2013 ')) + '</span>' +
+         '<span class="muted pr-hint">' + esc(r.x.use || '') + '</span><span class="pr-spacer"></span>' +
+         '<button class="pr-btn" data-act="var-link" data-id="' + id + '" data-i="' + r.i + '">Link</button></div>';
+  });
+  return h + '<div class="pr-row" style="margin-top:.4rem"><button class="pr-btn primaryish" data-act="var-link-all" data-id="' + id + '">Link all ' + fresh.length + '</button></div>';
+}
+
+async function _prFindVariants(id) {
+  _prVar.busy = true; _prVar.cands = null;
+  var box = document.getElementById('pr-var-cands');
+  if (box) box.innerHTML = _prCandidatesHTML(id);
+  try {
+    var d = await api('POST', '/api/protein/proteins/' + id + '/find-variants', { kinds: ['plasmid', 'gblock'] });
+    _prVar.cands = d.items || [];
+    toast('Looked through ' + d.scanned + ' records');
+  } catch (e) { _prVar.cands = []; toast('Search failed: ' + (e.message || e), true); }
+  _prVar.busy = false;
+  box = document.getElementById('pr-var-cands');
+  if (box) box.innerHTML = _prCandidatesHTML(id);
+}
+
+async function _prLinkCandidates(id, indexes) {
+  var p = _prById(id);
+  var list = (_prVar.cands || []).filter(function(x, i) { return !x.linked && (indexes === null || indexes.indexOf(i) >= 0); });
+  if (!p || !list.length) return;
+  if (!confirm('Link ' + list.length + ' record' + (list.length === 1 ? '' : 's') + ' to "' + p.name + '"?\n\nThis writes the protein, its tags and any cloning scar onto each map. A restore point is saved first for every file.')) return;
+  try {
+    var r = await api('POST', '/api/protein/adopt', {
+      poi_sequence: p.protein_seq, protein_id: id, annotate: true,
+      occurrences: list.map(function(x) { return { kind: x.kind, id: x.id, start: x.start, end: x.end, strand: x.strand }; })
+    });
+    toast('Linked ' + r.linked.length + ' \u00b7 ' + r.features_added + ' features written' + ((r.skipped || []).length ? ' \u00b7 ' + r.skipped.length + ' skipped' : ''));
+    list.forEach(function(x) { x.linked = true; });
+    await _prLoadVariants(id);
+  } catch (e) { toast('Could not link: ' + (e.message || e), true); }
+}
+
+async function _prUnlink(id, linkId) {
+  if (!confirm('Unlink this record? The protein and the record are kept; only the link is removed (map features stay).')) return;
+  try {
+    await api('DELETE', '/api/protein/proteins/' + id + '/links/' + linkId);
+    await _prLoadVariants(id);
+  } catch (e) { toast('Could not unlink: ' + (e.message || e), true); }
+}
+
+// Save the WHOLE construct as a protein. Saving just the POI is "Add to
+// library" (_prAdopt), which also links the records and annotates the maps.
+async function _prCreateFromCds(key) {
+  var it = _prCdsFind(key);
+  if (!it) return;
+  var start = it.start, end = it.end;
   if (!start || !end) { toast('No genomic span for that region', true); return; }
-  // Prefer the record's "use" note over its lab identifier — that is
-  // usually what the thing actually is.
-  var name = prompt('Name for the new protein:',
-                    (it.suggested_name || it.cds_name || (it.source.name + ' ORF')) + labelPart);
+  var name = prompt('Name for the new protein (whole construct):',
+                    it.suggested_name || it.cds_name || (it.source.name + ' ORF'));
   if (!name) return;
   try {
     await api('POST', '/api/protein/from-cds', {
       kind: it.source.kind, dna_id: it.source.id, start: start, end: end,
       strand: it.strand, name: name, project: it.source.project || '',
-      description: (it.cds_name ? ('CDS ' + it.cds_name + ' from ' + it.source.name)
-                               : ('ORF from ' + it.source.name)) +
-                   (descSuffix ? ' \u2014 ' + descSuffix : '')
+      description: it.cds_name ? ('CDS ' + it.cds_name + ' from ' + it.source.name)
+                               : ('ORF from ' + it.source.name)
     });
     toast('Protein created');
     _pr.loaded = false;
@@ -2058,8 +2107,27 @@ function _prRootClick(ev) {
     _prCds.segByKey[btn.getAttribute('data-key')] = 'whole';
     renderProtein(content);
   }
-  else if (act === 'cds-make') _prCreateFromCds(btn.getAttribute('data-key'), btn.getAttribute('data-what') || 'full');
-  else if (act === 'cds-make-seg') _prCreateFromCds(btn.getAttribute('data-key'), 'seg', btn.getAttribute('data-aa'));
+  else if (act === 'cds-make') _prCreateFromCds(btn.getAttribute('data-key'));
+  else if (act === 'cds-adopt') _prAdopt(btn.getAttribute('data-key'), btn.getAttribute('data-aa'));
+  else if (act === 'modules-for') {
+    // Jump to the editor with the name filled in, instead of telling you
+    // to go and find it.
+    var mname = btn.getAttribute('data-name') || '';
+    _prModules.open = true;
+    var focusEditor = function() {
+      var nm = document.getElementById('pr-mod-name'), ct = document.getElementById('pr-mod-cat'), sq = document.getElementById('pr-mod-seq');
+      if (nm) { nm.value = mname; nm.scrollIntoView({ block: 'center' }); }
+      // lacZ and resistance markers are never a POI; everything else here is a carrier.
+      if (ct) ct.value = /^(lacz|ampr|kanr|cmr|tetr|laci|arac|ccdb|sacb)$/i.test(mname) ? 'vector' : 'carrier';
+      if (sq) sq.focus();
+    };
+    if (_prModules.items === null) _prLoadModules().then(function() { setTimeout(focusEditor, 30); });
+    else { renderProtein(content); setTimeout(focusEditor, 60); }
+  }
+  else if (act === 'var-find') _prFindVariants(Number(id));
+  else if (act === 'var-link') _prLinkCandidates(Number(id), [Number(btn.getAttribute('data-i'))]);
+  else if (act === 'var-link-all') _prLinkCandidates(Number(id), null);
+  else if (act === 'var-unlink') _prUnlink(Number(id), Number(btn.getAttribute('data-link')));
   else if (act === 'cds-fold-seg') {
     var fsit = _prCdsFind(btn.getAttribute('data-key'));
     if (fsit && typeof openFoldLauncher === 'function') {
@@ -2272,6 +2340,12 @@ function _prStyles() {
   '.pr-jobline{font-size:.78rem;color:#6b6054;padding:.2rem 0;border-bottom:1px dotted #e7e0d4}' +
   // scan
   '.pr-scanbox{background:#fdfcfa;border:1px solid #d5cec0;border-radius:8px;padding:.9rem;margin-bottom:.9rem}' +
+  '.pr-scanbar{display:flex;align-items:flex-end;gap:.5rem;flex-wrap:wrap;margin-bottom:.4rem}' +
+  '.pr-adv{margin-bottom:.9rem;font-size:.8rem}.pr-adv summary,.pr-more summary{cursor:pointer;color:#8a7f72;font-size:.72rem;letter-spacing:.06em;text-transform:uppercase;padding:.2rem 0}' +
+  '.pr-adv[open]{background:#fdfcfa;border:1px solid #d5cec0;border-radius:8px;padding:.5rem .9rem}' +
+  '.pr-more{margin-top:.5rem;border-top:1px dotted #e0d8cb}' +
+  '.pr-known-inline{display:inline-flex;align-items:center;gap:.3rem;font-size:.78rem;color:#3f6b45}.pr-known-inline i{width:8px;height:8px;border-radius:50%}' +
+  '.pr-var-n{font-weight:600;color:#4a3f35;min-width:7rem}' +
   '.pr-scan-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:1.2rem;align-items:start}' +
   '.pr-scan-row{display:flex;gap:.35rem;align-items:center;flex-wrap:wrap}' +
   '.pr-scan-go{display:flex;flex-direction:column;gap:.4rem;justify-content:flex-start}' +

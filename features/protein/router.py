@@ -79,6 +79,16 @@ register_table("protein_links", """CREATE TABLE IF NOT EXISTS protein_links (
     created TEXT NOT NULL,
     UNIQUE(protein_id, dna_kind, dna_id, coding_start, coding_end))""")
 
+# Extra columns on protein_links, added in place so existing rows survive.
+# A link is one DNA record that carries the protein, with how it is built
+# (SmaO-RS-His6 vs SmaO-RS-Strep-II) and whether the map has been annotated.
+_LINK_COLUMNS = [
+    ("architecture", "TEXT DEFAULT ''"),
+    ("cds_start", "INTEGER"),
+    ("cds_end", "INTEGER"),
+    ("annotated", "INTEGER DEFAULT 0"),
+]
+
 router = APIRouter(prefix="/api", tags=["protein"])
 
 # kind -> (table, sequence column or None, .gb file prefix or None)
@@ -291,7 +301,7 @@ def _protein_stats(protein):
     lo, hi = 0.0, 14.0
     for _ in range(60):
         mid = (lo + hi) / 2.0
-        if charge(ph) > 0:
+        if charge(mid) > 0:
             lo = mid
         else:
             hi = mid
@@ -428,6 +438,9 @@ CARD_COLOURS = [
 def _ensure_stat_columns(conn):
     for col, decl in _STAT_COLUMNS:
         ensure_column(conn, "proteins", col, decl)
+    if _table_exists(conn, "protein_links"):
+        for col, decl in _LINK_COLUMNS:
+            ensure_column(conn, "protein_links", col, decl)
 
 
 def _seq_hash(seq):
@@ -1137,6 +1150,34 @@ def cds_scan(body: CdsScanRequest):
                     "protein": r["protein_seq"],
                     "core": _mods.core_of(r["protein_seq"], module_lib) or r["protein_seq"]})
 
+    # Which (protein, record) pairs are already linked, so a card can say
+    # "linked" instead of offering to add the same record again.
+    linked_pairs = set()
+    with get_db() as conn:
+        for r in conn.execute("SELECT id, dna_kind, dna_id FROM proteins").fetchall():
+            linked_pairs.add((r["id"], (r["dna_kind"] or "").lower(), r["dna_id"]))
+        if _table_exists(conn, "protein_links"):
+            for r in conn.execute("SELECT protein_id, dna_kind, dna_id FROM protein_links").fetchall():
+                linked_pairs.add((r["protein_id"], (r["dna_kind"] or "").lower(), r["dna_id"]))
+
+    def _piece_status(seq, occurrences):
+        """Is this exact protein in the library, and are all the records
+        that carry it already linked to it?"""
+        for lp in lib:
+            if lp["protein"] == seq:
+                recs = [(o["kind"], o["id"]) for o in occurrences]
+                done = all((lp["id"], (k or "").lower(), i) in linked_pairs for k, i in recs)
+                return {"id": lp["id"], "name": lp["name"], "colour": lp["colour"],
+                        "all_linked": done}
+        return None
+
+    arch_cache = {}
+
+    def _arch_of(protein):
+        if protein not in arch_cache:
+            arch_cache[protein] = _mods.decompose(protein, module_lib)["architecture"]
+        return arch_cache[protein]
+
     std_index = _cds.standard_part_index()
     threshold = int(body.common_threshold or 0)
     items, hidden_common, hidden_standard = [], 0, 0
@@ -1156,7 +1197,9 @@ def cds_scan(body: CdsScanRequest):
                                    (by_key.get((first_kind_of(g), first_id_of(g))) or {}).get("description")])),
             module_lib)
         src_row = by_key.get((first_kind_of(g), first_id_of(g))) or {}
-        suggested = _mods.suggest_name(src_row, g.get("name"))
+        suggested = _mods.suggest_poi_name(
+            [by_key.get((o.get("kind"), o.get("id"))) or {} for o in g["occurrences"]],
+            g.get("name"), module_lib)
         # Does the library already hold this protein? Compare cores, so a
         # saved untagged protein matches a tagged construct here.
         gcore = arch.get("core") or g["protein"]
@@ -1205,6 +1248,31 @@ def cds_scan(body: CdsScanRequest):
                 "nt": _cds.nt_for_aa(full_nt, seg["start"], seg["end"]),
                 "genomic_start": gs, "genomic_end": ge,
             })
+        for sg in seg_items:
+            sg["role"] = "poi"
+            sg["library"] = _piece_status(sg["protein"], g["occurrences"])
+        # Carriers (MBP, SUMO ...) are usually just a tag, but they are real
+        # proteins and are offered as a piece you can add in their own right:
+        # the first record where MBP is what you express gives it a card, and
+        # every later construct just lists it as part of how it is built.
+        for m in (arch.get("modules") or []):
+            if m.get("category") != "carrier" or not m.get("protein"):
+                continue
+            a0, a1 = m["start"] + 1, m["end"]
+            cs, ce = _cds.genomic_span_for_aa(
+                g.get("start"), g.get("end"), g.get("strand", 1), a0, a1,
+                wraps=bool(g.get("wraps")))
+            seg_items.append({
+                "aa_start": a0, "aa_end": a1, "length": a1 - a0 + 1,
+                "protein": m["protein"], "is_core": False, "role": "carrier",
+                "carrier_name": m["name"], "preceded_by": "", "next_module": "",
+                "downstream_of_protease": False, "scar": "", "scar_len": 0,
+                "raw_end": a1, "next_module_len": 0,
+                "nt": _cds.nt_for_aa(g.get("nt") or "", a0, a1),
+                "genomic_start": cs, "genomic_end": ce,
+                "library": _piece_status(m["protein"], g["occurrences"]),
+            })
+        seg_items.sort(key=lambda x: x["aa_start"])
         core_seg = next((s for s in seg_items if s["is_core"]), None)
         if core_seg:
             poi_nt, poi_start, poi_end = (core_seg["nt"], core_seg["genomic_start"],
@@ -1257,7 +1325,8 @@ def cds_scan(body: CdsScanRequest):
             "needs_sequence_for": named.get("missing_sequence") or [],
             "is_common": is_common,
             "occurrence_count": g["occurrence_count"],
-            "occurrences": g["occurrences"],
+            "occurrences": [dict(o, architecture=_arch_of(o.get("protein") or g["protein"]))
+                            for o in g["occurrences"]],
             "source": {"kind": first.get("kind"), "id": first.get("id"),
                        "name": first.get("name"), "project": first.get("project")},
             "matches": matches,
@@ -1813,58 +1882,73 @@ def llm_annotate(body: LlmAnnotateBody):
                 for m in it["matches"][:4]))
         lines.append(" | ".join(str(b) for b in bits))
 
-    prompt = "Coding sequences:\n" + "\n".join(lines)
-    if (body.instruction or "").strip():
-        prompt += "\n\nExtra instruction from the user: " + body.instruction.strip()[:400]
-
-    try:
-        raw = call_llm_3090(_LLM_ANNOTATE_SYSTEM, prompt, max_tokens=3000)
-    except Exception as e:
-        raise HTTPException(503, "The model is not available: %s" % e)
-
-    text = (raw or "").strip()
-    # Models wrap JSON in fences often enough that stripping them is worth
-    # the three lines; a hard failure here would waste a GPU round trip.
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
-    start, end = text.find("{"), text.rfind("}")
-    if start >= 0 and end > start:
-        text = text[start:end + 1]
-    try:
-        data = json.loads(text)
-    except Exception:
-        raise HTTPException(502, "The model did not return usable JSON. First 120 characters: "
-                                  + " ".join((raw or "").split())[:120])
-    # The model sometimes drops the {"items": ...} wrapper and returns a
-    # bare list. Accept both; anything else is a clean 502, not a 500.
-    if isinstance(data, list):
-        raw_items = data
-    elif isinstance(data, dict):
-        raw_items = data.get("items") or []
-    else:
-        raise HTTPException(502, "The model returned unexpected JSON (not an object or a list).")
-
-    out = []
+    # The model THINKS before it answers (see _chat_body in core/llm.py), and
+    # that thinking is paid for out of max_tokens. At 3000 tokens for 40
+    # items the budget was spent before any JSON came out, so the call
+    # returned an empty string and failed with a baffling "unusable JSON".
+    # So: small batches, a budget in line with the other LLM features
+    # (they use 120000), and a long timeout. A batch that fails does not
+    # lose the batches that worked.
+    BATCH, TOKENS, TIMEOUT = 6, 24000, 900
     known = {it.get("key") for it in items}
-    for s_item in raw_items:
-        if not isinstance(s_item, dict):
+    out, errors = [], []
+
+    def _parse(raw):
+        text = (raw or "").strip()
+        if not text:
+            raise ValueError("the model returned nothing (it most likely ran out of its "
+                             "thinking budget before answering)")
+        if text.startswith("```"):
+            text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+            text = re.sub(r"\s*```$", "", text)
+        i, j = text.find("{"), text.rfind("}")
+        if i < 0 or j <= i:
+            i, j = text.find("["), text.rfind("]")
+        if i < 0 or j <= i:
+            raise ValueError("no JSON in the reply: " + " ".join(text.split())[:100])
+        try:
+            data = json.loads(text[i:j + 1])
+        except Exception:
+            raise ValueError("the reply was cut off or malformed: "
+                             + " ".join(text.split())[:100])
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            return data.get("items") or []
+        raise ValueError("unexpected JSON (not an object or a list)")
+
+    for n in range(0, len(lines), BATCH):
+        chunk = lines[n:n + BATCH]
+        prompt = "Coding sequences:\n" + "\n".join(chunk)
+        if (body.instruction or "").strip():
+            prompt += "\n\nExtra instruction from the user: " + body.instruction.strip()[:400]
+        try:
+            raw = call_llm_3090(_LLM_ANNOTATE_SYSTEM, prompt, max_tokens=TOKENS, timeout=TIMEOUT)
+            raw_items = _parse(raw)
+        except LLMUnavailable as e:
+            errors.append(str(e))
+            break               # the model is down; the remaining batches would fail too
+        except Exception as e:
+            errors.append("batch %d: %s" % (n // BATCH + 1, e))
             continue
-        key = s_item.get("key")
-        if key not in known:
-            continue        # never accept a key the model invented
-        links_raw = s_item.get("links") if isinstance(s_item.get("links"), list) else []
-        out.append({
-            "key": key,
-            "name": str(s_item.get("name") or "")[:80],
-            "use": str(s_item.get("use") or "")[:300],
-            "confidence": str(s_item.get("confidence") or "")[:10],
-            "reason": str(s_item.get("reason") or "")[:300],
-            "links": [{"key": l.get("key"), "note": str(l.get("note") or "")[:200]}
-                      for l in links_raw
-                      if isinstance(l, dict) and l.get("key") in known][:5],
-        })
-    return {"items": out, "asked": len(items)}
+        for s_item in raw_items:
+            if not isinstance(s_item, dict) or s_item.get("key") not in known:
+                continue        # never accept a key the model invented
+            links_raw = s_item.get("links") if isinstance(s_item.get("links"), list) else []
+            out.append({
+                "key": s_item.get("key"),
+                "name": str(s_item.get("name") or "")[:80],
+                "use": str(s_item.get("use") or "")[:300],
+                "confidence": str(s_item.get("confidence") or "")[:10],
+                "reason": str(s_item.get("reason") or "")[:300],
+                "links": [{"key": l.get("key"), "note": str(l.get("note") or "")[:200]}
+                          for l in links_raw
+                          if isinstance(l, dict) and l.get("key") in known][:5],
+            })
+    if not out and errors:
+        raise HTTPException(503 if "Model" in errors[0] or "model" in errors[0] else 502,
+                            "LLM annotate failed: " + errors[0])
+    return {"items": out, "asked": len(items), "errors": errors}
 
 
 class ApplyAnnotationBody(BaseModel):
@@ -2035,3 +2119,338 @@ def annotate_cds(body: AnnotateCdsBody):
             raise HTTPException(400, str(e))
         conn.commit()
     return {"ok": True, "revision": rev, "features": n}
+
+
+# ── Adopt a POI: protein + linked records + annotated maps ───────────────────
+# One action for "this construct contains a protein I care about":
+#   1. find the protein in the library by sequence, or create it
+#   2. link EVERY record that carries it, with how each one is built
+#      (SmaO-RS-His6 in one record, SmaO-RS-Strep-II in another)
+#   3. write the POI, the tags, the protease site and the cloning scar onto
+#      each record's .gb, one history snapshot per file
+#
+# The server re-derives the architecture from the DNA itself rather than
+# trusting what the browser sends, so a stale scan cannot write wrong
+# coordinates onto a map.
+
+_FEATURE_COLOURS = {"tag": "#7b8cde", "carrier": "#b07cc6", "protease": "#e08a5b",
+                    "vector": "#9aa0a6", "scar": "#d4a017", "linker": "#b3a695"}
+
+
+def _locate_piece(kind, dna_id, cds_start, cds_end, strand, poi_seq, module_lib):
+    """Find `poi_seq` inside the CDS at cds_start..cds_end of a record.
+
+    Returns {"ok": True, aa_start, aa_end, span, features, architecture,
+    cds_span} or {"ok": False, "reason": ...}. Features are every module and
+    the scar with forward genomic spans.
+    """
+    try:
+        cds_start, cds_end = int(cds_start), int(cds_end)
+    except (TypeError, ValueError):
+        return {"ok": False, "reason": "no coordinates"}
+    if cds_end <= cds_start:
+        return {"ok": False, "reason": "spans the origin of the circular sequence"}
+    comp = _get_dna_component(kind, dna_id)
+    if not comp.get("found"):
+        return {"ok": False, "reason": "record not found"}
+    seq = _clean_dna(comp.get("sequence") or "")
+    if not seq:
+        return {"ok": False, "reason": "record has no sequence"}
+    if cds_end > len(seq):
+        return {"ok": False, "reason": "CDS runs past the end of the sequence"}
+    strand = -1 if int(strand or 1) == -1 else 1
+    nt = seq[cds_start - 1:cds_end]
+    if strand == -1:
+        nt = _revcomp_dna(nt)
+    protein, _ = _cds.translate_nt(nt)
+    d = _mods.decompose(protein, module_lib)
+
+    a0 = a1 = None
+    scar = None
+    for sg in d.get("segments") or []:
+        if sg.get("protein") == poi_seq:
+            a0, a1 = sg["start"], sg["end"]
+            if sg.get("scar"):
+                scar = (sg["end"] + 1, sg.get("raw_end") or sg["end"] + sg["scar_len"], sg["scar"])
+            break
+    if a0 is None:
+        for m in d.get("modules") or []:
+            if m.get("category") == "carrier" and m.get("protein") == poi_seq:
+                a0, a1 = m["start"] + 1, m["end"]
+                break
+    if a0 is None:
+        return {"ok": False, "reason": "this protein is not in that CDS"}
+
+    def span(x, y):
+        return _cds.genomic_span_for_aa(cds_start, cds_end, strand, x, y)
+
+    poi_span = span(a0, a1)
+    if not poi_span[0]:
+        return {"ok": False, "reason": "no single linear span for the POI"}
+    feats = []
+    for m in d.get("modules") or []:
+        if m.get("category") == "linker":
+            continue
+        if m["start"] + 1 == a0 and m["end"] == a1:
+            continue                     # the POI itself, annotated separately
+        ms = span(m["start"] + 1, m["end"])
+        if ms[0]:
+            feats.append({"name": m["name"], "category": m.get("category") or "tag",
+                          "start": ms[0], "end": ms[1]})
+    if scar:
+        ss = span(scar[0], scar[1])
+        if ss[0]:
+            feats.append({"name": "%s scar" % scar[2], "category": "scar",
+                          "start": ss[0], "end": ss[1]})
+    return {"ok": True, "aa_start": a0, "aa_end": a1, "span": poi_span,
+            "features": feats, "architecture": d.get("architecture") or "",
+            "cds_span": (cds_start, cds_end), "strand": strand}
+
+
+def _upsert_link(conn, protein_id, kind, dna_id, loc, annotated):
+    kind = kind.lower()
+    cs, ce = loc["span"]
+    row = conn.execute(
+        "SELECT id FROM protein_links WHERE protein_id=? AND dna_kind=? AND dna_id=? "
+        "AND coding_start=? AND coding_end=?", (protein_id, kind, dna_id, cs, ce)).fetchone()
+    vals = (loc["architecture"], loc["cds_span"][0], loc["cds_span"][1], 1 if annotated else 0)
+    if row:
+        conn.execute("UPDATE protein_links SET architecture=?, cds_start=?, cds_end=?, "
+                     "annotated=? WHERE id=?", vals + (row["id"],))
+        return False
+    conn.execute(
+        "INSERT INTO protein_links (protein_id, dna_kind, dna_id, coding_start, coding_end, "
+        "strand, cds_name, created, architecture, cds_start, cds_end, annotated) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (protein_id, kind, dna_id, cs, ce, loc["strand"], "", datetime.utcnow().isoformat()) + vals)
+    return True
+
+
+def _annotate_record(conn, kind, dna_id, protein_name, colour, loc):
+    """Write POI + tags + scar onto one record's .gb. Returns (n_added, why)."""
+    try:
+        path = _gb_path_for(kind, dna_id)
+    except HTTPException:
+        return 0, "no .gb for this record type"
+    if not os.path.isfile(path):
+        return 0, "no .gb file"
+    existing = {(f["start"], f["end"], (f["name"] or "").lower())
+                for f in _gbh.read_features(path)}
+    existing_spans = {(f["type"], f["start"], f["end"]) for f in _gbh.read_features(path)}
+    adds = []
+    ps, pe = loc["span"]
+    if ("CDS", ps, pe) not in existing_spans and (ps, pe, protein_name.lower()) not in existing:
+        adds.append({"name": protein_name, "type": "CDS", "start": ps, "end": pe,
+                     "strand": loc["strand"], "colour": colour or "#5b7a5e",
+                     "note": "Protein of interest (lab-notes)"})
+    for f in loc["features"]:
+        if (f["start"], f["end"], f["name"].lower()) in existing:
+            continue
+        adds.append({"name": f["name"], "type": "misc_feature", "start": f["start"],
+                     "end": f["end"], "strand": loc["strand"],
+                     "colour": _FEATURE_COLOURS.get(f["category"], "#7b8cde"),
+                     "note": "%s (lab-notes)" % f["category"]})
+    if not adds:
+        return 0, "already annotated"
+    _gbh.snapshot(conn, kind, dna_id, path, "adopt",
+                  "Before annotating %s and its tags" % protein_name)
+    _gbh.apply_edits(path, {}, adds, [])
+    return len(adds), ""
+
+
+class AdoptOccurrence(BaseModel):
+    kind: str
+    id: int
+    start: int
+    end: int
+    strand: Optional[int] = 1
+
+
+class AdoptBody(BaseModel):
+    poi_sequence: str
+    occurrences: list
+    name: Optional[str] = ""
+    project: Optional[str] = ""
+    protein_id: Optional[int] = None
+    annotate: Optional[bool] = True
+
+
+@router.post("/protein/adopt")
+def adopt_poi(body: AdoptBody):
+    poi = "".join(c for c in (body.poi_sequence or "").upper() if c.isalpha())
+    if len(poi) < 10:
+        raise HTTPException(400, "No protein sequence to add")
+    occs = [o for o in (body.occurrences or []) if isinstance(o, dict)]
+    if not occs:
+        raise HTTPException(400, "No DNA records given")
+
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        _modules_ready(conn)
+        module_lib = _mods.load_modules(conn)
+
+        located, skipped = [], []
+        for o in occs:
+            kind = (o.get("kind") or "").lower()
+            if kind not in DNA_KINDS:
+                skipped.append({"kind": kind, "id": o.get("id"), "reason": "unknown record type"})
+                continue
+            loc = _locate_piece(kind, o.get("id"), o.get("start"), o.get("end"),
+                                o.get("strand", 1), poi, module_lib)
+            if loc["ok"]:
+                located.append((kind, o.get("id"), o.get("name") or "", loc))
+            else:
+                skipped.append({"kind": kind, "id": o.get("id"), "reason": loc["reason"]})
+        if not located:
+            raise HTTPException(400, "Could not place this protein in any of the records: "
+                                + "; ".join("%s #%s %s" % (s["kind"], s["id"], s["reason"])
+                                            for s in skipped[:4]))
+
+        # Find or create the protein.
+        created = False
+        pid = body.protein_id
+        if pid and not conn.execute("SELECT 1 FROM proteins WHERE id=?", (pid,)).fetchone():
+            raise HTTPException(404, "Protein not found")
+        if not pid:
+            for r in conn.execute("SELECT id, protein_seq FROM proteins").fetchall():
+                if not r["protein_seq"]:
+                    continue
+                if r["protein_seq"] == poi:
+                    pid = r["id"]
+                    break
+        row = None
+        if not pid:
+            name = (body.name or "").strip()
+            if not name:
+                raise HTTPException(400, "A name is required for a new protein")
+            k0, i0, _n0, l0 = located[0]
+            now = datetime.utcnow().isoformat()
+            cur = conn.execute(
+                "INSERT INTO proteins (name, description, dna_kind, dna_id, coding_start, "
+                "coding_end, strand, project, notes, created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (name, "Added from the CDS scan", k0, i0, l0["span"][0], l0["span"][1],
+                 l0["strand"], body.project or "", "", now, now))
+            pid = cur.lastrowid
+            created = True
+        row = dict(conn.execute("SELECT * FROM proteins WHERE id=?", (pid,)).fetchone())
+        row = _refresh_row_stats(conn, row)
+        if created and row.get("protein_seq") and row["protein_seq"] != poi:
+            # The stored span must translate back to exactly this protein;
+            # anything else means the coordinates were wrong, so undo.
+            conn.execute("DELETE FROM proteins WHERE id=?", (pid,))
+            conn.commit()
+            raise HTTPException(500, "The saved span did not translate back to the protein "
+                                     "(%s vs %s aa); nothing was added."
+                                % (len(row.get("protein_seq") or ""), len(poi)))
+
+        linked, annotated, notes = [], 0, []
+        for kind, dna_id, rname, loc in located:
+            n_added, why = (0, "annotation off")
+            if body.annotate is not False:
+                try:
+                    n_added, why = _annotate_record(conn, kind, dna_id, row["name"],
+                                                    row.get("colour"), loc)
+                except Exception as e:
+                    n_added, why = 0, "could not write the map: %s" % e
+            annotated += n_added
+            _upsert_link(conn, pid, kind, dna_id, loc, n_added > 0 or why == "already annotated")
+            linked.append({"kind": kind, "id": dna_id, "name": rname,
+                           "architecture": loc["architecture"], "features_added": n_added})
+            if why and why not in ("already annotated", "annotation off"):
+                notes.append("%s #%s: %s" % (kind, dna_id, why))
+        conn.commit()
+    return {"ok": True, "protein_id": pid, "name": row["name"], "created": created,
+            "linked": linked, "skipped": skipped, "features_added": annotated, "notes": notes}
+
+
+# ── Variants of one protein ──────────────────────────────────────────────────
+
+@router.get("/protein/proteins/{protein_id}/variants")
+def protein_variants(protein_id: int):
+    """Every DNA record linked to a protein, with how each is built."""
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        p = conn.execute("SELECT * FROM proteins WHERE id=?", (protein_id,)).fetchone()
+        if not p:
+            raise HTTPException(404, "Protein not found")
+        p = dict(p)
+        links = _links_for(conn, protein_id)
+        names = {}
+        for l in links + ([{"dna_kind": p.get("dna_kind"), "dna_id": p.get("dna_id")}]
+                          if p.get("dna_kind") else []):
+            k = (l.get("dna_kind") or "").lower()
+            if k in DNA_KINDS and (k, l.get("dna_id")) not in names:
+                comp = _get_dna_component(k, l.get("dna_id"))
+                names[(k, l.get("dna_id"))] = comp.get("name") or ""
+    items = []
+    seen = set()
+    for l in links:
+        k = (l["dna_kind"] or "").lower()
+        seen.add((k, l["dna_id"]))
+        items.append({"link_id": l["id"], "kind": k, "id": l["dna_id"],
+                      "name": names.get((k, l["dna_id"]), ""),
+                      "architecture": l.get("architecture") or "",
+                      "start": l.get("coding_start"), "end": l.get("coding_end"),
+                      "strand": l.get("strand") or 1, "annotated": bool(l.get("annotated"))})
+    pk = (p.get("dna_kind") or "").lower()
+    if pk and (pk, p.get("dna_id")) not in seen:
+        items.insert(0, {"link_id": None, "kind": pk, "id": p.get("dna_id"),
+                         "name": names.get((pk, p.get("dna_id")), ""), "architecture": "",
+                         "start": p.get("coding_start"), "end": p.get("coding_end"),
+                         "strand": p.get("strand") or 1, "annotated": False,
+                         "primary": True})
+    return {"items": items}
+
+
+class FindVariantsBody(BaseModel):
+    kinds: Optional[list] = None
+
+
+@router.post("/protein/proteins/{protein_id}/find-variants")
+def find_variants(protein_id: int, body: FindVariantsBody):
+    """Search the DNA manager for records that carry this exact protein,
+    however it is tagged, and that are not linked yet."""
+    kinds = [k for k in (body.kinds or ["plasmid", "gblock"]) if k in _SCAN_KINDS]
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        p = conn.execute("SELECT * FROM proteins WHERE id=?", (protein_id,)).fetchone()
+        if not p:
+            raise HTTPException(404, "Protein not found")
+        p = dict(p)
+        if not p.get("protein_seq"):
+            p = _refresh_row_stats(conn, p)
+            conn.commit()
+        poi = p.get("protein_seq") or ""
+        if not poi:
+            raise HTTPException(400, "That protein has no sequence")
+        _modules_ready(conn)
+        conn.commit()
+        module_lib = _mods.load_modules(conn)
+        records = _scan_records(conn, kinds)
+        have = {(l["dna_kind"].lower(), l["dna_id"]) for l in _links_for(conn, protein_id)}
+        if p.get("dna_kind"):
+            have.add((p["dna_kind"].lower(), p["dna_id"]))
+
+    found, scanned = [], 0
+    for rec in records:
+        if not rec["has_sequence"]:
+            continue
+        scanned += 1
+        for e in _cds.collect_cds(rec, min_aa=max(10, len(poi)), include_unannotated=True):
+            if e["aa_len"] < len(poi):
+                continue
+            if poi not in e["protein"] and not any(
+                    poi == m.get("protein") for m in _mods.decompose(e["protein"], module_lib)["modules"]):
+                continue
+            loc = _locate_piece(rec["kind"], rec["id"], e.get("start"), e.get("end"),
+                                e.get("strand", 1), poi, module_lib)
+            if not loc["ok"]:
+                continue
+            found.append({"kind": rec["kind"], "id": rec["id"], "name": rec["name"],
+                          "use": rec.get("use") or rec.get("description") or "",
+                          "architecture": loc["architecture"], "start": e.get("start"),
+                          "end": e.get("end"), "strand": e.get("strand", 1),
+                          "linked": (rec["kind"], rec["id"]) in have})
+            break
+    found.sort(key=lambda f: (f["linked"], f["name"]))
+    return {"items": found, "scanned": scanned, "protein": p.get("name")}
