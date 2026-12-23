@@ -62,6 +62,23 @@ register_table("protein_calculations", """CREATE TABLE IF NOT EXISTS protein_cal
     pi REAL,
     created TEXT NOT NULL)""")
 
+# Additional DNA occurrences of a protein already in the library. A
+# protein row points at ONE component; the same protein usually sits in
+# several records, and batch-adding a scan hit that is already known
+# records those extra occurrences here instead of creating a duplicate.
+# A link carries the occurrence's whole-CDS span, as found by the scan.
+register_table("protein_links", """CREATE TABLE IF NOT EXISTS protein_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    protein_id INTEGER NOT NULL,
+    dna_kind TEXT NOT NULL,
+    dna_id INTEGER NOT NULL,
+    coding_start INTEGER,
+    coding_end INTEGER,
+    strand INTEGER DEFAULT 1,
+    cds_name TEXT DEFAULT '',
+    created TEXT NOT NULL,
+    UNIQUE(protein_id, dna_kind, dna_id, coding_start, coding_end))""")
+
 router = APIRouter(prefix="/api", tags=["protein"])
 
 # kind -> (table, sequence column or None, .gb file prefix or None)
@@ -98,7 +115,7 @@ RESIDUE_MASS = {
     'A': 71.0788, 'R': 156.1875, 'N': 114.1038, 'D': 115.0886,
     'C': 103.1388, 'E': 129.1155, 'Q': 128.1307, 'G': 57.0519,
     'H': 137.1411, 'I': 113.1594, 'L': 113.1594, 'K': 128.1741,
-    'M': 131.1925, 'F': 147.1766, 'P': 97.1167, 'S': 87.0782,
+    'M': 131.1825, 'F': 147.1766, 'P': 97.1167, 'S': 87.0782,
     'T': 101.1051, 'W': 186.2132, 'Y': 163.1760, 'V': 99.1326,
 }
 WATER_MASS = 18.01524
@@ -274,7 +291,7 @@ def _protein_stats(protein):
     lo, hi = 0.0, 14.0
     for _ in range(60):
         mid = (lo + hi) / 2.0
-        if charge(mid) > 0:
+        if charge(ph) > 0:
             lo = mid
         else:
             hi = mid
@@ -634,7 +651,7 @@ def dna_options(kind: Optional[str] = None, q: Optional[str] = None):
 
 
 @router.get("/protein/dna/{kind}/{dna_id}/translate")
-def translate_dna_component(kind: str, dna_id: int, coding_start: Optional[int] = None,
+def translate_dna_component(kind: str, dna_id: Optional[int] = None, coding_start: Optional[int] = None,
                             coding_end: Optional[int] = None, strand: Optional[int] = 1):
     comp = _get_dna_component(kind, dna_id)
     if not comp["found"]:
@@ -648,9 +665,9 @@ def translate_dna_component(kind: str, dna_id: int, coding_start: Optional[int] 
         comp["sequence"] = _revcomp_dna(fwd)
         comp["cds_sequence"] = None
         if coding_start is not None and coding_end is not None and L:
-            coding_start, coding_end = L - int(coding_end) + 1, L - int(coding_start) + 1
+            cstart, cend = L - int(coding_end) + 1, L - int(coding_start) + 1
     if coding_start or coding_end:
-        tr = _translate_from_start(comp["sequence"], coding_start, coding_end)
+        tr = _translate_from_start(comp["sequence"], cstart, cend)
     elif comp.get("cds_sequence"):
         tr = _translate_from_start(comp["cds_sequence"])
         if tr.get("ok"):
@@ -678,7 +695,7 @@ def calculate(body: CalculateRequest):
     if kind == "dna":
         translation = _translate_from_start(raw)
         if not translation.get("ok"):
-            raise HTTPException(400, "; ".join(translation.get("warnings") or ["Could not translate"] ))
+            raise HTTPException(400, "; ".join(translation.get("warnings") or ["Could not translate"]))
         protein_seq = translation["protein"]
     else:
         protein_seq = "".join(c for c in raw.upper() if c.isalpha())
@@ -878,7 +895,7 @@ def pdb_suggest(protein_id: int, identity: float = 0.3, rows: int = 10):
                     if ctx.get("alignment_length") and len(seq):
                         cover = round(100.0 * float(ctx["alignment_length"]) / len(seq), 1)
                     if ctx.get("evalue") is not None:
-                        evalue = ctx["evalue"]
+                        evalue = ctx.get("evalue")
         items.append({"pdb_id": pdb_id, "entity": ident,
                       "score": round(float(hit.get("score") or 0), 3),
                       "identity_percent": pct, "coverage_percent": cover,
@@ -1048,7 +1065,7 @@ def cds_scan(body: CdsScanRequest):
     # fragments, so they match everything weakly and add noise.
     targets = [k for k in (body.targets or ["plasmid", "gblock"]) if k in _SCAN_KINDS]
     if not sources:
-        raise HTTPException(400, "Pick at least one source kind to scan")
+        raise HTTPException(400, "Pick at least one kind to scan")
     min_aa = max(10, min(5000, int(body.min_aa or 50)))
     max_subs = max(1, min(200, int(body.max_substitutions or 25)))
     min_identity = max(0.0, min(100.0, float(body.min_identity if body.min_identity is not None else 70.0)))
@@ -1310,6 +1327,171 @@ def create_from_cds(body: CreateFromCds):
     return row
 
 
+# ── Linked DNA occurrences and batch add ──────────────────────────────────────
+# A protein row points at ONE DNA component. Batch-adding a scan hit that
+# is already in the library records its extra occurrences in protein_links
+# instead of creating a duplicate; a new hit creates one protein from its
+# span and links the rest. Links carry the occurrence's whole-CDS span.
+
+def _links_for(conn, protein_id):
+    if not _table_exists(conn, "protein_links"):
+        return []
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM protein_links WHERE protein_id=? ORDER BY created ASC, id ASC",
+        (protein_id,)).fetchall()]
+
+
+def _add_link(conn, protein_id, kind, dna_id, start, end, strand, cds_name=""):
+    """Record one occurrence. Returns True only if a new row was inserted.
+
+    Skips spans that duplicate the protein's primary link or an existing
+    link, and spans that are not a single linear region."""
+    try:
+        kind = (kind or "").lower()
+        start, end = int(start), int(end)
+        strand = -1 if int(strand or 1) == -1 else 1
+    except (TypeError, ValueError):
+        return False
+    if kind not in DNA_KINDS or not start or end <= start:
+        return False
+    row = conn.execute("SELECT dna_kind, dna_id, coding_start, coding_end FROM proteins WHERE id=?",
+                       (protein_id,)).fetchone()
+    if row and (row["dna_kind"] or "").lower() == kind and row["dna_id"] == dna_id \
+            and row["coding_start"] == start and row["coding_end"] == end:
+        return False  # already the primary link
+    if conn.execute("SELECT 1 FROM protein_links WHERE protein_id=? AND dna_kind=? AND dna_id=? "
+                    "AND coding_start=? AND coding_end=?",
+                    (protein_id, kind, dna_id, start, end)).fetchone():
+        return False  # already linked
+    conn.execute(
+        "INSERT INTO protein_links (protein_id, dna_kind, dna_id, coding_start, coding_end, "
+        "strand, cds_name, created) VALUES (?,?,?,?,?,?,?,?)",
+        (protein_id, kind, dna_id, start, end, strand, cds_name or "",
+         datetime.utcnow().isoformat()))
+    return True
+
+
+@router.get("/protein/proteins/{protein_id}/links")
+def list_protein_links(protein_id: int):
+    with get_db() as conn:
+        if not conn.execute("SELECT 1 FROM proteins WHERE id=?", (protein_id,)).fetchone():
+            raise HTTPException(404, "Protein not found")
+        return {"items": _links_for(conn, protein_id)}
+
+
+@router.delete("/protein/proteins/{protein_id}/links/{link_id}")
+def delete_protein_link(protein_id: int, link_id: int):
+    with get_db() as conn:
+        cur = conn.execute("DELETE FROM protein_links WHERE id=? AND protein_id=?",
+                           (link_id, protein_id))
+        conn.commit()
+        if not cur.rowcount:
+            raise HTTPException(404, "Link not found")
+    return {"ok": True}
+
+
+class BatchAddLink(BaseModel):
+    kind: str
+    dna_id: int
+    start: int
+    end: int
+    strand: Optional[int] = 1
+    cds_name: Optional[str] = ""
+
+
+class BatchAddEntry(BaseModel):
+    key: Optional[str] = None      # scan item key, echoed back in the result
+    kind: str
+    dna_id: int
+    start: int
+    end: int
+    strand: Optional[int] = 1
+    name: str
+    description: Optional[str] = ""
+    project: Optional[str] = ""
+    protein_id: Optional[int] = None   # library match the UI saw, if any
+    links: Optional[list] = None       # other occurrences of this protein
+
+
+class BatchAddBody(BaseModel):
+    entries: list
+
+
+@router.post("/protein/batch-add")
+def batch_add(body: BatchAddBody):
+    """Add many scan hits at once, without duplicates.
+
+    An entry naming a protein already in the library becomes LINKS: its
+    span plus every listed occurrence is recorded on that protein instead
+    of creating a second row. A new entry creates one protein from its
+    span and links the rest. One bad entry never blocks the others;
+    everything is reported back as created / linked / skipped.
+    """
+    entries = body.entries or []
+    if not entries:
+        raise HTTPException(400, "Nothing to add")
+    created, linked, skipped = [], [], []
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        for entry in entries:
+            if not isinstance(entry, dict):
+                skipped.append({"key": None, "name": "", "reason": "malformed entry"})
+                continue
+            try:
+                name = (entry.get("name") or "").strip()
+                kind = (entry.get("kind") or "").lower()
+                if kind not in DNA_KINDS:
+                    skipped.append({"key": entry.get("key"), "name": name,
+                                    "reason": "unknown kind"})
+                    continue
+                if not name:
+                    skipped.append({"key": entry.get("key"), "name": "",
+                                    "reason": "no name"})
+                    continue
+                start, end = entry.get("start"), entry.get("end")
+                if not start or not end or int(end) <= int(start):
+                    skipped.append({"key": entry.get("key"), "name": name,
+                                    "reason": "spans the origin or has no linear span"})
+                    continue
+                strand = -1 if int(entry.get("strand") or 1) == -1 else 1
+                extra = [l for l in (entry.get("links") or []) if isinstance(l, dict)]
+                pid = entry.get("protein_id")
+                if pid and conn.execute("SELECT id, name FROM proteins WHERE id=?",
+                                        (pid,)).fetchone():
+                    added = 0
+                    if _add_link(conn, pid, kind, entry.get("dna_id"),
+                                 start, end, strand):
+                        added += 1
+                    for l in extra:
+                        if _add_link(conn, pid, l.get("kind"), l.get("dna_id"),
+                                     l.get("start"), l.get("end"),
+                                     l.get("strand", 1), l.get("cds_name") or ""):
+                            added += 1
+                    linked.append({"key": entry.get("key"), "protein_id": pid,
+                                   "name": name, "added": added})
+                    continue
+                now = datetime.utcnow().isoformat()
+                cur = conn.execute(
+                    "INSERT INTO proteins (name, description, dna_kind, dna_id, coding_start, "
+                    "coding_end, strand, project, notes, created, updated) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (name, entry.get("description") or "", kind, entry.get("dna_id"),
+                     int(start), int(end), strand, entry.get("project") or "", "", now, now))
+                new_id = cur.lastrowid
+                for l in extra:
+                    _add_link(conn, new_id, l.get("kind"), l.get("dna_id"),
+                              l.get("start"), l.get("end"),
+                              l.get("strand", 1), l.get("cds_name") or "")
+                created.append({"key": entry.get("key"), "protein_id": new_id,
+                                "name": name})
+            except Exception as e:
+                skipped.append({"key": entry.get("key"),
+                                "name": (entry.get("name") or ""),
+                                "reason": str(e)[:200]})
+        conn.commit()
+    return {"created": created, "linked": linked, "skipped": skipped}
+
+
 # ── Card thumbnails ──────────────────────────────────────────────────────────
 # The viewer renders a structure with 3Dmol in the browser; when it does, the
 # page posts a PNG snapshot back here and the library card shows it. Doing it
@@ -1321,13 +1503,8 @@ os.makedirs(THUMB_DIR, exist_ok=True)
 _MAX_THUMB_BYTES = 2 * 1024 * 1024
 
 
-def _thumb_path(protein_id):
-    return os.path.join(THUMB_DIR, "protein_%d.png" % int(protein_id))
-
-
 class ThumbBody(BaseModel):
     png: str          # data:image/png;base64,....
-
 
 @router.post("/protein/proteins/{protein_id}/thumbnail")
 def put_thumbnail(protein_id: int, body: ThumbBody):
@@ -1411,7 +1588,7 @@ def fold_targets(q: Optional[str] = None):
 
 # ── Fusion modules ───────────────────────────────────────────────────────────
 # The pieces a construct can be built from. Short motifs ship built in; carriers
-# like MBP and SUMO are added by pasting the sequence once, because writing out a
+# like MBP and SUMO are added by pasting a sequence once, because writing out a
 # 370-residue MBP from memory and being slightly wrong would mis-split every construct
 # that uses it.
 
@@ -1592,7 +1769,7 @@ _LLM_ANNOTATE_SYSTEM = (
 @router.post("/protein/llm-annotate")
 def llm_annotate(body: LlmAnnotateBody):
     try:
-        from core.llm import call_llm_3090, LLMUnavailable
+        from core.llm import call_llm_3090, get_llm_status, LLMUnavailable
     except Exception as e:
         raise HTTPException(503, "LLM helper unavailable: %s" % e)
 
@@ -1601,6 +1778,17 @@ def llm_annotate(body: LlmAnnotateBody):
         raise HTTPException(400, "Nothing to annotate")
     if len(items) > 40:
         items = items[:40]
+
+    # Fail fast when the model is off instead of waiting out the full
+    # timeout (300s) on a dead route. 'busy' still goes through: the
+    # server serialises requests.
+    try:
+        status = get_llm_status()
+    except Exception:
+        status = {}
+    if status.get("state") in ("off", "refused", "starting"):
+        raise HTTPException(503, "The model is %s (%s) — wake the workstation and try again."
+                            % (status.get("state"), status.get("reason") or "unavailable"))
 
     lines = []
     for it in items:
@@ -1646,17 +1834,26 @@ def llm_annotate(body: LlmAnnotateBody):
     try:
         data = json.loads(text)
     except Exception:
-        raise HTTPException(502, "The model did not return usable JSON. First 300 characters: "
-                                 + (raw or "")[:300])
+        raise HTTPException(502, "The model did not return usable JSON. First 120 characters: "
+                                  + " ".join((raw or "").split())[:120])
+    # The model sometimes drops the {"items": ...} wrapper and returns a
+    # bare list. Accept both; anything else is a clean 502, not a 500.
+    if isinstance(data, list):
+        raw_items = data
+    elif isinstance(data, dict):
+        raw_items = data.get("items") or []
+    else:
+        raise HTTPException(502, "The model returned unexpected JSON (not an object or a list).")
 
     out = []
     known = {it.get("key") for it in items}
-    for s_item in (data.get("items") or []):
+    for s_item in raw_items:
         if not isinstance(s_item, dict):
             continue
         key = s_item.get("key")
         if key not in known:
             continue        # never accept a key the model invented
+        links_raw = s_item.get("links") if isinstance(s_item.get("links"), list) else []
         out.append({
             "key": key,
             "name": str(s_item.get("name") or "")[:80],
@@ -1664,7 +1861,7 @@ def llm_annotate(body: LlmAnnotateBody):
             "confidence": str(s_item.get("confidence") or "")[:10],
             "reason": str(s_item.get("reason") or "")[:300],
             "links": [{"key": l.get("key"), "note": str(l.get("note") or "")[:200]}
-                      for l in (s_item.get("links") or [])
+                      for l in links_raw
                       if isinstance(l, dict) and l.get("key") in known][:5],
         })
     return {"items": out, "asked": len(items)}
