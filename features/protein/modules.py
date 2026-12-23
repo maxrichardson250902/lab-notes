@@ -60,8 +60,6 @@ ALIASES = {
     "V5": "V5-tag",
     "S-tag": "S tag",
     "Avi": "AviTag, BirA site",
-    "S-tag": "S tag",
-    "V5": "V5-tag",
     "Sortase": "SrtA, sortase A, LPETG",
 }
 
