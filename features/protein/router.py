@@ -479,8 +479,8 @@ class UpdateProtein(BaseModel):
     description: Optional[str] = None
     dna_kind: Optional[str] = None
     dna_id: Optional[int] = None
-    coding_start: Optional[str] = None
-    coding_end: Optional[str] = None
+    coding_start: Optional[int] = None
+    coding_end: Optional[int] = None
     project: Optional[str] = None
     notes: Optional[str] = None
 
