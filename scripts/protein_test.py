@@ -16,6 +16,13 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
+# Python puts the script's directory (scripts/) on sys.path, not the
+# repo root, so `import core` fails under
+# `docker compose exec lab-notes python3 scripts/protein_test.py`.
+# Add the repo root first (same fix as scripts/lab_agent_test.py and
+# scripts/tool_probe.py).
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
 tmp.close()
 
