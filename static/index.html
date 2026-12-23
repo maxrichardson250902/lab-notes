@@ -32300,7 +32300,7 @@ window._codBatchSaveParts = _codBatchSaveParts;
 // Thumbnails: the browser renders the structure with 3Dmol anyway, so when
 // it does it posts a PNG snapshot back to the server. That avoids needing a
 // headless GL renderer in the container and costs one small write per
-// structure instead of a live canvas per card.
+// structure instead of one per card.
 //
 // Event handling is delegation-based throughout: controls carry data-act and
 // a single listener dispatches, so no handler attributes are built out of JS
@@ -32335,6 +32335,7 @@ var _PR_DOCK_TABS = [
 var _pvSel = {};
 
 var _prCds = { running: false, result: null, error: null, seqFor: null,
+               segByKey: {},   // key -> aa_start of the segment on the map, or 'whole', or 'aa:scar'
                opts: { sources: ['plasmid'], targets: ['plasmid', 'gblock'],
                        min_aa: 50, include_unannotated: true,
                        only_with_matches: false, hide_common: true,
@@ -32406,12 +32407,10 @@ function _prById(id) {
   return null;
 }
 function _prStructuresFor(id) {
-  id = Number(id);
   return _pr.structures.filter(function(s) { return Number(s.protein_id) === id; });
 }
 function _prColour(p) { return (p && p.colour) || '#8a7f72'; }
 function _prJobsFor(id) {
-  id = Number(id);
   return _pr.boltzJobs.filter(function(j) { return Number(j.protein_id) === id; });
 }
 function _prProjects() {
@@ -32473,7 +32472,7 @@ async function renderProtein(el) {
   h += '<input id="pr-search" class="pr-input pr-search" placeholder="Search name, description, project\u2026" value="' + esc(_pr.search) + '">';
   h += '<select id="pr-project" class="pr-select"><option value="">All projects</option>';
   _prProjects().forEach(function(pj) {
-    h += '<option value="' + esc(pj) + '"' + (pj === _pr.project ? ' selected' : '') + '>' + esc(pj) + '</option>';
+    h += '<option value="' + esc(pj) + '"' + (_pr.project === pj ? ' selected' : '') + '>' + esc(pj) + '</option>';
   });
   h += '</select>';
   h += '<select id="pr-sort" class="pr-select">';
@@ -32590,6 +32589,7 @@ async function _prRenderDetail(el) {
   h += '<span class="pr-spacer"></span>';
   h += '<button class="pr-btn" data-act="edit" data-id="' + p.id + '">Edit</button>';
   h += '<button class="pr-btn" data-act="refresh-one" data-id="' + p.id + '">Recompute</button>';
+  h += '<button class="pr-btn" data-act="as-module" data-id="' + p.id + '" title="Copy this protein\u2019s translated sequence into the fusion modules, so future CDS scans recognise it">Add as fusion module</button>';
   h += '</div>';
 
   if (p.description) h += '<div class="pr-ddesc">' + esc(p.description) + '</div>';
@@ -32609,7 +32609,7 @@ async function _prRenderDetail(el) {
       h += '<button class="pr-tog' + ((_pv.style[p.id] || 'cartoon') === o[0] ? ' on' : '') + '" data-act="vstyle" data-id="' + p.id + '" data-val="' + o[0] + '">' + o[1] + '</button>';
     });
     h += '</span><span class="pr-vgroup">';
-    [['entry', 'Entry'], ['plddt', 'pLDDT'], ['bfactor', 'B-factor'], ['chain', 'Chain'], ['spectrum', 'N\u2192C']].forEach(function(o) {
+    [['entry', 'Entry'], ['entry', 'Entry'], ['entry', 'Entry'], ['entry', 'Entry'], ['entry', 'Entry']].forEach(function(o) {
       h += '<button class="pr-tog' + ((_pv.mode[p.id] || 'entry') === o[0] ? ' on' : '') + '" data-act="vmode" data-id="' + p.id + '" data-val="' + o[0] + '">' + o[1] + '</button>';
     });
     h += '</span>';
@@ -32652,12 +32652,15 @@ async function _prRenderDetail(el) {
        '</div>' + _prStructuresInline(p) + '</div>';
 
   // ── prediction log
+  h += _prVariantsSectionHTML(p);
   h += '<div class="pr-sect"><div class="pr-sect-h">Prediction log</div>' + _prJobLogHTML(p) + '</div>';
 
   h += '</div>';
   el.innerHTML = h + _prStyles();
   _prBindRoot();
   _prBindSeqBox();
+  _prVar.cands = null; _prVar.busy = false;
+  _prLoadVariants(p.id);
   _prRenderDock();
   if (structs.length) _prMountViewer(p.id);
 }
@@ -32675,7 +32678,7 @@ function _prValuesRow(p) {
   h += cell('GRAVY', (p.gravy === null || p.gravy === undefined) ? null : Number(p.gravy).toFixed(3), 'Kyte-Doolittle; positive = hydrophobic');
   h += cell('Instability', (p.instability === null || p.instability === undefined) ? null :
             Number(p.instability).toFixed(2) + (p.instability > 40 ? ' (unstable)' : ' (stable)'), 'Guruprasad index');
-  h += cell('Aromaticity', (p.aromaticity === null || p.aromaticity === undefined) ? null : Number(p.aromaticity).toFixed(1) + ' %');
+  h += cell('Aromaticity', p.aromaticity ? Number(p.aromaticity).toFixed(1) + ' %' : null);
   h += cell('\u03b5 at 280 nm', p.ext_coeff, 'M\u207b\u00b9cm\u207b\u00b9, all Cys reduced');
   if (p.ext_coeff && p.kda) h += cell('A280, 1 mg/mL', (Number(p.ext_coeff) / (Number(p.kda) * 1000)).toFixed(3));
   h += cell('Charged', '+' + (p.charge_pos || 0) + ' / \u2212' + (p.charge_neg || 0));
@@ -32683,7 +32686,6 @@ function _prValuesRow(p) {
   h += cell('Boltz jobs', _prJobsFor(p.id).length);
   return h;
 }
-
 
 function _prNoStructurePrompt(p) {
   var h = '<div class="pr-prompt">';
@@ -33120,8 +33122,7 @@ function _prBoltzPanel(t) {
   h += '</div><div class="pr-row" style="margin-top:.4rem">';
   h += '<input id="pr-copies" class="pr-input pr-num" type="number" min="2" max="8" value="5">';
   h += '<button class="pr-btn" data-act="boltz-submit-custom" data-intent="multimer">Submit custom N</button>';
-  h += '</div>';
-  h += '<div class="pr-panel-note">Capped at 8 chains. Cost scales with total residues \u2014 a tetramer of a ' + t.seq_len + '-mer is a ' + (t.seq_len * 4) + '-residue complex.</div>';
+  h += '</div><div class="pr-panel-note">Capped at 8 chains. Cost scales with total residues \u2014 a tetramer of a ' + (t.seq_len * 4) + '-residue complex.</div>';
   h += '<div class="pr-sec">Parameters</div><div class="pr-row">';
   h += '<label class="pr-mini">Recycles<input id="pr-recycle" class="pr-input pr-num" type="number" min="0" max="10" value="3"></label>';
   h += '<label class="pr-mini">Samples<input id="pr-samples" class="pr-input pr-num" type="number" min="1" max="20" value="1"></label>';
@@ -33171,7 +33172,7 @@ function _prStructuresPanel(p) {
   h += '</div>';
 
   h += '<div class="pr-dcol"><div class="pr-sec">Pull from RCSB PDB</div><div class="pr-row">';
-  h += '<input id="pr-pdb-id" class="pr-input" placeholder="e.g. 1TFD" maxlength="4" style="width:7rem">';
+  h += '<input id="pr-pdb-id" class="pr-input" placeholder="e.g. 1TFD" style="width:7rem">';
   h += '<button class="pr-btn" data-act="pdb-fetch" data-id="' + p.id + '">Fetch</button>';
   h += '<button class="pr-btn" data-act="pdb-suggest" data-id="' + p.id + '">Suggest by sequence</button></div>';
   h += '<div id="pr-pdb-hits">' + _prPdbHitsHTML(p) + '</div>';
@@ -33322,9 +33323,8 @@ function _pvLegend(id) {
       Number(meta.bMin || 0).toFixed(1) + '\u2013' + Number(meta.bMax || 0).toFixed(1) + ').</span>';
   } else if (mode === 'bfactor') {
     h += '<span class="pr-leg-title">B-factor</span>';
-    h += '<span class="pr-leg"><i style="background:rgb(0,80,255)"></i>low / ordered</span>';
+    h += '<span class="pr-leg"><i style="background:rgb(255,80,0)"></i>low / ordered</span>';
     h += '<span class="pr-leg"><i style="background:rgb(255,80,0)"></i>high / mobile</span>';
-    h += '<span class="pr-leg-note">range ' + Number(meta.bMin || 0).toFixed(1) + '\u2013' + Number(meta.bMax || 0).toFixed(1) + '</span>';
   } else if (mode === 'chain') {
     h += '<span class="pr-leg-title">Chains</span><span class="pr-leg-note">' + esc((meta.chains || []).join(', ') || '\u2014') + '</span>';
   }
@@ -33375,48 +33375,47 @@ var _PR_SCAN_KINDS = [['plasmid', 'Plasmids'], ['kitpart', 'Kit parts'],
 
 function _prCdsViewHTML() {
   var o = _prCds.opts;
-  var h = '<div class="pr-scanbox">';
-  h += '<div class="pr-scan-grid">';
-
-  h += '<div><div class="pr-sec">Scan for CDSs in</div><div class="pr-scan-row">';
+  var hasResult = _prCds.result && _prCds.result.items && _prCds.result.items.length;
+  // The everyday controls: where to look, how short a protein to ignore,
+  // and the three actions. Everything else is a sensible default behind
+  // "More options" rather than a wall of checkboxes.
+  var h = '<div class="pr-scanbox pr-scanbar">';
+  h += '<span class="pr-scan-lbl">Scan</span>';
   _PR_SCAN_KINDS.forEach(function(k) {
     h += '<button class="pr-tog' + (o.sources.indexOf(k[0]) >= 0 ? ' on' : '') + '" data-act="scan-src" data-val="' + k[0] + '">' + k[1] + '</button>';
   });
+  h += '<label class="pr-mini">Min length (aa)<input id="pr-scan-minaa" class="pr-input pr-num" type="number" min="10" max="5000" value="' + o.min_aa + '"></label>';
+  h += '<span class="pr-spacer"></span>';
+  h += '<button class="pr-btn" data-act="modules">' + (_prModules.open ? 'Hide' : '\u2699') + ' Tags &amp; fusion parts</button>';
+  if (hasResult) {
+    h += '<button class="pr-btn" data-act="llm-annotate"' + (_prLlm.busy ? ' disabled' : '') + '>' +
+         (_prLlm.busy ? 'Asking the model\u2026' : '\u2728 Suggest names') + '</button>';
+  }
+  h += '<button class="btn primary" data-act="run-scan"' + (_prCds.running ? ' disabled' : '') + '>' +
+       (_prCds.running ? 'Scanning\u2026' : 'Find proteins') + '</button>';
   h += '</div>';
-  h += '<div class="pr-sec">Match against</div><div class="pr-scan-row">';
+
+  h += '<details class="pr-adv"><summary>More options</summary><div class="pr-scan-grid">';
+  h += '<div><div class="pr-sec">Match against</div><div class="pr-scan-row">';
   _PR_SCAN_KINDS.forEach(function(k) {
     h += '<button class="pr-tog' + (o.targets.indexOf(k[0]) >= 0 ? ' on' : '') + '" data-act="scan-tgt" data-val="' + k[0] + '">' + k[1] + '</button>';
   });
   h += '</div></div>';
-
   h += '<div><div class="pr-sec">Thresholds</div><div class="pr-scan-row">';
-  h += '<label class="pr-mini">Min length (aa)<input id="pr-scan-minaa" class="pr-input pr-num" type="number" min="10" max="5000" value="' + o.min_aa + '"></label>';
   h += '<label class="pr-mini">Min identity %<input id="pr-scan-ident" class="pr-input pr-num" type="number" min="0" max="100" value="' + o.min_identity + '"></label>';
   h += '<label class="pr-mini">Backbone if in \u2265<input id="pr-scan-thresh" class="pr-input pr-num" type="number" min="2" max="99" value="' + o.common_threshold + '"></label>';
   h += '</div></div>';
-
   h += '<div><div class="pr-sec">Filters</div>';
   [['pr-scan-unann', 'include_unannotated', 'Include unannotated ORFs'],
    ['pr-scan-overlap', 'suppress_overlapping', 'Drop ORFs overlapping an annotated CDS'],
    ['pr-scan-common', 'hide_common', 'Hide backbone parts'],
    ['pr-scan-std', 'hide_standard_parts', 'Hide recognised standard parts'],
-   ['pr-scan-tags', 'ignore_tags', 'Ignore His / Strep / FLAG tags when matching'],
-   ['pr-scan-core', 'group_by_core', 'Collapse tagged and untagged forms into one row'],
-   ['pr-scan-onlym', 'only_with_matches', 'Only CDSs with matches']].forEach(function(c) {
+   ['pr-scan-tags', 'ignore_tags', 'Ignore tags when matching'],
+   ['pr-scan-core', 'group_by_core', 'One row per protein, however it is tagged'],
+   ['pr-scan-onlym', 'only_with_matches', 'Only proteins with related sequences']].forEach(function(c) {
     h += '<label class="pr-check"><input type="checkbox" id="' + c[0] + '"' + (o[c[1]] ? ' checked' : '') + '> ' + c[2] + '</label>';
   });
-  h += '</div>';
-
-  h += '<div class="pr-scan-go">';
-  h += '<button class="pr-btn" data-act="modules">' + (_prModules.open ? 'Hide' : 'Fusion') + ' modules</button>';
-  if (_prCds.result && _prCds.result.items && _prCds.result.items.length) {
-    h += '<button class="pr-btn" data-act="llm-annotate"' + (_prLlm.busy ? ' disabled' : '') + '>' +
-         (_prLlm.busy ? 'Asking the model\u2026' : '\u2728 Suggest names with the LLM') + '</button>';
-  }
-  h += '<button class="btn primary" data-act="run-scan"' + (_prCds.running ? ' disabled' : '') + '>' +
-       (_prCds.running ? 'Scanning\u2026' : 'Run scan') + '</button>';
-  h += '<div class="pr-panel-note">Matching is on the <strong>protein</strong>, so a codon-optimised copy is an exact hit. Identical proteins collapse into one row however many records they sit in.</div>';
-  h += '</div></div></div>';
+  h += '</div></div></details>';
 
   if (_prModules.open) h += _prModulesHTML();
   if (_prCds.error) h += '<div class="pr-warn">' + esc(_prCds.error) + '</div>';
@@ -33434,12 +33433,13 @@ function _prModulesHTML() {
   var h = '<div class="pr-scanbox"><div class="pr-sec">Fusion modules</div>';
   h += '<div class="pr-panel-note">Recognised pieces are stripped from a CDS so the protein of interest can be matched and folded on its own. ' +
        'His / Strep / FLAG / TEV and friends are built in. <strong>Carriers (MBP, SUMO, GST, Trx\u2026) are not</strong> \u2014 ' +
-       'paste the sequence from the vector map you actually use and it will be recognised everywhere.</div>';
+       'paste the sequence from the vector map you actually use and it will be recognised everywhere. ' +
+       'Or open a saved protein in the library and use <strong>Add as fusion module</strong> to copy its sequence in.</div>';
   var items = _prModules.items;
   if (items === null) { h += '<div class="muted pr-hint">Loading\u2026</div>'; return h + '</div>'; }
   var byCat = {};
   items.forEach(function(m) { (byCat[m.category] = byCat[m.category] || []).push(m); });
-  ['carrier', 'tag', 'protease', 'linker'].forEach(function(cat) {
+  ['carrier', 'tag', 'protease', 'linker', 'vector'].forEach(function(cat) {
     var list = byCat[cat] || [];
     h += '<div class="pr-sec" style="margin-top:.5rem">' + cat + ' (' + list.length + ')</div>';
     if (!list.length) h += '<div class="muted pr-hint">None yet.</div>';
@@ -33457,7 +33457,7 @@ function _prModulesHTML() {
   h += '<div class="pr-sec" style="margin-top:.6rem">Add a module</div><div class="pr-row">';
   h += '<input id="pr-mod-name" class="pr-input" placeholder="Name, e.g. MBP" style="width:9rem">';
   h += '<select id="pr-mod-cat" class="pr-select">';
-  ['carrier', 'tag', 'protease', 'linker'].forEach(function(c) { h += '<option value="' + c + '">' + c + '</option>'; });
+  ['carrier', 'tag', 'protease', 'linker', 'vector'].forEach(function(c) { h += '<option value="' + c + '">' + (c === 'vector' ? 'vector (never a POI)' : c) + '</option>'; });
   h += '</select>';
   h += '<button class="pr-btn" data-act="mod-add">Add</button></div>';
   h += '<textarea id="pr-mod-seq" class="pr-seq" rows="3" placeholder="Amino acid sequence" style="margin-top:.35rem"></textarea>';
@@ -33601,83 +33601,65 @@ function _prCdsResultsHTML(res) {
   return h;
 }
 
+// One protein found in the DNA manager. The card answers three questions in
+// order: what is it and how is it built, which records carry it, and what
+// can I do with it. The one action that matters — Add to library — creates
+// the protein, links every record carrying it and annotates their maps, so
+// it is the only prominent button. The rest is under "More".
 function _prCdsItemHTML(it) {
   var open = _prCds.seqFor === it.key;
+  var pieces = it.segments || [];
   var h = '<div class="pr-cds' + (open ? ' open' : '') + '">';
+
   h += '<div class="pr-cds-head"><div>';
-  var shown = it.suggested_name || it.cds_name || 'unnamed ORF';
-  h += '<div class="pr-cds-name">' + esc(shown) +
+  h += '<div class="pr-cds-name">' + esc(it.suggested_name || it.cds_name || 'unnamed protein') +
        (it.standard_part ? '<span class="pr-rel ok">' + esc(it.standard_part) + '</span>' : '') + '</div>';
-  var occ = it.occurrences || [], n = it.occurrence_count || 1;
-  if (n > 1) {
-    var names = occ.map(function(o) { return esc(o.name || (o.kind + ' #' + o.id)); });
-    h += '<div class="pr-card-sub" title="' + esc(names.join(', ')) + '">in ' + n + ' records \u00b7 ' +
-         names.slice(0, 4).join(', ') + (names.length > 4 ? ' +' + (names.length - 4) + ' more' : '') + '</div>';
-  } else {
-    h += '<div class="pr-card-sub">' + esc(it.source.kind) + ' #' + it.source.id + ' \u00b7 ' + esc(it.source.name || '') + '</div>';
-  }
+  h += '<div class="pr-card-sub">' + esc(it.source.kind) + ' #' + it.source.id + ' \u00b7 ' + esc(it.source.name || '') +
+       ((it.occurrence_count || 1) > 1 ? ' \u00b7 +' + ((it.occurrence_count || 1) - 1) + ' more' : '') + '</div>';
   h += '</div><div class="pr-cds-nums">';
   h += '<span class="pr-chip">' + it.aa_len + ' aa</span>';
   if (it.kda) h += '<span class="pr-chip">' + Number(it.kda).toFixed(1) + ' kDa</span>';
-  h += '<span class="pr-chip">' + (it.strand === -1 ? '\u2212' : '+') + ' strand</span>';
-  (it.tags || []).forEach(function(t) {
-    h += '<span class="pr-chip tag" title="' + esc(t.terminus) + '-terminal, position ' + t.position + '">' +
-         esc(t.name) + (t.terminus !== 'internal' ? ' (' + t.terminus + ')' : '') + '</span>';
-  });
-  if (it.wraps) h += '<span class="pr-chip warn">spans origin</span>';
-  if (n > 1) h += '<span class="pr-chip' + (it.is_common ? ' warn' : '') + '">\u00d7' + n + '</span>';
-  if ((it.sources || []).indexOf('annotation') >= 0 && (it.sources || []).indexOf('orf_scan') >= 0)
-    h += '<span class="pr-chip ok">annotated + confirmed</span>';
-  else if ((it.sources || []).indexOf('annotation') >= 0) h += '<span class="pr-chip warn">annotation only</span>';
-  else h += '<span class="pr-chip">unannotated ORF</span>';
+  if (it.wraps) h += '<span class="pr-chip warn" title="Crosses position 1 of a circular map">spans origin</span>';
   h += '</div></div>';
 
-  // How the construct is built, and which piece is the POI.
-  if (it.architecture && (it.modules || []).length) {
+  // How it is built.
+  if ((it.modules || []).length || pieces.length) {
+    var parts = [];
+    (it.modules || []).forEach(function(m) { parts.push({ s: m.start, kind: m.category, name: m.name }); });
+    pieces.forEach(function(sg) {
+      if (sg.role === 'carrier') return;           // already drawn as a module
+      parts.push({ s: sg.aa_start - 1, kind: sg.is_core ? 'poi' : 'segment',
+                   name: (sg.is_core ? 'POI' : 'protein') + ' \u00b7 ' + sg.length + ' aa' });
+      if (sg.scar) parts.push({ s: sg.aa_end, kind: 'scar', name: sg.scar + ' scar' });
+    });
+    parts.sort(function(a, b) { return a.s - b.s; });
     h += '<div class="pr-arch">';
-    (it.modules || []).concat([]).sort(function(a, b) { return a.start - b.start; });
-    var pieces = [];
-    (it.modules || []).forEach(function(m) { pieces.push({ s: m.start, kind: m.category, name: m.name, foldable: m.foldable }); });
-    if (it.core_len) pieces.push({ s: (it.core_start || 1) - 1, kind: 'poi', name: 'POI \u00b7 ' + it.core_len + ' aa' });
-    pieces.sort(function(a, b) { return a.s - b.s; });
-    pieces.forEach(function(p, i) {
+    parts.forEach(function(p, i) {
       if (i) h += '<span class="pr-arch-j">\u2013</span>';
       h += '<span class="pr-arch-p ' + esc(p.kind) + '">' + esc(p.name) + '</span>';
     });
     h += '</div>';
   }
 
-  // Already in the library? Say so instead of offering to create a
-  // duplicate.
-  var lm = it.library_match;
-  if (lm) {
-    h += '<div class="pr-known"><i style="background:' + (lm.colour || '#8a7f72') + '"></i>';
-    h += 'Already in your library as <strong>' + esc(lm.name) + '</strong>';
-    h += '<span class="pr-chip ' + (lm.relation === 'identical' ? 'ok' : '') + '">' + esc(lm.relation) +
-         (lm.identity_percent ? ' \u00b7 ' + lm.identity_percent + '%' : '') + '</span>';
-    h += '<span class="pr-spacer"></span>';
-    h += '<button class="pr-btn" data-act="open-protein" data-id="' + lm.id + '">Open it</button>';
-    h += '</div>';
-  }
-
-  // Every distinct full-length form that shares this POI.
-  if ((it.variants || []).length > 1) {
-    h += '<div class="pr-vars"><span class="pr-vars-h">' + it.variants.length + ' forms of this protein</span>';
-    it.variants.forEach(function(v) {
-      h += '<div class="pr-var"><span class="pr-chip">' + v.aa_len + ' aa</span>' +
-           '<span class="pr-var-a">' + esc(v.architecture || '\u2014') + '</span>' +
-           '<span class="muted pr-hint">' + esc(v.kind) + ' #' + v.id + '</span></div>';
+  // Which records carry it, and how each one is tagged.
+  var occ = it.occurrences || [];
+  if (occ.length > 1 || (occ[0] && occ[0].architecture && occ[0].architecture.indexOf('\u2013') >= 0)) {
+    h += '<div class="pr-vars"><span class="pr-vars-h">' + occ.length + ' record' + (occ.length === 1 ? '' : 's') + ' carry this protein</span>';
+    occ.forEach(function(o) {
+      h += '<div class="pr-var"><span class="pr-var-n">' + esc(o.name || (o.kind + ' #' + o.id)) + '</span>' +
+           '<span class="pr-var-a">' + esc((o.architecture || '').replace(/ - /g, ' \u2013 ')) + '</span>' +
+           '<span class="muted pr-hint">' + esc(o.kind) + ' #' + o.id + '</span></div>';
     });
     h += '</div>';
   }
 
-  // What the annotation TEXT names, even when we cannot split it yet.
-  if ((it.needs_sequence_for || []).length) {
-    h += '<div class="pr-warn">The annotation mentions <strong>' + esc(it.needs_sequence_for.join(', ')) +
-         '</strong> but there is no sequence for ' + (it.needs_sequence_for.length > 1 ? 'those' : 'that') +
-         ' in the module library, so the construct cannot be split. Paste ' +
-         (it.needs_sequence_for.length > 1 ? 'them' : 'it') + ' into Fusion modules.</div>';
-  }
+  // A part the annotation names but the library cannot recognise yet.
+  (it.needs_sequence_for || []).forEach(function(nm) {
+    h += '<div class="pr-warn pr-warn-act"><span>The annotation mentions <strong>' + esc(nm) +
+         '</strong> but its sequence is not in the library, so it cannot be split off.</span>' +
+         '<button class="pr-btn" data-act="modules-for" data-name="' + esc(nm) + '">Add ' + esc(nm) + ' sequence</button></div>';
+  });
+  (it.issues || []).forEach(function(m) { h += '<div class="pr-warn">' + esc(m) + '</div>'; });
 
   var sg = _prLlm.byKey[it.key];
   if (sg) {
@@ -33686,81 +33668,98 @@ function _prCdsItemHTML(it) {
     if (sg.confidence) h += '<span class="pr-chip ' + (sg.confidence === 'high' ? 'ok' : (sg.confidence === 'low' ? 'warn' : '')) + '">' + esc(sg.confidence) + '</span>';
     if (sg.use) h += '<div class="pr-llm-use">' + esc(sg.use) + '</div>';
     if (sg.reason) h += '<div class="muted pr-hint">' + esc(sg.reason) + '</div>';
-    (sg.links || []).forEach(function(l) {
-      h += '<div class="muted pr-hint">\u2194 ' + esc(l.key) + ' \u2014 ' + esc(l.note) + '</div>';
-    });
+    (sg.links || []).forEach(function(l) { h += '<div class="muted pr-hint">\u2194 ' + esc(l.key) + ' \u2014 ' + esc(l.note) + '</div>'; });
     h += '<div class="pr-row" style="margin-top:.35rem">';
     if (sg.use) h += '<button class="pr-btn" data-act="llm-apply" data-key="' + esc(it.key) + '">Save note to ' + esc(it.source.kind) + ' #' + it.source.id + '</button>';
-    h += '<button class="pr-btn" data-act="llm-drop" data-key="' + esc(it.key) + '">Dismiss</button>';
-    h += '</div></div>';
+    h += '<button class="pr-btn" data-act="llm-drop" data-key="' + esc(it.key) + '">Dismiss</button></div></div>';
   }
 
-  (it.issues || []).forEach(function(m) { h += '<div class="pr-warn">' + esc(m) + '</div>'; });
-
-  if (!it.matches.length) h += '<div class="muted pr-hint">No related sequence elsewhere in the DNA manager.</div>';
-  else {
-    h += '<div class="pr-matches">';
-    it.matches.forEach(function(m) {
-      var meta = _PR_RELATIONS[m.relation] || { label: m.relation, cls: '', note: '' };
-      var recs = m.records || [];
-      h += '<div class="pr-match"><span class="pr-rel ' + meta.cls + '" title="' + esc(meta.note) + '">' + meta.label + '</span>';
-      var mname = esc(m.name || '');
-      if (m.cds_name) mname += '<span class="muted"> \u00b7 ' + esc(m.cds_name) + '</span>';
-      h += '<span class="pr-match-name" title="' + esc(recs.map(function(r) { return (r.name || '') + ' (' + r.kind + ' #' + r.id + ')'; }).join(', ')) + '">' +
-           mname + ((m.record_count || recs.length) > 1 ? '<span class="muted"> + ' + ((m.record_count || recs.length) - 1) + ' more</span>' :
-           (recs[0] ? '<span class="muted"> \u00b7 ' + esc(recs[0].kind) + ' #' + recs[0].id + '</span>' : '')) + '</span>';
-      h += '<span class="pr-chip">' + m.identity_percent + '%</span>';
-      if (m.substitution_count) {
-        var subs = m.substitutions.map(function(s) { return s.from + s.position + s.to; });
-        h += '<span class="pr-subs" title="' + esc(subs.join(' ')) + '">' + esc(subs.slice(0, 8).join(' ')) +
-             (subs.length > 8 ? ' +' + (subs.length - 8) : '') + '</span>';
+  // The proteins in this construct, each with the one action that matters.
+  var anyLib = false;
+  if (pieces.length) {
+    h += '<div class="pr-segs">';
+    pieces.forEach(function(sp) {
+      var lib = sp.library;
+      if (lib) anyLib = true;
+      var label = sp.role === 'carrier' ? (sp.carrier_name + ' (carrier)') : (sp.is_core ? 'POI' : 'protein');
+      h += '<div class="pr-seg"><span class="pr-chip ' + (sp.role === 'carrier' ? 'tag' : 'ok') + '">' + esc(label) + '</span>';
+      h += '<span class="pr-chip">' + sp.length + ' aa</span>';
+      if (sp.scar) h += '<span class="pr-chip warn" title="Trimmed from the POI and annotated separately">+ ' + esc(sp.scar) + ' scar</span>';
+      if (sp.downstream_of_protease) h += '<span class="pr-chip">after ' + esc(sp.preceded_by || 'protease') + '</span>';
+      h += '<span class="pr-spacer"></span>';
+      if (lib) {
+        h += '<span class="pr-known-inline"><i style="background:' + (lib.colour || '#8a7f72') + '"></i>' + esc(lib.name) + '</span>';
+        if (!lib.all_linked) {
+          h += '<button class="pr-btn primaryish" data-act="cds-adopt" data-key="' + esc(it.key) + '" data-aa="' + sp.aa_start + '">Link ' + occ.length + ' record' + (occ.length === 1 ? '' : 's') + '</button>';
+        } else {
+          h += '<span class="pr-chip ok">\u2713 linked</span>';
+        }
+        h += '<button class="pr-btn" data-act="open-protein" data-id="' + lib.id + '">Open</button>';
+      } else if (!it.wraps) {
+        h += '<button class="pr-btn primaryish" data-act="cds-adopt" data-key="' + esc(it.key) + '" data-aa="' + sp.aa_start + '">Add to library</button>';
+      } else {
+        h += '<button class="pr-btn" disabled title="Spans the origin, so it has no single linear span">Add to library</button>';
       }
+      h += '<button class="pr-btn" data-act="cds-fold-seg" data-key="' + esc(it.key) + '" data-aa="' + sp.aa_start + '">Fold</button>';
+      h += '<button class="pr-btn" data-act="cds-seg-show" data-key="' + esc(it.key) + '" data-aa="' + sp.aa_start + '">Map</button>';
       h += '</div>';
     });
     h += '</div>';
+  } else {
+    h += '<div class="pr-cds-actions"><button class="pr-btn primaryish" data-act="cds-fold" data-key="' + esc(it.key) + '" data-what="full">Fold</button>' +
+         '<button class="pr-btn" data-act="cds-seq" data-key="' + esc(it.key) + '">' + (open ? 'Hide map' : 'Map') + '</button></div>';
+  }
+  // Only worth a banner when it is a near miss, not an exact piece match.
+  var lm = it.library_match;
+  if (lm && !anyLib) {
+    h += '<div class="pr-known"><i style="background:' + (lm.colour || '#8a7f72') + '"></i>Similar to <strong>' + esc(lm.name) + '</strong> in your library' +
+         '<span class="pr-chip">' + esc(lm.relation) + (lm.identity_percent ? ' \u00b7 ' + lm.identity_percent + '%' : '') + '</span>' +
+         '<span class="pr-spacer"></span><button class="pr-btn" data-act="open-protein" data-id="' + lm.id + '">Open it</button></div>';
   }
 
-  h += '<div class="pr-cds-actions">';
-  h += '<button class="pr-btn" data-act="cds-seq" data-key="' + esc(it.key) + '">' + (open ? 'Hide map' : 'Show map') + '</button>';
-  // The POI is what you normally want folded; tags go on afterwards to
-  // check they don't interfere, so the construct is a separate action.
-  if (it.core_len && it.core_len < it.aa_len) {
-    h += '<button class="pr-btn primaryish" data-act="cds-fold" data-key="' + esc(it.key) + '" data-what="core">Fold POI (' + it.core_len + ' aa)</button>';
-    h += '<button class="pr-btn" data-act="cds-fold" data-key="' + esc(it.key) + '" data-what="full">Fold whole construct</button>';
-  } else {
-    h += '<button class="pr-btn primaryish" data-act="cds-fold" data-key="' + esc(it.key) + '" data-what="full">Fold</button>';
-  }
-  if (it.wraps) h += '<button class="pr-btn" disabled title="Spans the origin, so it has no single linear coding span to store">Create protein \u2014 n/a</button>';
-  else if (it.library_match) h += '<button class="pr-btn" data-act="open-protein" data-id="' + it.library_match.id + '">Open ' + esc(it.library_match.name) + '</button>';
-  else h += '<button class="pr-btn" data-act="cds-make" data-key="' + esc(it.key) + '">Create protein</button>';
+  // Everything else, out of the way.
+  h += '<details class="pr-more"><summary>More</summary><div class="pr-cds-actions">';
+  h += '<button class="pr-btn" data-act="cds-seq" data-key="' + esc(it.key) + '">' + (open ? 'Hide map' : 'Whole CDS on map') + '</button>';
+  if (pieces.length) h += '<button class="pr-btn" data-act="cds-fold" data-key="' + esc(it.key) + '" data-what="full">Fold whole construct</button>';
+  pieces.forEach(function(sp) {
+    if (sp.scar) h += '<button class="pr-btn" data-act="cds-fold-seg" data-key="' + esc(it.key) + '" data-aa="' + sp.aa_start + ':scar">Fold POI + ' + esc(sp.scar) + ' scar</button>';
+  });
+  if (!it.wraps) h += '<button class="pr-btn" data-act="cds-make" data-key="' + esc(it.key) + '" data-what="full">Save whole construct as a protein</button>';
   h += '<button class="pr-btn" data-act="cds-copy" data-key="' + esc(it.key) + '">Copy sequence</button>';
-  // Write this CDS onto the record's map. Only offered for a single
-  // occurrence that doesn't span the origin — a wrapped feature needs a
-  // compound location, which the writer here doesn't make.
-  if (!it.wraps && (it.occurrence_count || 1) >= 1 && it.start && it.end) {
-    h += '<button class="pr-btn" data-act="cds-annotate" data-key="' + esc(it.key) + '">Annotate on map</button>';
-  }
-  h += '<button class="pr-btn" data-act="cds-history" data-key="' + esc(it.key) + '">History</button>';
+  if (!it.wraps && it.start && it.end) h += '<button class="pr-btn" data-act="cds-annotate" data-key="' + esc(it.key) + '">Annotate whole CDS</button>';
+  h += '<button class="pr-btn" data-act="cds-history" data-key="' + esc(it.key) + '">Map history</button>';
   h += '</div>';
+  if ((it.matches || []).length) {
+    h += '<div class="pr-sec">Related sequences</div><div class="pr-matches">';
+    it.matches.forEach(function(m) {
+      var meta = _PR_RELATIONS[m.relation] || { label: m.relation, cls: '', note: '' };
+      var recs = m.records || [];
+      var subs = (m.substitutions || []).map(function(x) { return x.from + x.position + x.to; });
+      h += '<div class="pr-match"><span class="pr-rel ' + meta.cls + '" title="' + esc(meta.note) + '">' + meta.label + '</span>' +
+           '<span class="pr-match-name">' + esc(m.name || '') +
+           ((m.record_count || recs.length) > 1 ? '<span class="muted"> + ' + ((m.record_count || recs.length) - 1) + ' more</span>' : '') + '</span>' +
+           '<span class="pr-chip">' + m.identity_percent + '%</span>' +
+           (subs.length ? '<span class="pr-subs" title="' + esc(subs.join(' ')) + '">' + esc(subs.slice(0, 8).join(' ')) + (subs.length > 8 ? ' +' + (subs.length - 8) : '') + '</span>' : '') +
+           '</div>';
+    });
+    h += '</div>';
+  }
+  h += '</details>';
+
   if (_prAnno.forKey === it.key && _prAnno.history) {
-    h += '<div class="pr-hist"><div class="pr-sec" style="margin-top:0">Map revisions for ' +
-         esc(it.source.kind) + ' #' + it.source.id + '</div>';
+    h += '<div class="pr-hist"><div class="pr-sec" style="margin-top:0">Map revisions for ' + esc(it.source.kind) + ' #' + it.source.id + '</div>';
     if (!_prAnno.history.length) h += '<div class="muted pr-hint">No stored revisions yet \u2014 one is taken before each change.</div>';
     _prAnno.history.forEach(function(rv) {
-      h += '<div class="pr-hist-r"><span class="pr-chip' + (rv.is_revert ? ' warn' : '') + '">#' + rv.id + '</span>';
-      h += '<span class="pr-hist-s">' + esc(rv.summary || '') + '</span>';
-      h += '<span class="muted pr-hint">' + esc((rv.created || '').slice(0, 16).replace('T', ' ')) +
-           ' \u00b7 ' + rv.feature_count + ' features \u00b7 ' + esc(rv.source) + '</span>';
-      h += '<span class="pr-spacer"></span>';
-      h += '<a class="pr-link" href="/api/protein/gb/history/' + rv.id + '">Download</a>';
-      h += '<button class="pr-btn" data-act="gb-revert" data-rev="' + rv.id + '" data-key="' + esc(it.key) + '">Revert to this</button>';
-      h += '</div>';
+      h += '<div class="pr-hist-r"><span class="pr-chip' + (rv.is_revert ? ' warn' : '') + '">#' + rv.id + '</span>' +
+           '<span class="pr-hist-s">' + esc(rv.summary || '') + '</span>' +
+           '<span class="muted pr-hint">' + esc((rv.created || '').slice(0, 16).replace('T', ' ')) + ' \u00b7 ' + rv.feature_count + ' features \u00b7 ' + esc(rv.source) + '</span>' +
+           '<span class="pr-spacer"></span><a class="pr-link" href="/api/protein/gb/history/' + rv.id + '">Download</a>' +
+           '<button class="pr-btn" data-act="gb-revert" data-rev="' + rv.id + '" data-key="' + esc(it.key) + '">Revert to this</button></div>';
     });
     h += '</div>';
   }
   if (open) h += '<div class="pr-seqviz" id="pr-seqviz-mount"></div>';
-  h += '</div>';
-  return h;
+  return h + '</div>';
 }
 
 function _prCdsFind(key) {
@@ -33770,8 +33769,12 @@ function _prCdsFind(key) {
   return null;
 }
 
-// Draw the CDS in SeqViz with its tags annotated. Reuses cloning.js's
-// loader — everything is one bundle, so the function is in scope.
+// Draw the CDS in SeqViz. By default a single segment (the core, or the one
+// picked from the segment list) is shown on its own, with no tag
+// annotations; "whole" shows the full CDS with its tags, as before.
+// A segment picked with ':scar' keeps its trailing RS scar: the codons are
+// sliced from the full CDS nt right after the trimmed segment, mirroring
+// nt_for_aa on the server.
 async function _prCdsMountSeqViz() {
   if (!_prCds.seqFor) return;
   var it = _prCdsFind(_prCds.seqFor);
@@ -33787,21 +33790,48 @@ async function _prCdsMountSeqViz() {
     mount.innerHTML = '<div class="muted pr-hint">Could not load SeqViz.</div>';
     return;
   }
-  // Tag coordinates are in residues; the map is nucleotides, so x3.
-  var nt = (it.nt || '').toUpperCase();
-  if (!nt) {
-    mount.innerHTML = '<div class="muted pr-hint">No nucleotide sequence came back for this CDS.</div>';
-    return;
+  var sel = _prCds.segByKey[it.key];
+  var wantScar = !!(sel && String(sel).indexOf(':scar') >= 0);
+  var selAa = wantScar ? String(sel).split(':')[0] : sel;
+  var seg = null;
+  if (selAa && selAa !== 'whole') {
+    seg = (it.segments || []).filter(function(s) { return String(s.aa_start) === String(selAa); })[0] || null;
   }
-  var anns = [{ name: it.cds_name || 'CDS', start: 0, end: nt.length, direction: 1, color: '#5b7a5e' }];
-  (it.tags || []).forEach(function(t) {
-    anns.push({ name: t.name, start: (t.position - 1) * 3,
-                end: (t.position - 1 + t.length) * 3, direction: 1, color: '#2f7fb8' });
-  });
+  if (!seg && selAa !== 'whole') {
+    seg = (it.segments || []).filter(function(s) { return s.is_core; })[0] || null;
+  }
+  var nt, label, anns;
+  if (seg && seg.nt) {
+    nt = String(seg.nt).toUpperCase();
+    label = (seg.is_core ? 'POI' : 'Segment') + ' \u00b7 ' + seg.length + ' aa (aa ' + seg.aa_start + '\u2013' + seg.aa_end + ')';
+    anns = [{ name: label, start: 0, end: nt.length, direction: 1, color: '#5b7a5e' }];
+    if (wantScar && seg.scar) {
+      var fullNt = (it.nt || '').toUpperCase();
+      var scarNt = fullNt.slice(seg.aa_end * 3, (seg.aa_end + (seg.scar_len || 2)) * 3);
+      if (scarNt) {
+        nt += scarNt;
+        label = (seg.is_core ? 'POI' : 'Segment') + ' \u00b7 ' + (seg.length + (seg.scar_len || 2)) +
+                ' aa (aa ' + seg.aa_start + '\u2013' + (seg.raw_end || seg.aa_end) + ', with RS scar)';
+        anns = [{ name: label, start: 0, end: nt.length, direction: 1, color: '#5b7a5e' }];
+      }
+    }
+  } else {
+    nt = (it.nt || '').toUpperCase();
+    if (!nt) {
+      mount.innerHTML = '<div class="muted pr-hint">No nucleotide sequence came back for this CDS.</div>';
+      return;
+    }
+    label = it.cds_name || 'CDS';
+    anns = [{ name: label, start: 0, end: nt.length, direction: 1, color: '#5b7a5e' }];
+    (it.tags || []).forEach(function(t) {
+      anns.push({ name: t.name, start: (t.position - 1) * 3,
+                  end: (t.position - 1 + t.length) * 3, direction: 1, color: '#2f7fb8' });
+    });
+  }
   mount.innerHTML = '';
   try {
     window.seqviz.Viewer(mount, {
-      name: it.cds_name || 'CDS',
+      name: label,
       seq: nt,
       annotations: anns,
       // Show the reading frame as amino acids alongside the bases.
@@ -33829,7 +33859,7 @@ async function _prRunCdsScan() {
     o[c[1]] = !!(document.getElementById(c[0]) || {}).checked;
   });
   if (!o.sources.length) { toast('Pick at least one kind to scan', true); return; }
-  _prCds.running = true; _prCds.error = null; _prCds.seqFor = null;
+  _prCds.running = true; _prCds.error = null; _prCds.seqFor = null; _prCds.segByKey = {};
   await renderProtein(document.getElementById('content'));
   try {
     _prCds.result = await api('POST', '/api/protein/cds-scan', o);
@@ -33841,17 +33871,148 @@ async function _prRunCdsScan() {
   await renderProtein(document.getElementById('content'));
 }
 
+// Add a protein found in the scan to the library, link every record that
+// carries it, and write the POI, tags and scar onto their maps. The server
+// re-derives all of it from the DNA, so this only says WHICH protein and
+// asks for confirmation, because it edits .gb files (each is snapshotted
+// first, so Map history can undo it).
+async function _prAdopt(key, aaStart) {
+  var it = _prCdsFind(key);
+  if (!it) return;
+  var seg = (it.segments || []).filter(function(x) { return String(x.aa_start) === String(aaStart); })[0];
+  if (!seg) return;
+  var occs = (it.occurrences || []).map(function(o) {
+    return { kind: o.kind, id: o.id, start: o.start, end: o.end, strand: o.strand };
+  });
+  if (!occs.length) { toast('No records to link', true); return; }
+  var name = '';
+  if (!seg.library) {
+    var base = seg.role === 'carrier' ? seg.carrier_name : (it.suggested_name || it.cds_name || (it.source.name + ' protein'));
+    name = prompt('Name for this protein:', base);
+    if (!name) return;
+  }
+  var what = seg.library ? ('Link ' + occs.length + ' record' + (occs.length === 1 ? '' : 's') + ' to "' + seg.library.name + '"')
+                         : ('Add "' + name + '" and link ' + occs.length + ' record' + (occs.length === 1 ? '' : 's'));
+  if (!confirm(what + '?\n\nThis writes the protein, its tags and any cloning scar onto each record\u2019s map. ' +
+               'A restore point is saved first for every file (Map history).')) return;
+  try {
+    var r = await api('POST', '/api/protein/adopt', {
+      poi_sequence: seg.protein, occurrences: occs, name: name,
+      project: it.source.project || '', protein_id: seg.library ? seg.library.id : null, annotate: true
+    });
+    seg.library = { id: r.protein_id, name: r.name, colour: (seg.library && seg.library.colour) || '', all_linked: true };
+    var msg = (r.created ? 'Added ' : 'Linked ') + r.name + ' \u00b7 ' + r.linked.length + ' record' + (r.linked.length === 1 ? '' : 's') +
+              ' \u00b7 ' + r.features_added + ' feature' + (r.features_added === 1 ? '' : 's') + ' written';
+    if ((r.skipped || []).length) msg += ' \u00b7 ' + r.skipped.length + ' skipped (' + r.skipped[0].reason + ')';
+    toast(msg);
+    if ((r.notes || []).length) toast(r.notes[0]);
+    _pr.loaded = false;
+    await _prLoadAll();
+    await renderProtein(document.getElementById('content'));
+  } catch (e) { toast('Could not add: ' + (e.message || e), true); }
+}
+
+// ── DNA records for one protein (the protein page) ───────────────────────
+var _prVar = { cands: null, busy: false };
+
+function _prVariantsSectionHTML(p) {
+  return '<div class="pr-sect"><div class="pr-sect-h">DNA records<span class="pr-spacer"></span>' +
+         '<button class="pr-btn" data-act="var-find" data-id="' + p.id + '">Find more records</button></div>' +
+         '<div id="pr-variants"><div class="muted pr-hint">Loading\u2026</div></div></div>';
+}
+
+async function _prLoadVariants(id) {
+  var box = document.getElementById('pr-variants');
+  if (!box) return;
+  try {
+    var d = await api('GET', '/api/protein/proteins/' + id + '/variants');
+    var items = d.items || [];
+    var h = '';
+    if (!items.length) h += '<div class="muted pr-hint">No DNA records linked yet.</div>';
+    else {
+      h += '<table class="dna-table pr-log"><thead><tr><th>Record</th><th>Built as</th><th>Region</th><th>Map</th><th></th></tr></thead><tbody>';
+      items.forEach(function(v) {
+        h += '<tr><td class="dna-cell-name">' + esc(v.name || (v.kind + ' #' + v.id)) + '<div class="muted pr-hint">' + esc(v.kind) + ' #' + v.id + '</div></td>' +
+             '<td>' + esc((v.architecture || '').replace(/ - /g, ' \u2013 ') || '\u2014') + '</td>' +
+             '<td class="muted">' + (v.start || '') + '\u2013' + (v.end || '') + (v.strand === -1 ? ' (\u2212)' : '') + '</td>' +
+             '<td>' + (v.annotated ? '<span class="pr-chip ok">annotated</span>' : '<span class="pr-chip">\u2014</span>') + '</td>' +
+             '<td>' + (v.link_id ? '<button class="pr-btn" data-act="var-unlink" data-id="' + id + '" data-link="' + v.link_id + '">Unlink</button>'
+                                 : '<span class="muted pr-hint">original record</span>') + '</td></tr>';
+      });
+      h += '</tbody></table>';
+    }
+    h += '<div id="pr-var-cands">' + _prCandidatesHTML(id) + '</div>';
+    box.innerHTML = h;
+  } catch (e) { box.innerHTML = '<div class="muted pr-hint">Could not load records: ' + esc(e.message || '') + '</div>'; }
+}
+
+function _prCandidatesHTML(id) {
+  var c = _prVar.cands;
+  if (_prVar.busy) return '<div class="muted pr-hint" style="margin-top:.5rem">Searching the DNA manager\u2026</div>';
+  if (c === null) return '';
+  var fresh = c.map(function(x, i) { return { x: x, i: i }; }).filter(function(r) { return !r.x.linked; });
+  var h = '<div class="pr-sec" style="margin-top:.7rem">Found in the DNA manager</div>';
+  if (!fresh.length) return h + '<div class="muted pr-hint">Nothing new \u2014 every record carrying this protein is already linked.</div>';
+  fresh.forEach(function(r) {
+    h += '<div class="pr-var"><span class="pr-var-n">' + esc(r.x.name || (r.x.kind + ' #' + r.x.id)) + '</span>' +
+         '<span class="pr-var-a">' + esc((r.x.architecture || '').replace(/ - /g, ' \u2013 ')) + '</span>' +
+         '<span class="muted pr-hint">' + esc(r.x.use || '') + '</span><span class="pr-spacer"></span>' +
+         '<button class="pr-btn" data-act="var-link" data-id="' + id + '" data-i="' + r.i + '">Link</button></div>';
+  });
+  return h + '<div class="pr-row" style="margin-top:.4rem"><button class="pr-btn primaryish" data-act="var-link-all" data-id="' + id + '">Link all ' + fresh.length + '</button></div>';
+}
+
+async function _prFindVariants(id) {
+  _prVar.busy = true; _prVar.cands = null;
+  var box = document.getElementById('pr-var-cands');
+  if (box) box.innerHTML = _prCandidatesHTML(id);
+  try {
+    var d = await api('POST', '/api/protein/proteins/' + id + '/find-variants', { kinds: ['plasmid', 'gblock'] });
+    _prVar.cands = d.items || [];
+    toast('Looked through ' + d.scanned + ' records');
+  } catch (e) { _prVar.cands = []; toast('Search failed: ' + (e.message || e), true); }
+  _prVar.busy = false;
+  box = document.getElementById('pr-var-cands');
+  if (box) box.innerHTML = _prCandidatesHTML(id);
+}
+
+async function _prLinkCandidates(id, indexes) {
+  var p = _prById(id);
+  var list = (_prVar.cands || []).filter(function(x, i) { return !x.linked && (indexes === null || indexes.indexOf(i) >= 0); });
+  if (!p || !list.length) return;
+  if (!confirm('Link ' + list.length + ' record' + (list.length === 1 ? '' : 's') + ' to "' + p.name + '"?\n\nThis writes the protein, its tags and any cloning scar onto each map. A restore point is saved first for every file.')) return;
+  try {
+    var r = await api('POST', '/api/protein/adopt', {
+      poi_sequence: p.protein_seq, protein_id: id, annotate: true,
+      occurrences: list.map(function(x) { return { kind: x.kind, id: x.id, start: x.start, end: x.end, strand: x.strand }; })
+    });
+    toast('Linked ' + r.linked.length + ' \u00b7 ' + r.features_added + ' features written' + ((r.skipped || []).length ? ' \u00b7 ' + r.skipped.length + ' skipped' : ''));
+    list.forEach(function(x) { x.linked = true; });
+    await _prLoadVariants(id);
+  } catch (e) { toast('Could not link: ' + (e.message || e), true); }
+}
+
+async function _prUnlink(id, linkId) {
+  if (!confirm('Unlink this record? The protein and the record are kept; only the link is removed (map features stay).')) return;
+  try {
+    await api('DELETE', '/api/protein/proteins/' + id + '/links/' + linkId);
+    await _prLoadVariants(id);
+  } catch (e) { toast('Could not unlink: ' + (e.message || e), true); }
+}
+
+// Save the WHOLE construct as a protein. Saving just the POI is "Add to
+// library" (_prAdopt), which also links the records and annotates the maps.
 async function _prCreateFromCds(key) {
   var it = _prCdsFind(key);
   if (!it) return;
-  // Prefer the record's "use" note over its lab identifier — that is
-  // usually what the thing actually is.
-  var name = prompt('Name for the new protein:',
+  var start = it.start, end = it.end;
+  if (!start || !end) { toast('No genomic span for that region', true); return; }
+  var name = prompt('Name for the new protein (whole construct):',
                     it.suggested_name || it.cds_name || (it.source.name + ' ORF'));
   if (!name) return;
   try {
     await api('POST', '/api/protein/from-cds', {
-      kind: it.source.kind, dna_id: it.source.id, start: it.start, end: it.end,
+      kind: it.source.kind, dna_id: it.source.id, start: start, end: end,
       strand: it.strand, name: name, project: it.source.project || '',
       description: it.cds_name ? ('CDS ' + it.cds_name + ' from ' + it.source.name)
                                : ('ORF from ' + it.source.name)
@@ -33862,10 +34023,28 @@ async function _prCreateFromCds(key) {
   } catch (e) { toast('Could not create protein: ' + (e.message || e), true); }
 }
 
+async function _prAddAsModule(id) {
+  var p = _prById(id);
+  if (!p) return;
+  var name = prompt('Fusion module name:', p.name || '');
+  if (!name) return;
+  var defCat = (p.seq_len && p.seq_len >= 25) ? 'carrier' : 'tag';
+  var cat = prompt('Category (carrier, tag, protease, linker):', defCat);
+  if (!cat) return;
+  cat = cat.trim().toLowerCase();
+  if (['carrier', 'tag', 'protease', 'linker'].indexOf(cat) < 0) {
+    toast('Category must be carrier, tag, protease or linker', true); return;
+  }
+  try {
+    await api('POST', '/api/protein/proteins/' + id + '/as-module', { name: name.trim(), category: cat });
+    toast('Added ' + name.trim() + ' to fusion modules \u2014 re-run the CDS scan to use it');
+  } catch (e) { toast('Could not add: ' + (e.message || e), true); }
+}
+
 /* ── form ─────────────────────────────────────────────────────────────── */
 function _prFormHTML() {
+  var p = _pr.editingId && _pr.editingId !== 'new' ? _prById(_pr.editingId) : {};
   var editing = _pr.editingId && _pr.editingId !== 'new';
-  var p = editing ? (_prById(_pr.editingId) || {}) : {};
   var h = '<div class="card pr-form">';
   h += '<div class="pr-hdr">' + (editing ? 'EDIT PROTEIN' : 'NEW PROTEIN') + '</div>';
   h += '<input id="pr-name" class="pr-input" placeholder="Name" value="' + esc(p.name || '') + '">';
@@ -33981,13 +34160,15 @@ function _prJobAttachUI(id) {
 }
 
 async function _prJobAttach(jobId, proteinId) {
-  if (!proteinId) return;
-  try {
-    await api('POST', '/api/boltz/jobs/' + jobId + '/attach', { protein_id: Number(proteinId) });
-    toast('Model attached');
-    await _prReload();
-    if (_pr.openId) _prMountViewer(_pr.openId);
-  } catch (e) { toast('Attach failed: ' + (e.message || e), true); }
+  var row = document.getElementById('pr-job-' + jobId);
+  if (!row) return;
+  var cell = row.querySelector('td');
+  row.classList.add('open');
+  if (!_pr.proteins.length) { cell.innerHTML = '<span class="muted pr-hint">No proteins to attach to.</span>'; return; }
+  var h = '<div class="pr-row"><span class="muted pr-hint">Attach the best model to:</span><select id="pr-attach-' + jobId + '" class="pr-select">';
+  _pr.proteins.forEach(function(p) { h += '<option value="' + p.id + '">' + esc(p.name || ('#' + p.id)) + '</option>'; });
+  h += '</select><button class="pr-btn" data-act="job-attach-go" data-id="' + jobId + '">Attach</button></div>';
+  cell.innerHTML = h;
 }
 
 async function _prJobResults(id) {
@@ -34000,14 +34181,14 @@ async function _prJobResults(id) {
   try {
     var d = await api('GET', '/api/boltz/jobs/' + id + '/results');
     var files = d.files || d.items || [];
-    if (!files.length) { cell.innerHTML = '<span class="muted pr-hint">No result files yet.</span>'; return; }
+    if (!files.length) { cell.innerHTML = '<div class="muted pr-hint">No result files yet.</div>'; return; }
     var h = '<div class="pr-files">';
     files.forEach(function(f) {
       var rel = (typeof f === 'string') ? f : (f.path || f.name || '');
       if (rel) h += '<a class="pr-link" href="/api/boltz/jobs/' + id + '/results/' + encodeURI(rel) + '" target="_blank">' + esc(rel) + '</a>';
     });
     cell.innerHTML = h + '</div>';
-  } catch (e) { cell.innerHTML = '<span class="muted pr-hint">Could not load results: ' + esc(e.message || '') + '</span>'; }
+  } catch (e) { cell.innerHTML = '<div class="muted pr-hint">Could not load results: ' + esc(e.message || '') + '</div>'; }
 }
 
 /* ── actions ──────────────────────────────────────────────────────────── */
@@ -34073,7 +34254,7 @@ async function _prPdbSuggest(id) {
 
 async function _prPdbFetch(id, pdbId) {
   if (!pdbId) pdbId = ((document.getElementById('pr-pdb-id') || {}).value || '').trim();
-  if (!pdbId) { toast('Enter a PDB id, or use Suggest', true); return; }
+  if (!pdbId) { toast('Enter a PDB id', true); return; }
   try {
     await api('POST', '/api/protein/proteins/' + id + '/pdb-fetch', { pdb_id: pdbId });
     toast('Pulled ' + pdbId.toUpperCase() + ' from RCSB');
@@ -34160,6 +34341,7 @@ function _prRootClick(ev) {
   else if (act === 'save-protein') _prSaveProtein();
   else if (act === 'delete') _prDeleteProtein(id);
   else if (act === 'refresh-stats') _prRefreshStats(null);
+  else if (act === 'as-module') _prAddAsModule(id);
   else if (act === 'pick-dna') {
     _pr.dnaPick = { kind: btn.getAttribute('data-kind'), id: Number(btn.getAttribute('data-id')) };
     var chosen = document.getElementById('pr-dna-chosen');
@@ -34201,7 +34383,49 @@ function _prRootClick(ev) {
     _prCds.seqFor = (_prCds.seqFor === key) ? null : key;
     renderProtein(content);
   }
+  else if (act === 'cds-seg-show') {
+    _prCds.seqFor = btn.getAttribute('data-key');
+    _prCds.segByKey[btn.getAttribute('data-key')] = btn.getAttribute('data-aa');
+    renderProtein(content);
+  }
+  else if (act === 'cds-map-whole') {
+    _prCds.seqFor = btn.getAttribute('data-key');
+    _prCds.segByKey[btn.getAttribute('data-key')] = 'whole';
+    renderProtein(content);
+  }
   else if (act === 'cds-make') _prCreateFromCds(btn.getAttribute('data-key'));
+  else if (act === 'cds-adopt') _prAdopt(btn.getAttribute('data-key'), btn.getAttribute('data-aa'));
+  else if (act === 'modules-for') {
+    // Jump to the editor with the name filled in, instead of telling you
+    // to go and find it.
+    var mname = btn.getAttribute('data-name') || '';
+    _prModules.open = true;
+    var focusEditor = function() {
+      var nm = document.getElementById('pr-mod-name'), ct = document.getElementById('pr-mod-cat'), sq = document.getElementById('pr-mod-seq');
+      if (nm) { nm.value = mname; nm.scrollIntoView({ block: 'center' }); }
+      // lacZ and resistance markers are never a POI; everything else here is a carrier.
+      if (ct) ct.value = /^(lacz|ampr|kanr|cmr|tetr|laci|arac|ccdb|sacb)$/i.test(mname) ? 'vector' : 'carrier';
+      if (sq) sq.focus();
+    };
+    if (_prModules.items === null) _prLoadModules().then(function() { setTimeout(focusEditor, 30); });
+    else { renderProtein(content); setTimeout(focusEditor, 60); }
+  }
+  else if (act === 'var-find') _prFindVariants(Number(id));
+  else if (act === 'var-link') _prLinkCandidates(Number(id), [Number(btn.getAttribute('data-i'))]);
+  else if (act === 'var-link-all') _prLinkCandidates(Number(id), null);
+  else if (act === 'var-unlink') _prUnlink(Number(id), Number(btn.getAttribute('data-link')));
+  else if (act === 'cds-fold-seg') {
+    var fsit = _prCdsFind(btn.getAttribute('data-key'));
+    if (fsit && typeof openFoldLauncher === 'function') {
+      var fseg = (fsit.segments || []).filter(function(s) { return String(s.aa_start) === String(btn.getAttribute('data-aa')).split(':')[0]; })[0];
+      if (fseg) {
+        var withScar = String(btn.getAttribute('data-aa')).indexOf(':scar') >= 0;
+        openFoldLauncher({ sequence: withScar ? (fseg.protein + (fseg.scar || '')) : fseg.protein,
+          label: (fsit.suggested_name || fsit.cds_name || 'CDS') + ' (aa ' + fseg.aa_start + '\u2013' +
+                 (withScar ? (fseg.raw_end || fseg.aa_end) : fseg.aa_end) + (withScar ? ', with RS scar' : ', clean') + ')' });
+      }
+    }
+  }
   else if (act === 'cds-fold') {
     var cf = _prCdsFind(btn.getAttribute('data-key'));
     if (cf && typeof openFoldLauncher === 'function') {
@@ -34278,7 +34502,7 @@ function _prPanelAction(btn, act) {
       _pr.structures = (await api('GET', '/api/protein/structures')).items || [];
       _prRenderDock();
       if (_pr.openId) _prMountViewer(_pr.openId);
-    }).catch(function(e) { toast('Delete failed: ' + (e.message || e), true); });
+    }).catch(function(e) { toast('Could not delete: ' + (e.message || e), true); });
   }
 }
 
@@ -34367,14 +34591,14 @@ function _prStyles() {
   '.pr-log{width:100%;font-size:.8rem}' +
   // tool windows (float or dock), modelled on the Cloning page's
   '#prw-tabs{position:fixed;z-index:6800;display:flex;gap:3px;left:50%;transform:translateX(-50%);bottom:0;align-items:flex-end}' +
-  '.prw-tab{writing-mode:horizontal-tb;padding:.42rem .9rem;font:600 .68rem var(--sans,sans-serif);letter-spacing:.07em;text-transform:uppercase;color:#fff;background:var(--c);border:none;border-radius:7px 7px 0 0;cursor:pointer;opacity:.82;box-shadow:0 -1px 4px rgba(0,0,0,.16);transition:opacity .12s,transform .12s}' +
-  '.prw-tab:hover{opacity:1}.prw-tab.on{opacity:1;transform:translateY(-3px);box-shadow:0 -3px 8px rgba(0,0,0,.28)}' +
+  '.prw-tab{writing-mode:horizontal-tb;padding:.42rem .9rem;font:600 .68rem var(--sans,sans-serif);letter-spacing:.07em;text-transform:uppercase;color:#fff;background:var(--c);border:none;border-radius:7px 7px 0 0;cursor:pointer;opacity:.82;box-shadow:0 -1px 4px rgba(60,52,42,.16);transition:opacity .12s,transform .12s}' +
+  '.prw-tab:hover{opacity:1}.prw-tab.on{opacity:1;transform:translateY(-3px);box-shadow:0 -3px 8px rgba(60,52,42,.28)}' +
   '.prw-tab.bg{opacity:.55;border-left:3px solid rgba(255,255,255,.7)}' +
   '.prw-tab span{display:block}.prw-layout{opacity:.7}' +
-  '.prw{position:fixed;z-index:430;display:flex;flex-direction:column;background:#fffdf9;border:1px solid var(--c);border-top:3px solid var(--c);border-radius:6px;box-shadow:0 8px 30px rgba(0,0,0,.28);min-width:300px;min-height:160px;box-sizing:border-box}' +
+  '.prw{position:fixed;z-index:430;display:flex;flex-direction:column;background:#fffdf9;border:1px solid var(--c);border-top:3px solid var(--c);border-radius:6px;box-shadow:0 8px 30px rgba(60,52,42,.28);min-width:300px;min-height:160px;box-sizing:border-box}' +
   '.prw-h{display:flex;justify-content:space-between;align-items:center;gap:.4rem;padding:6px 6px 6px 12px;background:color-mix(in srgb,var(--c) 14%,#fff);cursor:move;user-select:none;flex:0 0 auto;border-bottom:1px solid color-mix(in srgb,var(--c) 35%,#fff)}' +
   '.prw-t{font:700 .82rem var(--sans,sans-serif);color:var(--c)}' +
-  '.prw-md{margin-left:auto;border:none;background:none;cursor:pointer;font-size:1rem;line-height:1;color:#8a7f72;padding:2px 7px;border-radius:4px}.prw-md:hover{background:rgba(0,0,0,.07);color:#4a4139}' +
+  '.prw-md{margin-left:auto;border:none;background:none;cursor:pointer;font-size:1rem;line-height:1;color:#8a7f72;padding:2px 7px;border-radius:4px}.prw-md:hover{background:rgba(60,52,42,.07);color:#4a4139}' +
   '.prw-x{border:none;background:none;font-size:1.3rem;line-height:1;color:#8a7f72;cursor:pointer;padding:0 6px}.prw-x:hover{color:#c0392b}' +
   '.prw-b{flex:1;overflow:auto;padding:.8rem 1rem;min-height:0}' +
   '.prw-r{position:absolute;right:0;bottom:0;width:18px;height:18px;cursor:nwse-resize;background:linear-gradient(135deg,transparent 52%,var(--c) 52%,var(--c) 60%,transparent 60%,transparent 74%,var(--c) 74%,var(--c) 82%,transparent 82%)}' +
@@ -34402,6 +34626,12 @@ function _prStyles() {
   '.pr-jobline{font-size:.78rem;color:#6b6054;padding:.2rem 0;border-bottom:1px dotted #e7e0d4}' +
   // scan
   '.pr-scanbox{background:#fdfcfa;border:1px solid #d5cec0;border-radius:8px;padding:.9rem;margin-bottom:.9rem}' +
+  '.pr-scanbar{display:flex;align-items:flex-end;gap:.5rem;flex-wrap:wrap;margin-bottom:.4rem}' +
+  '.pr-adv{margin-bottom:.9rem;font-size:.8rem}.pr-adv summary,.pr-more summary{cursor:pointer;color:#8a7f72;font-size:.72rem;letter-spacing:.06em;text-transform:uppercase;padding:.2rem 0}' +
+  '.pr-adv[open]{background:#fdfcfa;border:1px solid #d5cec0;border-radius:8px;padding:.5rem .9rem}' +
+  '.pr-more{margin-top:.5rem;border-top:1px dotted #e0d8cb}' +
+  '.pr-known-inline{display:inline-flex;align-items:center;gap:.3rem;font-size:.78rem;color:#3f6b45}.pr-known-inline i{width:8px;height:8px;border-radius:50%}' +
+  '.pr-var-n{font-weight:600;color:#4a3f35;min-width:7rem}' +
   '.pr-scan-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:1.2rem;align-items:start}' +
   '.pr-scan-row{display:flex;gap:.35rem;align-items:center;flex-wrap:wrap}' +
   '.pr-scan-go{display:flex;flex-direction:column;gap:.4rem;justify-content:flex-start}' +
@@ -34433,7 +34663,12 @@ function _prStyles() {
   '.pr-arch-p.protease{background:#f6ece7;color:#8a5b4a;border-color:#e6d2c7}' +
   '.pr-arch-p.linker{background:#f0ebe3;color:#8a7f72;border-color:#e0d8cb}' +
   '.pr-arch-p.poi{background:#e9f0e8;color:#3f6b45;border-color:#cfe0cd;font-weight:600}' +
+  '.pr-arch-p.segment{background:#fff;color:#6b6054;border-color:#e0d8cb}' +
+  '.pr-arch-p.scar{background:#f6ece7;color:#8a5b4a;border-color:#e6d2c7}' +
   '.pr-arch-j{color:#b3a695;font-size:.7rem}' +
+  '.pr-segs{margin:.55rem 0 .1rem;border:1px solid #e7e0d4;border-radius:6px;background:#fff;padding:.45rem .55rem}' +
+  '.pr-seg{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;padding:.22rem 0;border-bottom:1px dotted #e7e0d4;font-size:.78rem}' +
+  '.pr-seg:last-of-type{border-bottom:none}' +
   '.pr-modlist{display:flex;gap:.3rem;flex-wrap:wrap}' +
   '.pr-mod{display:inline-flex;align-items:center;gap:.3rem;font-size:.72rem;padding:.16rem .5rem;border-radius:4px;border:1px solid}' +
   '.pr-mod.tag{background:#eef0fa;color:#4a4f8a;border-color:#d6daf0}' +

@@ -1661,3 +1661,62 @@ would otherwise be invisible, so the scan would offer to create it again.
 - The representative form is chosen by length, not by which record you
   would rather work from.
 <!-- END (core-grouping-library-match) -->
+
+<!-- BEGIN (poi-adopt) -->
+## Add to library: protein + linked records + annotated maps
+
+**One action, `POST /api/protein/adopt`**, behind each piece's **Add to
+library** button in the CDS scan: finds the protein by sequence or creates
+it, links EVERY record that carries it, and writes the POI, tags, protease
+site and cloning scar onto each record's .gb (one history snapshot per
+file, so Map history undoes it). The server re-derives architecture from
+the DNA (`_locate_piece`) instead of trusting browser coordinates, and a
+new protein is deleted again if its stored span does not translate back to
+exactly the requested sequence.
+
+- Links reuse `protein_links`, extended in place (`_LINK_COLUMNS`:
+  architecture, cds_start, cds_end, annotated). One row per record, so
+  `pMR304: POI-RS-His6` and `pMR305: POI-RS-Strep-II` each carry their own
+  architecture. Idempotent: re-adding changes nothing.
+- Feature types written: POI as `CDS` (labelled with the protein name),
+  tags/protease/carrier/scar as `misc_feature` with category colours
+  (`_FEATURE_COLOURS`). Linkers are not annotated. Existing features at the
+  same span are never duplicated.
+- `GET /protein/proteins/{id}/variants` (protein page, "DNA records");
+  `POST /protein/proteins/{id}/find-variants` searches plasmids/gBlocks for
+  records carrying the exact protein; Link / Link all use adopt.
+- **Carriers are offered as pieces too.** MBP is a POI the first time you
+  express it (own protein, own card) and just a tag everywhere else;
+  adopting a construct's MBP links that record to the MBP protein.
+- **`vector` module category** (lacZ, AmpR, KanR ...) is claimed like any
+  module so it never appears as a candidate protein. AmpR/KanR/TetR/lacI/
+  araC are seeded from cloning's bundled library; **lacZ must be pasted
+  once** (not in that library).
+- Default protein name = words the records' `use` notes share, minus
+  trailing tag words (`suggest_poi_name`), so "SmaO with His tag" +
+  "SmaO with Strep tag" suggests "SmaO".
+- `modules.SCARS = ("RS",)`: the scar is one constant. Linker trim is
+  `("GS","SG")`, shortest-first, only where a module abuts the POI end.
+
+**Bugs found in the working tree while building this (all fixed)**
+- `_protein_stats` bisection called `charge(ph)` (undefined; should be
+  `charge(mid)`): every scan and every stats call raised NameError.
+- `genomic_span_for_aa` plus-strand end was one codon short, so Add to
+  library on any plus-strand segment saved a protein missing its last
+  residue (minus strand was right).
+- The greedy G/S trim deleted a real terminal glycine (`...KNG`+`GS`).
+
+**LLM "Suggest names"** gave a thinking model 3000 tokens for 40 items; the
+reasoning used the budget and the reply came back empty. Now batches of 6,
+24000 tokens, 900 s, per-batch error handling (good batches survive a bad
+one) and specific messages ("ran out of its thinking budget", "cut off").
+
+**UI**: scan bar is Scan toggles + min length + three actions; the rest is
+behind "More options" (ids unchanged, still read by Find proteins). The card
+shows how it is built, which records carry it, and one row per protein piece
+(Add to library / Fold / Map); everything else is under "More".
+
+**Not done**: unlinking does not remove map features it wrote; origin-
+spanning CDSs cannot be annotated (no compound locations); `find-variants`
+matches the exact protein only (a point mutant is not found).
+<!-- END (poi-adopt) -->

@@ -41,7 +41,22 @@ register_table("protein_modules", """CREATE TABLE IF NOT EXISTS protein_modules 
     notes TEXT NOT NULL DEFAULT '',
     created TEXT NOT NULL DEFAULT '')""")
 
-CATEGORIES = ("tag", "carrier", "protease", "linker")
+# "vector" parts (lacZ, resistance markers, ...) are claimed like any other
+# module but are never offered as a protein of interest. A "carrier" (MBP,
+# SUMO) is different: it is usually a fusion partner, but it is a real
+# protein and is offered as a POI in its own right.
+CATEGORIES = ("tag", "carrier", "protease", "linker", "vector")
+
+# Cloning scars: residues left in front of an affinity tag by the assembly
+# method. Not protein, so trimmed from the POI and annotated on the map.
+# One constant so a lab-specific scar is a one-line change.
+SCARS = ("RS",)
+
+# Linkers trimmed from a POI end ONLY where a recognised module abuts it,
+# shortest first. "...KNG" + "GS" also ends in "GGS", so a longest-first or
+# greedy G/S scan deletes the POI's own terminal glycine. Under-trimming
+# leaves a linker residue (cosmetic); over-trimming deletes real sequence.
+LINKER_MOTIFS = ("GS", "SG")
 
 # Seeded modules. Every sequence here is a short, published motif that can
 # be written down exactly. `foldable` says whether the piece is worth
@@ -66,6 +81,20 @@ ALIASES = {
 # Carriers we know the NAME of but deliberately not the sequence. Having
 # them here means an annotation that mentions one is understood and the
 # user is told what to paste, rather than the mention passing silently.
+# Names of vector parts that are never a POI. lacZ is not in cloning's
+# bundled feature library, so it has to be pasted once like a carrier.
+VECTOR_NAMES = {
+    "lacZ": "lacZalpha, lacZ-alpha, beta-galactosidase, LacZ",
+    "AmpR": "bla, ampicillin, carbenicillin",
+    "KanR": "aph, kanamycin, neomycin, NeoR",
+    "CmR": "chloramphenicol, cat",
+    "TetR": "tetracycline, tet",
+    "lacI": "lac repressor",
+    "araC": "arabinose regulator",
+    "ccdB": "suicide cassette",
+    "sacB": "levansucrase",
+}
+
 KNOWN_CARRIER_NAMES = {
     "MBP": "MalE, maltose binding protein, maltose-binding",
     "SUMO": "Smt3, SUMO tag, His-SUMO",
@@ -99,6 +128,38 @@ BUILTIN = [
 ]
 
 
+def seed_vector_components(conn, now=""):
+    """Seed never-POI vector parts that cloning's bundled library has real
+    sequences for (AmpR, KanR, TetR, lacI, araC ...). Reporters like EGFP are
+    deliberately skipped: what you are expressing is often the reporter."""
+    import json as _json
+    try:
+        from features.cloning.autoannotate import LIB_PATH
+        from features.protein.cds_scan import translate_nt
+        with open(LIB_PATH, "r", encoding="utf-8") as fh:
+            feats = _json.load(fh).get("features", [])
+    except Exception:
+        return
+    have = {r[0] for r in conn.execute(
+        "SELECT name FROM protein_modules WHERE category='vector'").fetchall()}
+    for feat in feats:
+        if (feat.get("type") or "") != "CDS":
+            continue
+        name = (feat.get("name") or "").split(" (")[0].strip()
+        if not name or name in have or name.upper().startswith(("EGFP", "GFP", "MCHERRY")):
+            continue
+        prot, _ = translate_nt(feat.get("seq") or "")
+        if len(prot) < 40:
+            continue
+        conn.execute(
+            "INSERT INTO protein_modules (name, category, sequence, match_mode, "
+            "min_identity, foldable, builtin, aliases, notes, created) "
+            "VALUES (?,?,?,?,?,?,1,?,?,?)",
+            (name, "vector", prot, "identity", 85.0, 0,
+             VECTOR_NAMES.get(name, ""), "Vector part, never the POI", now))
+        have.add(name)
+
+
 def seed_builtins(conn, now=""):
     """Insert the built-in modules once. Never overwrites a user's edits."""
     have = {r[0] for r in conn.execute(
@@ -112,6 +173,7 @@ def seed_builtins(conn, now=""):
             "VALUES (?,?,?,?,?,?,1,?,?,?)",
             (name, cat, seq, "exact", 100.0, int(foldable),
              ALIASES.get(name, ""), notes, now))
+    seed_vector_components(conn, now)
 
 
 def load_modules(conn):
@@ -190,6 +252,7 @@ def decompose(protein, modules, min_core=20):
     for mod in modules:
         for (s, e) in _find_occurrences(protein, mod):
             hits.append({"start": s, "end": e, "name": mod["name"],
+                         "protein": protein[s:e],
                          "category": mod.get("category") or "tag",
                          "foldable": bool(mod.get("foldable")),
                          "module_id": mod.get("id"),
@@ -228,28 +291,33 @@ def decompose(protein, modules, min_core=20):
     scar_info = {}
     for gi, (s, e) in enumerate(gaps):
         nxt = hit_by_start.get(e)
-        if (nxt and nxt.get("category") == "tag" and e - s - 2 >= min_core
-                and protein[e - 2:e] == "RS"):
-            scar_info[gi] = {"scar": "RS", "scar_len": 2, "raw_end": e,
-                             "next_module": nxt["name"],
-                             "next_module_len": nxt["end"] - nxt["start"]}
-            gaps[gi] = (s, e - 2)
+        if not (nxt and nxt.get("category") == "tag"):
+            continue
+        for sc in SCARS:
+            if e - s - len(sc) >= min_core and protein[e - len(sc):e] == sc:
+                scar_info[gi] = {"scar": sc, "scar_len": len(sc), "raw_end": e,
+                                 "next_module": nxt["name"],
+                                 "next_module_len": nxt["end"] - nxt["start"]}
+                gaps[gi] = (s, e - len(sc))
+                break
     core_idx = (max(range(len(gaps)), key=lambda i: gaps[i][1] - gaps[i][0])
                 if gaps else -1)
     core_start, core_end = gaps[core_idx] if core_idx >= 0 else (0, 0)
-    # Trim short glycine/serine runs left on the ends. Cloning linkers are
-    # almost always GS-rich and rarely in the library verbatim, so without
-    # this a "GS" stub stays glued to the POI and stops it matching the
-    # untagged parent. Capped at 6 residues and only pure G/S, so a real
-    # Gly/Ser at the start of a domain survives anything longer.
+    # Trim ONE linker motif, and only where a recognised module abuts that
+    # end (see LINKER_MOTIFS for why it is not a greedy G/S run).
     if core_end > core_start:
         a, b = core_start, core_end
-        n = 0
-        while a < b and protein[a] in "GS" and n < 6:
-            a += 1; n += 1
-        n = 0
-        while b > a and protein[b - 1] in "GS" and n < 6:
-            b -= 1; n += 1
+        if any(h["end"] == a for h in kept):
+            for lk in LINKER_MOTIFS:
+                if protein[a:a + len(lk)] == lk and (b - a - len(lk)) >= min_core:
+                    a += len(lk)
+                    break
+        if any(h["start"] == b for h in kept) or any(
+                sc_i.get("raw_end") == b + sc_i.get("scar_len", 0) for sc_i in scar_info.values()):
+            for lk in LINKER_MOTIFS:
+                if protein[b - len(lk):b] == lk and (b - a - len(lk)) >= min_core:
+                    b -= len(lk)
+                    break
         if (b - a) >= min_core:
             core_start, core_end = a, b
             if core_idx >= 0:
@@ -371,7 +439,7 @@ def mentions_in_name(label, modules):
                         "has_sequence": bool((mod.get("sequence") or "").strip())})
 
     missing = []
-    for name, alts in KNOWN_CARRIER_NAMES.items():
+    for name, alts in list(KNOWN_CARRIER_NAMES.items()) + [("lacZ", VECTOR_NAMES["lacZ"])]:
         if name in seen:
             continue
         keys = {_norm(name)} | {_norm(a) for a in alts.split(",")}
@@ -379,3 +447,44 @@ def mentions_in_name(label, modules):
             missing.append(name)
 
     return {"matched": matched, "missing_sequence": missing, "tokens": tokens}
+
+
+_NAME_FILLER = {"with", "and", "tag", "tagged", "fused", "fusion", "construct", "plus", "w", "no"}
+
+
+def suggest_poi_name(records, cds_name, modules):
+    """A name for the PROTEIN, not for any one record that carries it.
+
+    A record's "use" note often describes the construct ("SmaO with His
+    tag"), but the protein is the same across SmaO-His and SmaO-Strep. So:
+    take the words the records' notes share, then drop trailing words that
+    are tag/module names (read from the module library, not hard-coded) or
+    connectors, leaving "SmaO".
+    """
+    tag_words = set(_NAME_FILLER)
+    for m in modules or []:
+        for key in [m.get("name") or ""] + (m.get("aliases") or "").split(","):
+            for w in re.split(r"[^A-Za-z0-9]+", key):
+                if len(w) >= 2:
+                    tag_words.add(w.lower())
+    tag_words |= {"his", "strep", "flag", "his6", "6xhis", "histag"}
+
+    firsts = []
+    for r in records or []:
+        base = suggest_name(r, "")
+        if base:
+            firsts.append(base.split())
+    words = []
+    if firsts:
+        words = firsts[0]
+        for other in firsts[1:]:
+            n = 0
+            while n < len(words) and n < len(other) and words[n].lower() == other[n].lower():
+                n += 1
+            words = words[:n]
+    while words and (words[-1].lower().strip("-+,()") in tag_words or not words[-1].strip("-+,()")):
+        words = words[:-1]
+    name = " ".join(words).strip(" -+,")
+    if len(name) >= 2:
+        return name
+    return suggest_name((records or [{}])[0], cds_name)
