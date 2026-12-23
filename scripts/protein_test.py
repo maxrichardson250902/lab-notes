@@ -62,7 +62,7 @@ def main():
           and d["segments"][1]["is_core"] is False, str(d["segments"]))
     check("genomic span + strand", _cds.genomic_span_for_aa(101, 385, 1, 10, 59) == (128, 277),
           str(_cds.genomic_span_for_aa(101, 385, 1, 10, 59)))
-    check("genomic span - strand", _cds.genomic_span_for_aa(101, 385, -1, 10, 59) == (210, 358),
+    check("genomic span - strand", _cds.genomic_span_for_aa(101, 385, -1, 10, 59) == (209, 358),
           str(_cds.genomic_span_for_aa(101, 385, -1, 10, 59)))
     check("genomic span wraps is None", _cds.genomic_span_for_aa(101, 385, 1, 10, 59, wraps=True) == (None, None))
     check("nt_for_aa slices in frame", len(_cds.nt_for_aa("A" * 285, 10, 59)) == 150
