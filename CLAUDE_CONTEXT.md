@@ -1742,3 +1742,40 @@ matches the exact protein only (a point mutant is not found).
 - Scans never write to .gb files by themselves; every write needs a click.
 - Still using `prompt()`: Save whole construct, Annotate whole CDS.
 <!-- END (add-dialog) -->
+
+<!-- BEGIN (wt-variants) -->
+## WT and variants table (protein page)
+
+**The model.** The protein row is the **WT**. Each `protein_links` row is a
+**variant**: one DNA record carrying the protein, plus
+`variant_seq` (the whole translated CDS, tags and all) and `variant_label`
+("His6 fusion", "Strep-II + MBP fusion", "WT"). Labels come from the
+recognised tag/carrier modules, POI excluded (`_variant_label`); protease
+sites and linkers are not part of the name.
+
+`GET /protein/proteins/{id}/variants` returns `{wt, items}`. The WT's DNA
+file is the linked record whose label is "WT" (a plain copy of the POI);
+none yet shows "no plain record yet". Links made before variants were
+tracked are filled in lazily from their stored CDS coordinates; ones with no
+coordinates show "unknown build" until the record is added again.
+
+**Folded column.** `_fold_state` looks for Boltz jobs whose
+`protein_sequence` equals the variant's sequence and whose `copies` is 1
+(a cofold that merely starts with the same protein is not counted):
+done -> "Yes - Open", running -> "Folding...", none -> "No - Fold".
+
+`POST /protein/proteins/{id}/fold-variant {link_id|null, use_msa}` submits
+the variant's own sequence. `protein_id` is set so the model auto-attaches,
+and also `parameters.attach_protein_id` (boltz `_run_job` now honours it).
+Attached models are named after the variant and keep `source = "Boltz job N"`,
+which is how a row finds its model. Open on a finished job that was never
+attached attaches it first. Default is single-sequence (MSA off) via the
+"use MSA" checkbox; the table polls every 15 s while anything is folding.
+
+DNA file buttons call `navigateWith('cloning', {type, id})` (kitpart ->
+"kit-part"). Library cards show a "N variants" chip.
+
+**Not done**: point MUTANTS. A record with a mutated POI is a different
+protein sequence, so it is not a variant of the WT here; linking by
+similarity needs a decision on which sequence is the WT.
+<!-- END (wt-variants) -->
