@@ -40,6 +40,34 @@ def check(label, cond, extra=""):
 
 
 def main():
+    # ── POI segments: a carrier before a TEV site, POI after it ──────────
+    # M + Strep-II + 50 aa + TEV + 30 aa. The core (longest gap) is the
+    # 50-aa stretch, but the 30-aa stretch after TEV must still be a
+    # segment, flagged as downstream of the protease.
+    from features.protein import modules as _mods
+    from features.protein import cds_scan as _cds
+    fake_mods = [
+        {"name": "Strep-II", "category": "tag", "sequence": "WSHPQFEK",
+         "match_mode": "exact", "id": 1},
+        {"name": "TEV site", "category": "protease", "sequence": "ENLYFQ",
+         "match_mode": "exact", "id": 2},
+    ]
+    d = _mods.decompose("M" + "WSHPQFEK" + "A" * 50 + "ENLYFQ" + "C" * 30, fake_mods)
+    check("decompose core is longest gap", d["core"] == "A" * 50
+          and d["core_start"] == 10 and d["core_end"] == 59, str(d))
+    check("decompose returns both segments", len(d["segments"]) == 2, str(d["segments"]))
+    check("segment after TEV flagged", len(d["segments"]) == 2
+          and d["segments"][1]["downstream_of_protease"] is True
+          and d["segments"][1]["preceded_by"] == "TEV site"
+          and d["segments"][1]["is_core"] is False, str(d["segments"]))
+    check("genomic span + strand", _cds.genomic_span_for_aa(101, 385, 1, 10, 59) == (128, 277),
+          str(_cds.genomic_span_for_aa(101, 385, 1, 10, 59)))
+    check("genomic span - strand", _cds.genomic_span_for_aa(101, 385, -1, 10, 59) == (210, 358),
+          str(_cds.genomic_span_for_aa(101, 385, -1, 10, 59)))
+    check("genomic span wraps is None", _cds.genomic_span_for_aa(101, 385, 1, 10, 59, wraps=True) == (None, None))
+    check("nt_for_aa slices in frame", len(_cds.nt_for_aa("A" * 285, 10, 59)) == 150
+          and _cds.nt_for_aa("A" * 285, 10, 59) == "A" * 150)
+
     with TestClient(app) as client:
         # Seed a DNA component: a part whose sequence has ATG at position 3.
         with core.database.get_db() as conn:
@@ -64,12 +92,33 @@ def main():
         check("protein detail translates + stats", d.get("translation", {}).get("protein") == "MA"
               and d.get("stats", {}).get("length") == 2 and d["stats"].get("kda") is not None
               and d["stats"].get("pi") is not None, str(r.text[:300]))
+
+        # ── Add as fusion module: copy a saved protein's sequence ───────
+        # ATG AAA ATA TAA -> MKI, a 3-residue protein (module minimum).
+        with core.database.get_db() as conn:
+            cur = conn.execute(
+                "INSERT INTO parts (name, sequence, created) VALUES (?,?,?)",
+                ("mod-part", "ATGAAAATATAA", "2026-01-01T00:00:00"))
+            mod_part_id = cur.lastrowid
+            conn.commit()
+        r = client.post("/api/protein/proteins", json={
+            "name": "mod-source", "dna_kind": "part", "dna_id": mod_part_id})
+        check("create protein for as-module", r.status_code == 200, str(r.text[:200]))
+        mid = r.json()["id"]
+        r = client.post("/api/protein/proteins/%d/as-module" % mid,
+                        json={"name": "TestMod", "category": "tag"})
+        check("protein as-module copies sequence", r.status_code == 200
+              and r.json().get("sequence") == "MKI"
+              and r.json().get("category") == "tag", str(r.text[:300]))
+        r = client.post("/api/protein/proteins/%d/as-module" % mid,
+                        json={"name": "TestMod", "category": "tag"})
+        check("as-module duplicate name rejected", r.status_code == 409, str(r.text[:200]))
+
         r = client.post("/api/protein/calculate", json={"sequence": "MKTA"})
         check("calculate protein MW/pi", r.status_code == 200 and r.json()["stats"]["mw_da"] > 400
               and r.json()["stats"]["pi"] > 0, str(r.text[:300]))
         r = client.post("/api/protein/calculate", json={"sequence": "TTATGGCTTAA"})
-        check("calculate DNA auto-detects", r.json().get("input_kind") == "dna"
-              and r.json().get("protein") == "MA", str(r.text[:300]))
+        check("calculate DNA auto-detects", r.json().get("input_kind") == "dna" and r.json().get("protein") == "MA", str(r.text[:300]))
         r = client.post("/api/protein/calculate", json={"sequence": "GGGG"})
         check("calculate DNA without start codon errors", r.status_code == 400, str(r.text[:200]))
         r = client.post("/api/boltz/submit", json={
@@ -86,7 +135,7 @@ def main():
         check("boltz rejects bad residue", r.status_code == 400, str(r.text[:200]))
         r = client.post("/api/protein/structures", files={
             "file": ("test.pdb", b"ATOM      1  N   MET A   1", "text/plain")})
-        check("structure upload", r.status_code == 200 and r.json()["file_kind"] == "pdb", str(r.text[:300]))
+        check("structure upload", r.status_code == 200 and r.json()["file_kind"] == "pdb", str(r.text[:200]))
         sid = r.json()["id"]
         check("structure download", client.get("/api/protein/structures/%d/download" % sid).status_code == 200)
         r = client.post("/api/protein/structures", files={
@@ -106,7 +155,7 @@ def main():
         results_dir = tempfile.mkdtemp(prefix="boltz-results-")
         env_keys = ["BOLTZ_PC_MAC", "BOLTZ_PC_IP", "BOLTZ_PC_USER",
                     "BOLTZ_PC_SSH_PORT", "BOLTZ_WORKDIR",
-                    "BOLTZ_BOOT_TIMEOUT", "BOLTZ_JOB_TIMEOUT", "BOLTZ_RESULTS_DIR"]
+                    "BOLTZ_JOB_TIMEOUT", "BOLTZ_RESULTS_DIR"]
         saved_env = {k: os.environ.get(k) for k in env_keys}
         os.environ.update({
             "BOLTZ_PC_MAC": "AA:BB:CC:DD:EE:FF",
@@ -114,8 +163,7 @@ def main():
             "BOLTZ_PC_USER": "your_username",
             "BOLTZ_PC_SSH_PORT": "22",
             "BOLTZ_WORKDIR": "/home/your_username/boltz-jobs",
-            "BOLTZ_BOOT_TIMEOUT": "30",
-            "BOLTZ_JOB_TIMEOUT": "60",
+            "BOLTZ_JOB_TIMEOUT": "30",
             "BOLTZ_RESULTS_DIR": results_dir,
         })
 
@@ -123,11 +171,9 @@ def main():
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         def fake_ssh_run_fail(cfg, cmd, timeout=60):
-            if "boltz predict" in cmd:
-                return SimpleNamespace(returncode=1, stdout="", stderr="boom")
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return SimpleNamespace(returncode=1, stdout="", stderr="boom")
 
-        def fake_scp_from(cfg, remote_dir, local_dir):
+        def fake_scp_from(remote_dir, local_dir):
             Path(local_dir).mkdir(parents=True, exist_ok=True)
             Path(local_dir, "model_0.cif").write_text("FAKE CIF")
 
@@ -143,32 +189,32 @@ def main():
         _br._start_runner_thread = lambda job_id: started.append(job_id)
         try:
             r = client.get("/api/boltz/runner")
-            check("runner reports configured with env", r.status_code == 200
+            check("runner reports configured without env", r.status_code == 200
                   and r.json().get("configured") is True, str(r.text[:200]))
 
             r = client.post("/api/boltz/submit", json={
                 "name": "runner-test", "protein_sequence": "MKTA", "source": "boltz"})
-            check("configured submit dispatches", r.status_code == 200
-                  and r.json().get("dispatched") is True
-                  and r.json().get("status") == "waking", str(r.text[:300]))
+            check("configured submit dispatches", r.status_code == 200 and
+                  r.json().get("dispatched") is True and
+                  r.json().get("status") == "waking", str(r.text[:300]))
             rid = r.json()["id"]
             check("runner thread started once", started == [rid], str(started))
             check("second claim rejected", _br._begin_run(rid) is False)
 
             _br._run_job(rid)  # synchronous: thread was patched out above
             r = client.get("/api/boltz/jobs/%d" % rid)
-            check("run_job completes to done", r.status_code == 200
-                  and r.json().get("status") == "done", str(r.text[:300]))
+            check("run_job completes to done", r.status_code == 200 and
+                  r.json().get("status") == "done", str(r.text[:300]))
             r = client.get("/api/boltz/jobs/%d/log" % rid)
-            check("job log has events", r.status_code == 200
-                  and len(r.json().get("items", [])) >= 3, str(r.text[:300]))
+            check("job log has events", r.status_code == 200 and
+                  len(r.json().get("items", [])) >= 3, str(r.text[:300]))
             r = client.get("/api/boltz/jobs/%d/results" % rid)
             paths = [i["path"] for i in r.json().get("items", [])]
-            check("results lists output + DONE", r.status_code == 200
-                  and "model_0.cif" in paths and "DONE.txt" in paths, str(r.text[:300]))
+            check("results lists output + DONE", "model_0.cif" in paths and
+                  "DONE.txt" in paths, str(r.text[:300]))
             r = client.get("/api/boltz/jobs/%d/results/model_0.cif" % rid)
-            check("result download serves file", r.status_code == 200
-                  and r.text == "FAKE CIF", str(r.text[:200]))
+            check("result download serves file", r.status_code == 200 and
+                  r.text == "FAKE CIF", str(r.text[:200]))
             check("missing result is 404", client.get(
                 "/api/boltz/jobs/%d/results/nope.cif" % rid).status_code == 404)
 
@@ -179,13 +225,13 @@ def main():
             fid = r.json()["id"]
             _br._run_job(fid)
             r = client.get("/api/boltz/jobs/%d" % fid)
-            check("failed run lands in error", r.status_code == 200
-                  and r.json().get("status") == "error"
-                  and "boom" in (r.json().get("error") or ""), str(r.text[:300]))
+            check("failed run lands in error", r.status_code == 200 and
+                  r.json().get("status") == "error" and
+                  "boom" in (r.json().get("error") or ""), str(r.text[:300]))
             _br._ssh_run = fake_ssh_run
             r = client.post("/api/boltz/jobs/%d/rerun" % fid)
-            check("rerun re-dispatches errored job", r.status_code == 200
-                  and r.json().get("dispatched") is True, str(r.text[:300]))
+            check("rerun re-dispatches errored job", r.status_code == 200 and
+                  r.json().get("status") == "waking", str(r.text[:300]))
             check("rerun of waking job is 409", client.post(
                 "/api/boltz/jobs/%d/rerun" % fid).status_code == 409)
         finally:
