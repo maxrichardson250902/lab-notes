@@ -1945,3 +1945,29 @@ links without annotating, so that rule would leave most of them there. The
 header says how many still have unannotated maps. Cards with a pending link,
 or only a near match ("Similar to ..."), stay in the main list.
 <!-- END (done-section) -->
+
+<!-- BEGIN (gblock-use) -->
+## gBlock "use" notes as the best name
+
+A gBlock's `use` usually names the PROTEIN ("Transferrin-mimetic Fe(III)
+binder, 6-Tyr motif"); a plasmid's describes the construct ("SmaO with His
+tag"). But a gBlock only ever reached a card as a MATCH against the whole
+tagged construct, so its note never fed the name suggestions.
+
+The scan now indexes every gBlock's CDSs by the same POI key the cards use
+(`gb_index`, built from `by_record`, so codon-optimised gBlocks match by
+protein, not by DNA). Each item gets `gblocks` [{id,name,use}] and
+`gblock_use`. A gBlock with a note then drives `suggested_name`, comes first in
+`name_options` (source "gBlock use · gMR24"), and is sent to the LLM as the
+best description of the protein. gBlocks are found when "gBlocks" is ticked as
+a MATCH target (the default); with it unticked the plasmid notes are used.
+
+`suggest_name` used to reject any first clause over 60 characters and fall
+back to the lab identifier, so a long descriptive note with no full stop
+produced "gMR24". It now breaks at ", " / " (" / a spaced dash (not a bare "(",
+so "Fe(III)" survives) and cuts at a word boundary.
+
+Bulk add: new **gBlock use** column beside the plasmid use, cells wrap, the
+dialog is 1500px wide (was 980) and the list 72vh tall; cards show a
+"gBlock gMR24 — ..." line.
+<!-- END (gblock-use) -->

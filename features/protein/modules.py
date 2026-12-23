@@ -425,8 +425,12 @@ def suggest_name(record, cds_name, architecture_core_len=None):
         val = (record.get(key) or "").strip()
         if not val:
             continue
-        # First clause only: these fields often run to a sentence.
-        first = re.split(r"[.;\n]|\s+-\s+", val)[0].strip()
+        # First clause only: these fields often run to a sentence. Break at
+        # a full stop, semicolon, ", " or " (" (not a bare "(", which would
+        # cut "Fe(III)" in half) and at a spaced dash.
+        first = re.split(r"[.;\n]|,\s|\s\(|\s+[-\u2013\u2014]\s+", val)[0].strip()
+        if len(first) > 60:       # still long: cut at a word boundary
+            first = first[:60].rsplit(" ", 1)[0].strip()
         if 2 < len(first) <= 60:
             return first
     return (cds_name or "").strip() or (record.get("name") or "")
@@ -558,7 +562,8 @@ def clean_name(text, modules):
     return " ".join(words).strip(" -+,")
 
 
-def name_options(records, occurrences, common, modules, limit=8):
+def name_options(records, occurrences, common, modules, limit=8, priority=None,
+                 common_source="shared by the records"):
     """Every plausible name for a protein, with where it came from, best
     first: the shared name, the map annotation labels, each record's "use"
     note (raw and tag-stripped), then the lab identifiers as a last resort.
@@ -572,7 +577,16 @@ def name_options(records, occurrences, common, modules, limit=8):
         seen.add(text.lower())
         out.append({"name": text, "source": source})
 
-    add(common, "shared by the records")
+    add(common, common_source)
+    # gBlock notes first: they describe the PROTEIN, where a plasmid's note
+    # usually describes the construct ("SmaO with His tag").
+    for r in priority or []:
+        who = r.get("name") or ""
+        use = (r.get("use") or "").strip()
+        first = suggest_name({"use": use}, "") if use else ""
+        if first:
+            add(clean_name(first, modules), "gBlock use \u00b7 %s" % who)
+            add(first, "gBlock use \u00b7 %s" % who)
     for o in occurrences or []:
         lab = (o.get("cds_name") or "").strip()
         if lab:

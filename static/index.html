@@ -33539,7 +33539,7 @@ async function _prLlmAnnotate() {
   await renderProtein(document.getElementById('content'));
   var payload = res.items.slice(0, 40).map(function(it) {
     return { key: it.key, aa_len: it.aa_len, cds_name: it.cds_name,
-             architecture: it.architecture, source: it.source, record_use: it.record_use,
+             architecture: it.architecture, source: it.source, record_use: it.record_use, gblock_use: it.gblock_use,
              named_modules: it.named_modules, matches: (it.matches || []).slice(0, 4) };
   });
   try {
@@ -33678,6 +33678,8 @@ function _prCdsItemHTML(it) {
   h += '<div class="pr-cds-head"><div>';
   h += '<div class="pr-cds-name">' + esc(it.suggested_name || it.cds_name || 'unnamed protein') +
        (it.standard_part ? '<span class="pr-rel ok">' + esc(it.standard_part) + '</span>' : '') + '</div>';
+  var gbn = (it.gblocks || []).filter(function(g) { return g.use; })[0];
+  if (gbn) h += '<div class="pr-card-sub" title="From the gBlock\u2019s use note">gBlock <strong>' + esc(gbn.name) + '</strong> \u2014 ' + esc(gbn.use) + '</div>';
   h += '<div class="pr-card-sub">' + esc(it.source.kind) + ' #' + it.source.id + ' \u00b7 ' + esc(it.source.name || '') +
        ((it.occurrence_count || 1) > 1 ? ' \u00b7 +' + ((it.occurrence_count || 1) - 1) + ' more' : '') + '</div>';
   h += '</div><div class="pr-cds-nums">';
@@ -34035,7 +34037,7 @@ function _prBulkAddDialog(rows) {
     h += '<div class="pr-row" style="margin-bottom:.4rem"><button type="button" class="pr-linkbtn" data-b="all">Select all</button>' +
          '<button type="button" class="pr-linkbtn" data-b="none">None</button>' +
          '<span class="muted pr-hint">Enter moves to the next name. Click a name box for other suggestions.</span></div>';
-    h += '<div class="pr-bulk"><table class="pr-bulk-t"><thead><tr><th></th><th>Records</th><th>Use</th><th>aa</th><th>Name</th></tr></thead><tbody>';
+    h += '<div class="pr-bulk"><table class="pr-bulk-t"><thead><tr><th></th><th>Records</th><th>gBlock use</th><th>Plasmid use</th><th>aa</th><th>Name</th></tr></thead><tbody>';
     rows.forEach(function(r, i) {
       var it = r.it, occ = it.occurrences || [];
       var recs = occ.slice(0, 2).map(function(o) { return o.name || (o.kind + ' #' + o.id); }).join(', ') + (occ.length > 2 ? ' +' + (occ.length - 2) : '');
@@ -34043,9 +34045,18 @@ function _prBulkAddDialog(rows) {
       var opts = (it.name_options || []).map(function(o) { return o.name; });
       var first = it.suggested_name || opts[0] || it.cds_name || '';
       var use = it.record_use || '';
+      // The gBlock's note usually names the PROTEIN, where the plasmid's
+      // describes the construct, so it gets its own column.
+      var gbs = (it.gblocks || []).filter(function(g) { return g.use; });
+      var gbCell = gbs.length
+        ? gbs.slice(0, 2).map(function(g) { return '<div><strong>' + esc(g.name) + '</strong> ' + esc(g.use) + '</div>'; }).join('') +
+          (gbs.length > 2 ? '<div class="muted">+' + (gbs.length - 2) + ' more</div>' : '')
+        : '<span class="muted">\u2014</span>';
+      var gbTip = gbs.map(function(g) { return g.name + ': ' + g.use; }).join('\n');
       h += '<tr data-i="' + i + '"' + (r.junk ? ' class="pr-bulk-junk"' : '') + '><td><input type="checkbox" class="pr-bulk-on"' + (r.junk ? '' : ' checked') + '></td>' +
            '<td title="' + esc(tip) + '">' + esc(recs) + '</td>' +
-           '<td class="pr-bulk-use" title="' + esc(use) + '">' + esc(use.length > 56 ? use.slice(0, 55) + '\u2026' : use) + '</td>' +
+           '<td class="pr-bulk-gb" title="' + esc(gbTip) + '">' + gbCell + '</td>' +
+           '<td class="pr-bulk-use" title="' + esc(use) + '">' + esc(use) + '</td>' +
            '<td class="muted">' + r.seg.length + '</td>' +
            '<td><input class="pr-input pr-bulk-name" list="pr-bulk-dl-' + i + '" value="' + esc(first) + '" placeholder="name">' +
            '<datalist id="pr-bulk-dl-' + i + '">' + opts.map(function(n) { return '<option value="' + esc(n) + '">'; }).join('') + '</datalist></td></tr>';
@@ -34993,13 +35004,15 @@ function _prStyles() {
   '.pr-var-n{font-weight:600;color:#4a3f35;min-width:7rem}' +
   '.pr-vartable td{vertical-align:middle}.pr-wt td{background:#f6faf5;border-bottom:2px solid #cfe0cd}' +
   '.pr-var-ind{color:#b3a695;margin-right:.2rem}' +
-  '.pr-modal-wide{width:min(980px,96vw)}' +
-  '.pr-bulk{max-height:60vh;overflow:auto;border:1px solid #e7e0d4;border-radius:6px;background:#fff}' +
+  '.pr-modal-wide{width:min(1500px,98vw);max-height:94vh}' +
+  '.pr-bulk{max-height:72vh;overflow:auto;border:1px solid #e7e0d4;border-radius:6px;background:#fff}' +
   '.pr-bulk-t{width:100%;border-collapse:collapse;font-size:.78rem}' +
   '.pr-bulk-t th{position:sticky;top:0;background:#f6f3ee;text-align:left;font-size:.6rem;letter-spacing:.09em;text-transform:uppercase;color:#8a7f72;padding:.3rem .5rem;border-bottom:1px solid #e7e0d4}' +
-  '.pr-bulk-t td{padding:.15rem .5rem;border-bottom:1px solid #f0ebe3;white-space:nowrap}' +
-  '.pr-bulk-junk td{opacity:.5}.pr-bulk-t tr:hover td{background:#faf8f4}.pr-bulk-use{color:#6b6054;max-width:22rem;overflow:hidden;text-overflow:ellipsis}' +
-  '.pr-bulk-name{width:100%;min-width:14rem;padding:.2rem .4rem}.pr-bulk-name.bad{border-color:#c0392b;background:#fdf1ef}' +
+  '.pr-bulk-t td{padding:.3rem .55rem;border-bottom:1px solid #f0ebe3;vertical-align:top;font-size:.82rem}' +
+  '.pr-bulk-t td:nth-child(2){white-space:nowrap}' +
+  '.pr-bulk-gb{min-width:22rem;max-width:34rem;color:#3f6b45;line-height:1.35}.pr-bulk-gb div{padding:.05rem 0}' +
+  '.pr-bulk-junk td{opacity:.5}.pr-bulk-t tr:hover td{background:#faf8f4}.pr-bulk-use{color:#6b6054;min-width:16rem;max-width:26rem;line-height:1.35}' +
+  '.pr-bulk-name{width:100%;min-width:20rem;padding:.3rem .45rem;font-size:.86rem}.pr-bulk-name.bad{border-color:#c0392b;background:#fdf1ef}' +
   '.pr-auto{margin:0;padding:.25rem .6rem;border:1px solid #cfe0cd;background:#f3f8f2;border-radius:14px;color:#3f6b45}.pr-autorep div{padding:.1rem 0}' +
   '.pr-linkbtn{background:none;border:none;padding:0;color:#2f6f9f;cursor:pointer;font-family:inherit;font-size:inherit;text-decoration:underline}.pr-linkbtn:hover{color:#1d4d70}' +
   '.pr-modal-bg{position:fixed;inset:0;background:rgba(40,34,28,.45);z-index:9000;display:flex;align-items:center;justify-content:center}' +
