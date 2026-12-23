@@ -211,8 +211,9 @@ def _translate_from_start(seq, coding_start=None, coding_end=None):
         except (TypeError, ValueError):
             end_idx = len(seq)
     if end_idx <= start_idx:
-        return {"ok": False, "protein": "", "warnings": ["Coding region is empty or inverted."],
-                "dna_used": "", "coding_start": start_idx + 1, "coding_end": end_idx}
+        return {"ok": False, "protein": "",
+                "warnings": ["Coding region is empty or inverted."],
+                "dna_used": seq, "coding_start": start_idx + 1, "coding_end": end_idx}
     region = seq[start_idx:end_idx]
     pos, codon = _find_start(region)
     if pos is None:
@@ -590,7 +591,7 @@ def update_protein(protein_id: int, body: UpdateProtein):
         conn.execute("UPDATE proteins SET " + ", ".join(k + "=?" for k in fields) + " WHERE id=?",
                      tuple(fields.values()) + (protein_id,))
         conn.commit()
-        row = dict(conn.execute("SELECT * FROM proteins WHERE id=?", (protein_id,)).fetchone())
+        row = dict(conn.execute("SELECT * FROM proteins WHERE id=?", (cur.lastrowid,)).fetchone())
     return row
 
 
@@ -877,7 +878,7 @@ def pdb_suggest(protein_id: int, identity: float = 0.3, rows: int = 10):
                     if ctx.get("alignment_length") and len(seq):
                         cover = round(100.0 * float(ctx["alignment_length"]) / len(seq), 1)
                     if ctx.get("evalue") is not None:
-                        evalue = ctx["evalue"]
+                        evalue = ctx.get("evalue")
         items.append({"pdb_id": pdb_id, "entity": ident,
                       "score": round(float(hit.get("score") or 0), 3),
                       "identity_percent": pct, "coverage_percent": cover,
@@ -938,7 +939,7 @@ def pdb_fetch(protein_id: int, body: PdbFetch):
         cur = conn.execute(
             "INSERT INTO protein_structures (protein_id, name, file_kind, filename, stored_name, source, notes, size, created) "
             "VALUES (?,?,?,?,?,?,?,?,?)",
-            (protein_id, (body.name or "PDB %s" % pdb_id).strip(), "cif", "%s.cif" % pdb_id,
+            (protein_id, (name or os.path.splitext(fname)[0]).strip(), "cif", "%s.cif" % pdb_id,
              stored, "RCSB %s" % pdb_id,
              "Experimental structure from RCSB. B-factors are crystallographic, not pLDDT.",
              len(content), now))
@@ -1080,8 +1081,10 @@ def cds_scan(body: CdsScanRequest):
             catalogue.extend(found)
 
     # Collapse identical proteins across source records into one row before
-    # matching. The same marker in twenty plasmids was twenty near-identical
-    # rows; it is now one row with twenty occurrences.
+    # matching. The same marker in twenty plasmids was previously twenty rows,
+    # each with its own near-identical match list. One row with twenty
+    # occurrences is both shorter and more informative, because the occurrence
+    # count is itself the signal that it is backbone.
     source_entries = []
     for rec in records:
         if rec["kind"] in sources:
@@ -1177,6 +1180,11 @@ def cds_scan(body: CdsScanRequest):
                 "is_core": bool(seg.get("is_core")),
                 "downstream_of_protease": bool(seg.get("downstream_of_protease")),
                 "preceded_by": seg.get("preceded_by") or "",
+                "scar": seg.get("scar") or "",
+                "scar_len": int(seg.get("scar_len") or 0),
+                "raw_end": seg.get("raw_end") or seg["end"],
+                "next_module": seg.get("next_module") or "",
+                "next_module_len": int(seg.get("next_module_len") or 0),
                 "nt": _cds.nt_for_aa(full_nt, seg["start"], seg["end"]),
                 "genomic_start": gs, "genomic_end": ge,
             })
@@ -1298,17 +1306,13 @@ def create_from_cds(body: CreateFromCds):
             (body.name.strip(), body.description or "", body.kind.lower(), body.dna_id,
              body.start, body.end, strand, body.project or "", "", now, now))
         conn.commit()
-        row = dict(conn.execute("SELECT * FROM proteins WHERE id=?", (cur.lastrowid,)).fetchone())
-        row = _refresh_row_stats(conn, row)
-        conn.commit()
-    return row
 
 
 # ── Card thumbnails ──────────────────────────────────────────────────────────
 # The viewer renders a structure with 3Dmol in the browser; when it does, the
 # page posts a PNG snapshot back here and the library card shows it. Doing it
 # browser-side avoids needing a headless GL renderer in the container, and
-# costs one small write per structure rather than a live canvas per card.
+# costs one small write per structure rather than one per card.
 
 THUMB_DIR = os.path.join(PROTEIN_FILES_DIR, "thumbs")
 os.makedirs(THUMB_DIR, exist_ok=True)
@@ -1404,10 +1408,10 @@ def fold_targets(q: Optional[str] = None):
 
 
 # ── Fusion modules ───────────────────────────────────────────────────────────
-# The pieces a construct is built from. Short motifs ship built in; carriers
-# like MBP and SUMO are added by pasting the sequence once, because writing
-# a 370-residue domain from memory and being slightly wrong would mis-split
-# every construct that uses it.
+# The pieces a construct can be built from. Short motifs ship built in; carriers
+# like MBP and SUMO are added by pasting the sequence once, because writing out a
+# 370-residue MBP from memory and being slightly wrong would mis-split every construct
+# that uses it.
 
 def _modules_ready(conn):
     _mods.seed_builtins(conn, datetime.utcnow().isoformat())
@@ -1453,10 +1457,10 @@ def add_module(body: ModuleBody):
         _modules_ready(conn)
         cur = conn.execute(
             "INSERT INTO protein_modules (name, category, sequence, match_mode, "
-            "min_identity, foldable, builtin, notes, created) VALUES (?,?,?,?,?,?,0,?,?)",
+            "min_identity, foldable, builtin, notes) VALUES (?,?,?,?,?,?,0,?)",
             (body.name.strip()[:80], cat, seq, mode,
              max(50.0, min(100.0, float(body.min_identity or 90.0))),
-             int(foldable), (body.notes or "")[:400], now))
+             int(foldable), (body.notes or "")[:400]))
         conn.commit()
         row = dict(conn.execute("SELECT * FROM protein_modules WHERE id=?", (cur.lastrowid,)).fetchone())
     return row
@@ -1733,6 +1737,11 @@ class GbEditBody(BaseModel):
 
 @router.post("/protein/gb/{kind}/{dna_id}/annotate")
 def gb_annotate(kind: str, dna_id: int, body: GbEditBody):
+    """Write an accepted 'use' note back onto the DNA record.
+
+    Only touches the free-text note column. It never rewrites a sequence
+    or a .gb file.
+    """
     path = _gb_path_for(kind, dna_id)
     if not os.path.isfile(path):
         raise HTTPException(404, "No .gb file for that record")
@@ -1760,15 +1769,27 @@ def gb_annotate(kind: str, dna_id: int, body: GbEditBody):
 
 @router.get("/protein/gb/history/{revision_id}")
 def gb_revision(revision_id: int):
+    path = _gb_path_for(kind, dna_id)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "No .gb file for that record")
+    existing = _gbh.read_features(path)
+    for f in existing:
+        if f["type"] == (body.type or "CDS") and f["start"] == body.start and f["end"] == body.end:
+            raise HTTPException(409, "A %s feature already covers %d-%d (%s)"
+                                % (f["type"], f["start"], f["end"], f["name"] or "unnamed"))
     with get_db() as conn:
-        row = conn.execute("SELECT * FROM gb_revisions WHERE id=?", (revision_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Revision not found")
-    row = dict(row)
-    return PlainTextResponse(row["content"], media_type="chemical/seq-na-genbank",
-                             headers={"Content-Disposition":
-                                      'attachment; filename="%s_%s_rev%d.gb"'
-                                      % (row["kind"], row["dna_id"], revision_id)})
+        rev = _gbh.snapshot(conn, kind, dna_id, path, "cds-scan",
+                            "Before annotating %s at %d-%d" % (body.name, body.start, body.end))
+        try:
+            n = _gbh.apply_edits(path, {}, [{
+                "name": body.name, "start": body.start, "end": body.end,
+                "strand": body.strand, "type": body.type or "CDS",
+                "colour": body.colour or "#5b7a5e", "note": body.note or "",
+            }], [])
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        conn.commit()
+    return {"ok": True, "revision": rev, "features": n}
 
 
 @router.post("/protein/gb/history/{revision_id}/revert")
@@ -1806,7 +1827,7 @@ class AnnotateCdsBody(BaseModel):
 
 @router.post("/protein/gb/annotate-cds")
 def annotate_cds(body: AnnotateCdsBody):
-    """Write a scan hit back onto its record as a CDS feature.
+    """Write a scan hit back onto the record as a CDS feature.
 
     Refuses when a feature of the same type already covers that span, so
     re-running a scan cannot pile duplicates onto a map.
@@ -1818,7 +1839,7 @@ def annotate_cds(body: AnnotateCdsBody):
     for f in existing:
         if f["type"] == (body.type or "CDS") and f["start"] == body.start and f["end"] == body.end:
             raise HTTPException(409, "A %s feature already covers %d-%d (%s)"
-                                  % (f["type"], f["start"], f["end"], f["name"] or "unnamed"))
+                                % (f["type"], f["start"], f["end"], f["name"] or "unnamed"))
     with get_db() as conn:
         rev = _gbh.snapshot(conn, body.kind, body.dna_id, path, "cds-scan",
                             "Before annotating %s at %d-%d" % (body.name, body.start, body.end))
