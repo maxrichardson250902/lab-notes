@@ -215,9 +215,6 @@ def collect_cds(record, min_aa=50, include_unannotated=True, max_orfs=200,
         except Exception:
             orfs = []
         for orf in orfs[:max_orfs]:
-            prot = (orf.get("protein") or "").rstrip("*")
-            if not prot:
-                continue
             strand = -1 if orf.get("direction") == -1 else 1
             start, end = orf.get("start"), orf.get("end")
             if start is None or end is None:
@@ -233,6 +230,21 @@ def collect_cds(record, min_aa=50, include_unannotated=True, max_orfs=200,
                 nt = fwd if strand == 1 else rc(fwd)
             except Exception:
                 nt = ""
+            # Derive the protein from the rebuilt nt, not from find_orfs:
+            # for an ORF crossing position 1 of a circular sequence the
+            # returned protein can cover only the first chunk, so a tag
+            # sitting past the origin (e.g. a C-terminal Strep-II) never
+            # reaches decompose/find_tags even though the map, which draws
+            # from nt, shows it. Re-translating keeps protein and nt in
+            # agreement; fall back to the returned protein only if the nt
+            # could not be rebuilt.
+            prot = ""
+            if nt:
+                prot, _had_stop = translate_nt(nt)
+            if not prot:
+                prot = (orf.get("protein") or "").rstrip("*")
+            if not prot:
+                continue
             if suppress_overlapping and prot not in seen:
                 if wraps:
                     segs = [(start, len(seq)), (0, end)]
