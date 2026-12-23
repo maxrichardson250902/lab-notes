@@ -222,9 +222,16 @@ def _find_start(region):
     return None, None
 
 
-def _translate_from_start(seq, coding_start=None, coding_end=None):
+def _translate_from_start(seq, coding_start=None, coding_end=None, exact=False):
     """Translate from the first start codon in the (optional) 1-based,
-    inclusive coding region of `seq` to the first stop codon."""
+    inclusive coding region of `seq` to the first stop codon.
+
+    exact=True: the region IS the coding sequence. Translate it in frame
+    from its first codon, with no search for a start codon. Needed for a
+    span saved from a scan, because the protein of interest often does not
+    begin with Met (the stretch after a TEV site, a mature carrier). The
+    search looks for ATG/GTG/TTG in ANY frame, so it lands mid-protein or in
+    the wrong frame and the saved protein comes back as a short fragment."""
     seq = _clean_dna(seq)
     warnings = []
     if not seq:
@@ -246,7 +253,7 @@ def _translate_from_start(seq, coding_start=None, coding_end=None):
                 "warnings": ["Coding region is empty or inverted."],
                 "dna_used": seq, "coding_start": start_idx + 1, "coding_end": end_idx}
     region = seq[start_idx:end_idx]
-    pos, codon = _find_start(region)
+    pos, codon = (0, region[:3]) if exact else _find_start(region)
     if pos is None:
         return {"ok": False, "protein": "",
                 "warnings": ["No start codon (ATG/GTG/TTG) found in the coding region."],
@@ -378,6 +385,7 @@ def _translation_for_row(row):
     # the sequence is reverse-complemented and the span is mirrored onto the
     # new coordinate frame: forward [s, e] becomes [L-e+1, L-s+1].
     cstart, cend = row.get("coding_start"), row.get("coding_end")
+    exact = bool(row.get("span_exact"))
     # A CDS across the origin of a circular record is stored with
     # coding_start > coding_end (e.g. 2951..60). Join the two pieces in
     # forward orientation, then translate that as an ordinary span.
@@ -390,7 +398,7 @@ def _translation_for_row(row):
             joined = _revcomp_dna(joined)
         comp = dict(comp)
         comp["sequence"], comp["cds_sequence"] = joined, None
-        return comp, _translate_from_start(joined, 1, len(joined))
+        return comp, _translate_from_start(joined, 1, len(joined), exact=exact)
     if int(row.get("strand") or 1) == -1:
         comp = dict(comp)
         fwd = _clean_dna(comp.get("sequence") or "")
@@ -400,7 +408,7 @@ def _translation_for_row(row):
         if cstart is not None and cend is not None and L:
             cstart, cend = L - int(cend) + 1, L - int(cstart) + 1
     if cstart or cend:
-        tr = _translate_from_start(comp["sequence"], cstart, cend)
+        tr = _translate_from_start(comp["sequence"], cstart, cend, exact=exact)
     elif comp.get("cds_sequence"):
         tr = _translate_from_start(comp["cds_sequence"])
         if tr.get("ok"):
@@ -410,6 +418,37 @@ def _translation_for_row(row):
         if tr.get("ok") and not (row.get("coding_start") or row.get("coding_end")):
             tr["source"] = "first start codon in sequence (set coding_start/coding_end or a CDS annotation to be precise)"
     return comp, tr
+
+
+def _trim_initiator_met(conn, row):
+    """Remove the initiator Met from a stored protein by moving its coding span
+    three nucleotides in, then check that the new span translates to EXACTLY
+    the old sequence minus its Met. Anything that does not verify is left
+    alone. Handles the minus strand and spans that cross the origin.
+    Returns (ok, message)."""
+    seq = row.get("protein_seq") or ""
+    if _mods.drop_initiator_met(seq) == seq:
+        return False, "nothing to remove (no Met, or the next residue is not small)"
+    cs, ce = row.get("coding_start"), row.get("coding_end")
+    if not (row.get("dna_kind") and cs and ce):
+        return False, "no coding span stored"
+    comp = _get_dna_component(row["dna_kind"], row["dna_id"])
+    L = len(_clean_dna(comp.get("sequence") or "")) if comp.get("found") else 0
+    if not L:
+        return False, "DNA record not found"
+    if int(row.get("strand") or 1) == -1:
+        ns, ne = int(cs), ((int(ce) - 1 - 3) % L) + 1
+    else:
+        ns, ne = ((int(cs) - 1 + 3) % L) + 1, int(ce)
+    probe = dict(row, coding_start=ns, coding_end=ne, span_exact=1)
+    _, tr = _translation_for_row(probe)
+    if not (tr and tr.get("ok") and tr["protein"] == seq[1:]):
+        return False, ("the span did not start exactly at the Met, so it cannot be moved in "
+                       "safely; edit it by hand")
+    conn.execute("UPDATE proteins SET coding_start=?, coding_end=?, span_exact=1 WHERE id=?",
+                 (ns, ne, row["id"]))
+    _refresh_row_stats(conn, probe)
+    return True, "%d -> %d aa" % (len(seq), len(seq) - 1)
 
 
 # ── Cached card stats ────────────────────────────────────────────────────────
@@ -442,6 +481,9 @@ _STAT_COLUMNS = [
     # stay in FORWARD coordinates; _translation_for_row mirrors them onto the
     # reverse complement when translating.
     ("strand", "INTEGER DEFAULT 1"),
+    # 1 = coding_start..coding_end IS the coding sequence (saved from a scan),
+    # so translate it from its first codon instead of searching for a start.
+    ("span_exact", "INTEGER DEFAULT 0"),
 ]
 
 # Distinguishable at a glance and readable against the cream page. Assigned
@@ -1148,7 +1190,7 @@ def cds_scan(body: CdsScanRequest):
     def _group_key(entry):
         if not body.group_by_core:
             return entry["protein"]
-        return _mods.core_of(entry["protein"], module_lib) or entry["protein"]
+        return _mods.met_key(_mods.core_of(entry["protein"], module_lib) or entry["protein"])
 
     groups = _cds.group_by_protein(source_entries, key_fn=_group_key)
 
@@ -1171,7 +1213,7 @@ def cds_scan(body: CdsScanRequest):
     for r in lib_rows:
         lib.append({"id": r["id"], "name": r["name"], "colour": r.get("colour") or "",
                     "protein": r["protein_seq"],
-                    "core": _mods.core_of(r["protein_seq"], module_lib) or r["protein_seq"]})
+                    "core": _mods.met_key(_mods.core_of(r["protein_seq"], module_lib) or r["protein_seq"])})
 
     # Which (protein, record) pairs are already linked, so a card can say
     # "linked" instead of offering to add the same record again.
@@ -1189,7 +1231,7 @@ def cds_scan(body: CdsScanRequest):
         """Is this exact protein in the library, and are all the records
         that carry it already linked to it?"""
         for lp in lib:
-            if lp["protein"] == seq:
+            if _mods.met_key(lp["protein"]) == _mods.met_key(seq):
                 recs = [(o["kind"], o["id"]) for o in occurrences]
                 done = all((lp["id"], (k or "").lower(), i) in linked_pairs for k, i in recs)
                 marked = all((lp["id"], (k or "").lower(), i) in annotated_pairs for k, i in recs)
@@ -1228,12 +1270,12 @@ def cds_scan(body: CdsScanRequest):
             g.get("name"), module_lib)
         # Does the library already hold this protein? Compare cores, so a
         # saved untagged protein matches a tagged construct here.
-        gcore = arch.get("core") or g["protein"]
+        gcore = _mods.met_key(arch.get("core") or g["protein"])
         lib_match = None
         for lp in lib:
-            if lp["protein"] == g["protein"] or lp["core"] == gcore:
+            if _mods.met_key(lp["protein"]) == _mods.met_key(g["protein"]) or lp["core"] == gcore:
                 lib_match = {"id": lp["id"], "name": lp["name"], "colour": lp["colour"],
-                             "relation": "identical" if lp["protein"] == g["protein"] else "same POI"}
+                             "relation": "identical" if _mods.met_key(lp["protein"]) == _mods.met_key(g["protein"]) else "same POI"}
                 break
         if lib_match is None:
             for lp in lib:
@@ -1266,6 +1308,7 @@ def cds_scan(body: CdsScanRequest):
                 "is_core": bool(seg.get("is_core")),
                 "downstream_of_protease": bool(seg.get("downstream_of_protease")),
                 "preceded_by": seg.get("preceded_by") or "",
+                "met_removed": bool(seg.get("met_removed")),
                 "scar": seg.get("scar") or "",
                 "scar_len": int(seg.get("scar_len", 0)),
                 "raw_end": seg.get("raw_end") or seg["end"],
@@ -1367,6 +1410,49 @@ def cds_scan(body: CdsScanRequest):
 
     items.sort(key=lambda it: (it["occurrence_count"], -it["match_count"], -it["aa_len"]))
 
+    # An ORF that is mostly covered by a LONGER ORF in the same record is
+    # almost always the same DNA read in another frame or on the other strand,
+    # not a protein. The scan only suppresses those when they overlap an
+    # ANNOTATED CDS, so unannotated plasmids (the usual case here) leave a
+    # crowd of them. Flag, do not hide: the card is still shown.
+    def _ivs(o):
+        a, b = int(o["start"]), int(o["end"])
+        return [(a, b)] if b >= a else [(a, 10 ** 9), (1, b)]    # wrapped: two pieces
+
+    def _overlap(x, y):
+        return sum(max(0, min(p[1], q[1]) - max(p[0], q[0]) + 1) for p in x for q in y)
+
+    # Among ORFs that overlap in a record, the real one is the one with
+    # evidence: an annotation, then recognised tags. Length is only the
+    # tiebreak, because accidental ORFs can be long. The others are flagged.
+    def _score(it):
+        return (1 if "annotation" in (it.get("sources") or []) else 0,
+                1 if it.get("modules") else 0, it["aa_len"])
+
+    per_record = {}
+    for it in items:
+        for o in it["occurrences"]:
+            per_record.setdefault((o["kind"], o["id"]), []).append((it, o))
+    shadow = {id(it): [] for it in items}
+    for group in per_record.values():
+        for it, o in group:
+            mine = _ivs(o)
+            def _shadowed_by(other, o2):
+                if other is it or not _score(other) > _score(it):
+                    return False
+                ov = _overlap(mine, _ivs(o2))
+                if ov >= 0.5 * min(it["aa_len"], other["aa_len"]) * 3:
+                    return True
+                # A partial overlap counts only against an ORF that has real
+                # evidence (annotation or tags): it is then an out-of-frame
+                # read-through. 30 nt floor, so genes that overlap by a few
+                # nucleotides, as operons do, are never caught.
+                return bool(_score(other)[0] or _score(other)[1]) and ov >= 30
+            shadow[id(it)].append(any(_shadowed_by(other, o2) for other, o2 in group))
+    for it in items:
+        flags = shadow[id(it)]
+        it["probable_other_frame"] = bool(flags) and all(flags)
+
     # Auto-link: a record carrying a protein that is ALREADY in the library
     # is linked to it, unless it is already linked. Nothing new is created.
     # Database only (never writes a .gb). Idempotent: linking twice changes
@@ -1446,7 +1532,7 @@ def create_from_cds(body: CreateFromCds):
         _ensure_stat_columns(conn)
         cur = conn.execute(
             "INSERT INTO proteins (name, description, dna_kind, dna_id, coding_start, coding_end, "
-            "strand, project, notes, created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "strand, project, notes, created, updated, span_exact) VALUES (?,?,?,?,?,?,?,?,?,?,?,1)",
             (body.name.strip(), body.description or "", body.kind.lower(), body.dna_id,
              body.start, body.end, strand, body.project or "", "", now, now))
         conn.commit()
@@ -1600,8 +1686,8 @@ def batch_add(body: BatchAddBody):
                 now = datetime.utcnow().isoformat()
                 cur = conn.execute(
                     "INSERT INTO proteins (name, description, dna_kind, dna_id, coding_start, "
-                    "coding_end, strand, project, notes, created, updated) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    "coding_end, strand, project, notes, created, updated, span_exact) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,1)",
                     (name, entry.get("description") or "", kind, entry.get("dna_id"),
                      int(start), int(end), strand, entry.get("project") or "", "", now, now))
                 new_id = cur.lastrowid
@@ -2231,14 +2317,14 @@ def _locate_piece(kind, dna_id, cds_start, cds_end, strand, poi_seq, module_lib)
     a0 = a1 = None
     scar = None
     for sg in d.get("segments") or []:
-        if sg.get("protein") == poi_seq:
+        if _mods.met_key(sg.get("protein")) == _mods.met_key(poi_seq):
             a0, a1 = sg["start"], sg["end"]
             if sg.get("scar"):
                 scar = (sg["end"] + 1, sg.get("raw_end") or sg["end"] + sg["scar_len"], sg["scar"])
             break
     if a0 is None:
         for m in d.get("modules") or []:
-            if m.get("category") == "carrier" and m.get("protein") == poi_seq:
+            if m.get("category") == "carrier" and _mods.met_key(m.get("protein")) == _mods.met_key(poi_seq):
                 a0, a1 = m["start"] + 1, m["end"]
                 break
     if a0 is None:
@@ -2265,10 +2351,14 @@ def _locate_piece(kind, dna_id, cds_start, cds_end, strand, poi_seq, module_lib)
         if ss[0]:
             feats.append({"name": "%s scar" % scar[2], "category": "scar",
                           "start": ss[0], "end": ss[1]})
+    matched = protein[a0 - 1:a1]       # exactly what this record encodes
     return {"ok": True, "aa_start": a0, "aa_end": a1, "span": poi_span,
             "features": feats, "architecture": d.get("architecture") or "",
             "cds_span": (cds_start, cds_end), "strand": strand,
-            "cds_protein": protein, "label": _variant_label(protein, poi_seq, d, a0, a1)}
+            "poi_protein": matched,
+            # The variant as it is after Met aminopeptidase, so it matches the WT.
+            "cds_protein": _mods.drop_initiator_met(protein),
+            "label": _variant_label(protein, matched, d, a0, a1)}
 
 
 def _variant_label(protein, poi_seq, d, a0, a1):
@@ -2281,7 +2371,7 @@ def _variant_label(protein, poi_seq, d, a0, a1):
              and not (m["start"] + 1 == a0 and m["end"] == a1)]
     if names:
         return " + ".join(names) + " fusion"
-    return "WT" if protein == poi_seq else "variant"
+    return "WT" if _mods.met_key(protein) == _mods.met_key(poi_seq) else "variant"
 
 
 def _upsert_link(conn, protein_id, kind, dna_id, loc, annotated):
@@ -2405,7 +2495,7 @@ def adopt_poi(body: AdoptBody):
             for r in conn.execute("SELECT id, protein_seq FROM proteins").fetchall():
                 if not r["protein_seq"]:
                     continue
-                if r["protein_seq"] == poi:
+                if _mods.met_key(r["protein_seq"]) == _mods.met_key(poi):
                     pid = r["id"]
                     break
         row = None
@@ -2417,21 +2507,23 @@ def adopt_poi(body: AdoptBody):
             now = datetime.utcnow().isoformat()
             cur = conn.execute(
                 "INSERT INTO proteins (name, description, dna_kind, dna_id, coding_start, "
-                "coding_end, strand, project, notes, created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "coding_end, strand, project, notes, created, updated, span_exact) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,1)",
                 (name, "Added from the CDS scan", k0, i0, l0["span"][0], l0["span"][1],
                  l0["strand"], body.project or "", "", now, now))
             pid = cur.lastrowid
             created = True
         row = dict(conn.execute("SELECT * FROM proteins WHERE id=?", (pid,)).fetchone())
         row = _refresh_row_stats(conn, row)
-        if created and row.get("protein_seq") and row["protein_seq"] != poi:
+        poi_made = located[0][3].get("poi_protein") or poi
+        if created and row.get("protein_seq") and row["protein_seq"] != poi_made:
             # The stored span must translate back to exactly this protein;
             # anything else means the coordinates were wrong, so undo.
             conn.execute("DELETE FROM proteins WHERE id=?", (pid,))
             conn.commit()
             raise HTTPException(500, "The saved span did not translate back to the protein "
                                      "(%s vs %s aa); nothing was added."
-                                % (len(row.get("protein_seq") or ""), len(poi)))
+                                % (len(row.get("protein_seq") or ""), len(poi_made)))
 
         linked, annotated, notes = [], 0, []
         for kind, dna_id, rname, loc in located:
@@ -2629,10 +2721,10 @@ def find_variants(protein_id: int, body: FindVariantsBody):
             continue
         scanned += 1
         for e in _cds.collect_cds(rec, min_aa=max(10, len(poi)), include_unannotated=True):
-            if e["aa_len"] < len(poi):
+            if e["aa_len"] < len(poi) - 1:
                 continue
-            if poi not in e["protein"] and not any(
-                    poi == m.get("protein") for m in _mods.decompose(e["protein"], module_lib)["modules"]):
+            if _mods.met_key(poi) not in e["protein"] and not any(
+                    _mods.met_key(poi) == _mods.met_key(m.get("protein")) for m in _mods.decompose(e["protein"], module_lib)["modules"]):
                 continue
             loc = _locate_piece(rec["kind"], rec["id"], e.get("start"), e.get("end"),
                                 e.get("strand", 1), poi, module_lib)
