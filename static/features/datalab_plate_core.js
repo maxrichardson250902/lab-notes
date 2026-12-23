@@ -168,5 +168,48 @@
   P.csv = function (rows) { return rows.map(function (r) { return r.map(csvCell).join(','); }).join('\n') + '\n'; };
   P.wideCsv = function (plate, st) { var pr = P.process(plate, st), ids = []; pr.groups.forEach(function (g) { g.active.forEach(function (w) { ids.push([w, g]); }); }); var rows = [['Time (min)'].concat(ids.map(function (x) { return x[0] + ' (' + x[1].name + ')'; }))], i; for (i = 0; i < pr.t.length; i++) rows.push([pr.t[i]].concat(ids.map(function (x) { return pr.wells[x[0]][i]; }))); return P.csv(rows); };
   P.wellCsv = function (plate, st) { var mt = P.metrics(plate, st), rows = [['Well', 'Group', 'Injected'].concat(P.metricDefs.map(function (d) { return d.label + (d.unit ? ' (' + d.unit + ')' : ''); }))]; mt.groups.forEach(function (g) { if (g.role === 'blank') return; g.active.forEach(function (w) { rows.push([w, g.name, (plate.data.volume || {})[w] > 0 ? 'yes' : 'no'].concat(P.metricDefs.map(function (d) { return mt.perWell[w][d.key]; }))); }); }); return P.csv(rows); };
+
+  /* ---------- the Curves graph as a picture (used by the plate tab and by figure panels) ---------- */
+  P.render = function (plate, st, pr) {
+    pr = pr || P.process(plate, st); var sheet = P.toSheet(plate, st, pr), spec = P.graphSpec(plate, st, sheet);
+    if (!spec.width) spec.width = 640; if (!spec.height) spec.height = 400;
+    var r = DL.render(sheet, spec); r.notes = (pr.notes || []).concat(r.notes || []); r.sheet = sheet; return r;
+  };
+
+  /* ---------- methods text: how this plate run was processed, from its settings (nothing is said that the settings and the file do not show) ---------- */
+  function n1(v) { return String(parseFloat(Number(v).toFixed(1))); }
+  function plural(n, w, ws) { return n + ' ' + (n === 1 ? w : (ws || w + 's')); }
+  P.methods = function (plate, st, pr) {
+    pr = pr || P.process(plate, st); var m = plate.meta || {}, d = plate.data, S = st || {}, inj = m.injection, par = [], i;
+    var times = d.times || [], wells = Object.keys(d.wells || {}), groups = pr.groups || [], shown = P.shownGroups(groups, S);
+    par.push((m.measurement ? m.measurement + ' was read' : 'Readings were taken') + (m.wavelength ? ' (' + m.wavelength + ')' : '') + ' on a BMG LABTECH plate reader' + (m.plate ? ' in a ' + m.plate + ' plate' : '') + ': ' + plural(times.length, 'reading') + (times.length ? ' from ' + n1(times[0]) + ' to ' + n1(times[times.length - 1]) + ' min' : '') + ', ' + plural(wells.length, 'well') + ' in ' + plural(groups.length, 'group') + (m.date ? ' (run of ' + m.date + ')' : '') + '.');
+    var vols = {}; Object.keys(d.volume || {}).forEach(function (w) { if (d.volume[w] > 0) vols[d.volume[w]] = 1; });
+    if (inj) par.push('An injection of ' + (Object.keys(vols).length ? Object.keys(vols).sort(function (a, b) { return a - b; }).join(' and ') + ' \u00b5L' : 'reagent') + ' was made into ' + plural(inj.wells != null ? inj.wells : Object.keys(d.volume || {}).filter(function (w) { return d.volume[w] > 0; }).length, 'well') + ' at ' + n1(inj.time_min) + ' min (data point ' + inj.data_point + ').');
+    var bw = []; groups.forEach(function (g) { if (g.role === 'blank') g.active.forEach(function (w) { bw.push(w); }); });
+    var bm = (S.blank && S.blank.mode) || 'pertime';
+    if (!pr.blankUsed) par.push(bm === 'none' ? 'No blank was subtracted.' : groups.some(function (g) { return g.role === 'blank'; }) ? 'No blank was subtracted because every blank well was excluded.' : 'No blank was subtracted because no blank wells were defined.');
+    else if (bm === 'mean') par.push('The mean of the blank wells (' + plural(bw.length, 'well') + ') over all readings was subtracted from every reading.');
+    else par.push('The blank was subtracted at each reading: the mean of the blank wells (' + plural(bw.length, 'well') + ') at that reading was subtracted from every well.');
+    var nm = (S.norm && S.norm.mode) || 'none', k = Math.max(1, (S.norm && S.norm.k) || 3);
+    if (pr.normMode !== nm && nm !== 'none') par.push('Normalisation was requested but could not be done (' + (pr.notes || []).join(' ') + ') and ' + (pr.normMode === 'none' ? 'was not applied.' : 'the first reading was used instead.'));
+    if (pr.normMode === 'first') par.push('Each well was expressed as a percentage of its own first reading.');
+    else if (pr.normMode === 'pre') par.push('Each well was divided by the mean of its last ' + plural(Math.min(k, inj ? inj.index : k), 'reading') + ' before the injection (fold of the pre-injection level).');
+    else if (pr.normMode === 'control') par.push('Each well was expressed as a percentage of the mean of control group ' + S.norm.control + ' at the same reading.');
+    else par.push('Values are blank-corrected fluorescence in arbitrary units' + (pr.blankUsed ? '' : ' (uncorrected)') + '.');
+    par.push(S.time === 'regular' && times.length > 1 ? 'Reading times were placed on a regular grid at the median interval between readings (' + n1(pr.t[1] - pr.t[0]) + ' min).' : 'Reading times are those labelled in the file (rounded to the minute).');
+    var ex = (S.excluded || []).filter(function (w) { return w in (d.wells || {}); });
+    if (ex.length) par.push(plural(ex.length, 'well') + ' (' + ex.slice(0, 12).join(', ') + (ex.length > 12 ? ', \u2026' : '') + ') ' + (ex.length === 1 ? 'was' : 'were') + ' excluded from all calculations.');
+    if (shown.length) {
+      var ns = shown.map(function (g) { return g.active.length; }), lo = Math.min.apply(null, ns), hi = Math.max.apply(null, ns), eb = (S.spec && S.spec.errorBars) || 'sd';
+      par.push('Curves show the mean of the wells of each group' + (eb === 'none' ? '' : ' with ' + ({ sd: 'the standard deviation', sem: 'the standard error of the mean', ci95: 'the 95% confidence interval of the mean (Student\u2019s t)', range: 'the range (minimum to maximum)' }[eb] || eb)) + ' (' + (lo === hi ? 'n = ' + lo : 'n = ' + lo + ' to ' + hi) + ' wells per group' + (S.spec && S.spec.showReplicates ? '; individual wells are also drawn' : '') + ').');
+    }
+    var out = { paragraphs: par, metrics: '' };
+    if (inj && Object.keys(vols).length) {
+      var mm = S.metrics || {}, kp = Math.max(1, mm.kPre || 3), kl = Math.max(1, mm.kPlateau || 3), mr = Math.max(2, mm.mRate || 4);
+      out.metrics = 'For each injected well, the pre-injection level is the mean of the last ' + plural(kp, 'reading') + ' before the injection and the final level the mean of the last ' + plural(kl, 'reading') + '. Fold change is final divided by pre-injection level and change is final minus pre-injection level. The time to half-recovery is the time after the injection at which the signal first crosses the point halfway between the pre-injection and final levels (linear interpolation between readings; where the first reading after the injection is already past halfway the time is an upper bound). The initial rate is the slope of a least-squares line through the first ' + plural(mr, 'reading') + ' from the injection. Group values summarise the wells of the group.';
+    }
+    out.text = par.join(' ') + (out.metrics ? '\n\n' + out.metrics : '');
+    return out;
+  };
 })(typeof window !== 'undefined' ? window : globalThis);
 /* END (datalab-plate-core) */

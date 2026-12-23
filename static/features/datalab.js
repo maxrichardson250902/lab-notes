@@ -2,10 +2,13 @@
 /* Data Lab UI (datalab v1): tables you type or paste into, graphs drawn from them, export, and a post to Workflow. Maths and drawing are in datalab_core.js (window.DL); storage is features/datalab.
      * Left: your tables. Data tab: a spreadsheet-style grid (click, arrows, type to edit, Enter / Tab, shift-click or drag to select, copy, paste from Excel, Delete, Ctrl+Z).
      * New table (XY / Column / Grouped) or Import (paste, .csv, .tsv, .xlsx): header row = group names; columns with the same header are replicates of one group.
+     * Graph styles (datalab_template.js) add a box to the graph controls through HOOK.graphCtl(spec, kind) -> html.
+     * Other top-level things plug in through HOOK.list / HOOK.load (sidebar, restore) and HOOK.modes[mode].main (main area): plate runs (datalab_plate.js), figures (datalab_figure.js).
+     * Extra tabs plug in through HOOK.tabs: Analyze (datalab_stats.js: tests, significance brackets -> spec.brackets) and Fit (datalab_fit.js, XY tables: curve fitting -> spec.curves).
      * Graph tab: several graphs per table; settings on the left, live preview, Export SVG / PNG / copy, and "Add to Workflow" (a PNG block, tagged with the table's project). */
 (function () {
   if (typeof DL === 'undefined' || typeof registerView !== 'function') { if (window.console) console.warn('datalab: not installed, the core or the app shell was not found'); return; }
-  var HOOK = {};   /* the plate module (datalab_plate.js) plugs in here: list(q) -> html under the tables, main() -> true when it drew the main area, load() -> true when it opened a plate */
+  var HOOK = { tabs: [], modes: {} };   /* extra tabs of a table: {key, label, show(data) -> bool, draw()} (Analyze, Fit); the plate module (datalab_plate.js) plugs in here: list(q) -> html under the tables, main() -> true when it drew the main area, load() -> true when it opened a plate */
   var U = { mode: 'sheet', sheets: [], cur: null, graphs: [], gi: 0, tab: 'data', q: '', sel: null, drag: false, ed: null, undo: [], saveT: null, gsaveT: null, status: '', engine: null, loaded: false };
   var E = DL.esc;
   function T(m, bad) { if (typeof toast === 'function') toast(m, !!bad); }
@@ -53,15 +56,44 @@
       '.dlu-box input[type=text],.dlu-box input[type=number],.dlu-box input[type=date],.dlu-box select,.dlu-box textarea{padding:4px 7px;border:1px solid #d5cec0;border-radius:4px;font-size:13px;background:#faf8f4;color:#4a4139;font-family:inherit}',
       '.dlu-box textarea{width:100%;height:150px;font-family:monospace;font-size:12px;box-sizing:border-box}.dlu-box .acts{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}.dlu-box .hint{font-size:11.5px;color:#8a7f72}',
       '.dlu-empty{margin:auto;text-align:center;color:#8a7f72;padding:40px}',
-      '@media (max-width:760px){.dlu{flex-direction:column;height:auto}.dlu-side{width:auto;max-height:220px}.dlu-gwrap{flex-direction:column}.dlu-ctl{width:auto;border-right:0;border-bottom:1px solid #e8e2d8;max-height:340px}.dlu-main{min-height:70vh}}'
+      /* ---- polish (v2): tab bar, item chips, sections, sidebar groups, danger buttons, export row, touch and phone layout ---- */
+      '.dlu-head{row-gap:6px}.dlu-name{min-width:0;flex:1 1 200px;max-width:340px}',
+      '.dlu-tabs{order:99;flex:1 0 100%;margin:2px -12px -8px;padding:0 8px;gap:0;border-top:1px solid #f0ebe3;overflow-x:auto;scrollbar-width:thin}',
+      '.dlu-tabs .dlu-tab{padding:9px 15px 7px;border:0;border-bottom:3px solid transparent;border-radius:0;background:none;color:#6a5f52;white-space:nowrap;transition:color .12s,background .12s,border-color .12s}',
+      '.dlu-tabs .dlu-tab:hover{background:#f6f2ea;color:#4a4139}.dlu-tabs .dlu-tab.on{background:none;color:#2f4a33;border-bottom-color:#5b7a5e;font-weight:600}',
+      '.dlu-tabs .dlu-tab:focus-visible{outline:2px solid #5b7aa0;outline-offset:-2px}',
+      '.dlu-gtabs .dlu-tab{padding:4px 12px;border:1px solid #d5cec0;border-radius:14px;background:#faf8f4;color:#4a4139;font-size:12.5px}.dlu-gtabs .dlu-tab:hover{background:#efe9de}.dlu-gtabs .dlu-tab.on{background:#5b7a5e;color:#fff;border-color:#5b7a5e}',
+      '.dlu-btn{min-height:26px;transition:background .12s,border-color .12s}.dlu-btn.pri:hover{background:#4d6a50}.dlu-btn.danger{color:#9a3b2c;border-color:#e3c4bb;background:#fffaf8}.dlu-btn.danger:hover{background:#fbeeea;border-color:#d9a99c}',
+      '.dlu-item{border-left:3px solid transparent}.dlu-item.on{border-left-color:#5b7a5e}.dlu-item.on{font-weight:500}',
+      '.dlu-pg{display:flex;align-items:center;gap:6px;margin:8px 4px 2px;padding:3px 6px;font-size:11px;color:#8a7f72;text-transform:uppercase;letter-spacing:.05em;cursor:pointer;user-select:none;border-radius:4px}.dlu-pg:hover{background:#f0ebe3}',
+      '.dlu-pg::before,.dlu-csh::before{content:"";flex:none;width:0;height:0;border-left:4px solid transparent;border-right:4px solid transparent;border-top:5px solid #8a7f72;transition:transform .12s}.dlu-pg.c::before{transform:rotate(-90deg)}.dlu-pg .n{margin-left:auto;font-size:10.5px}.dlu-pgb.c{display:none}',
+      '.dlu-sidetoggle{display:none;margin-left:auto}.dlu-side .dlu-sh3{display:flex;align-items:center;padding-right:10px}',
+      '.dlu-cs{border-top:1px solid #f0ebe3;margin-top:8px;padding-top:1px}.dlu-ctl>.dlu-cs:first-child,.dlu-ctl>.dlu-cs.f{border-top:0;margin-top:0}',
+      '.dlu-ctl h4.dlu-csh{display:flex;align-items:center;gap:6px;cursor:pointer;user-select:none;margin:8px 0 5px;padding:2px 0}.dlu-csh:hover{color:#3f352b}.dlu-csh:focus-visible{outline:2px solid #5b7aa0;outline-offset:2px;border-radius:3px}.dlu-cs.c .dlu-csh::before{transform:rotate(-90deg)}.dlu-cs.c .dlu-csb{display:none}',
+      '.dlu-ctl input:focus-visible,.dlu-ctl select:focus-visible,.dlu-head input:focus-visible,.dlu-side input:focus-visible{outline:2px solid #5b7aa0;outline-offset:0}',
+      '.dlu-ctl .runbar{position:sticky;bottom:-10px;background:#fff;margin:10px -12px 0;padding:8px 12px;border-top:1px solid #e8e2d8;z-index:2}',
+      '.dlu-sec{display:flex;align-items:center;justify-content:space-between;margin:10px 8px 4px;font-size:11px;color:#8a7f72;text-transform:uppercase;letter-spacing:.05em}.dlu-sec .dlu-btn{text-transform:none;letter-spacing:0}',
+      '.dlu-exp,.dlg-act{gap:8px 16px}.dlu-exp .grp,.dlg-act .grp{display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap}',
+      '@media (pointer:coarse){.dlu-btn{min-height:34px;padding:6px 12px}.dlu-tabs .dlu-tab{padding:12px 16px 9px}.dlu-item{padding:9px 10px}.dlu-ctl input[type=text],.dlu-ctl input[type=number],.dlu-ctl select{min-height:30px}}',
+      /* ---- first-run welcome and the desktop sidebar rail ---- */
+      '.dlu-welcome{max-width:660px;padding:30px 18px;color:#6a5f52}.dlu-welcome h2{margin:0 0 4px;font-size:19px;color:#4a4139;font-weight:600}.dlu-wsub{font-size:13px;color:#8a7f72}',
+      '.dlu-wcards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin:18px 0 16px;text-align:left}',
+      '.dlu-wcard{display:flex;flex-direction:column;gap:5px;padding:13px 14px;border:1px solid #e1dacb;border-radius:8px;background:#fdfcf9;cursor:pointer;font:inherit;color:inherit;text-align:left;transition:border-color .12s,background .12s}.dlu-wcard b{font-size:13.5px;color:#2f4a33;font-weight:600}.dlu-wcard span{font-size:12px;line-height:1.4;color:#7a6f62}',
+      '.dlu-wcard:hover{border-color:#5b7a5e;background:#f4f8f3}.dlu-wcard.pri{border-color:#9db79f}.dlu-wcard:focus-visible,.dlu-wchip:focus-visible{outline:2px solid #5b7aa0;outline-offset:2px}',
+      '.dlu-wrecent{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;margin:14px 0 0}.dlu-wchip{padding:4px 12px;border:1px solid #d5cec0;border-radius:14px;background:#faf8f4;color:#4a4139;font:inherit;font-size:12.5px;cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dlu-wchip:hover{background:#efe9de}',
+      '.dlu-wsteps{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;align-items:center;font-size:12px;color:#8a7f72}.dlu-wsteps span{padding:2px 10px;border:1px solid #e8e2d8;border-radius:12px;background:#fff}.dlu-wsteps i{font-style:normal;color:#b9ae9c}',
+      '@media (min-width:761px){.dlu-sidetoggle{display:inline-flex;padding:2px 9px}.dlu-side{transition:width .15s}.dlu-side.sc{width:46px}.dlu-side.sc .dlu-sh3{justify-content:center;padding:8px 4px;font-size:0}.dlu-side.sc .dlu-sidetoggle{font-size:0;padding:4px 8px;min-width:30px;justify-content:center}.dlu-side.sc .dlu-sidetoggle::after{content:"\\25b8";font-size:14px}.dlu-side.sc .dlu-list,.dlu-side.sc .dlu-sbtn,.dlu-side.sc input[type=search],.dlu-side.sc .dlu-foot{display:none}}',
+      '@media (max-width:760px){.dlu{flex-direction:column;height:auto;gap:10px}.dlu-side{width:auto;max-height:none}.dlu-side .dlu-list{max-height:240px}.dlu-sidetoggle{display:inline-flex}.dlu-side.sc .dlu-list,.dlu-side.sc .dlu-sbtn,.dlu-side.sc input[type=search],.dlu-side.sc .dlu-foot{display:none}',
+      '.dlu-gwrap{flex-direction:column}.dlu-prevwrap{order:-1}.dlu-ctl{width:auto;border-right:0;border-top:1px solid #e8e2d8;max-height:none;overflow:visible}.dlu-main{min-height:60vh}.dlu-head input#dlu-pj{width:auto!important;flex:1 1 110px}.dlu-name{max-width:none}.dlu-tools{overflow-x:auto;flex-wrap:nowrap}}'
     ].join('\n');
     document.head.appendChild(s);
   }
 
   /* ---------- the view ---------- */
   async function renderDatalab(el) {
-    css(); el.innerHTML = '<div class="dlu"><aside class="dlu-side"><h3>Data Lab</h3><div class="dlu-sbtn"><button type="button" class="dlu-btn pri" onclick="_dlu.newTable()">+ New table</button><button type="button" class="dlu-btn" onclick="_dlu.importOpen()">Import\u2026</button><button type="button" class="dlu-btn" onclick="_dlp.importOpen()" title="Import a BMG plate reader file">Plate\u2026</button></div>' +
+    css(); el.innerHTML = '<div class="dlu"><aside class="dlu-side" id="dlu-side"><h3 class="dlu-sh3">Data Lab<button type="button" class="dlu-btn dlu-sidetoggle" id="dlu-stog" onclick="_dlu.sideToggle()" aria-expanded="true" title="Show or hide the list of tables">Tables \u25be</button></h3><div class="dlu-sbtn"><button type="button" class="dlu-btn pri" onclick="_dlu.newTable()">+ New table</button><button type="button" class="dlu-btn" onclick="_dlu.importOpen()">Import\u2026</button><button type="button" class="dlu-btn" onclick="_dlp.importOpen()" title="Import a BMG plate reader file">Plate\u2026</button></div>' +
       '<input type="search" id="dlu-q" placeholder="Search tables" aria-label="Search tables" oninput="_dlu.search(this.value)"><div class="dlu-list" id="dlu-list"></div><div class="dlu-foot" id="dlu-engine">Checking the numeric engine\u2026</div></aside><section class="dlu-main" id="dlu-main"></section></div>';
+    watchSections($('dlu-main')); if (ls('dlu_side') === 'c') sideSet(true);
     try { var d = await api('GET', '/api/datalab/sheets'); U.sheets = d.items || []; } catch (e) { U.sheets = []; T('Could not load the tables: ' + errText(e), true); }
     U.loaded = true; var handled = HOOK.load ? await HOOK.load() : false; drawList(); if (handled) { drawMain(); engineCheck(); return; }
     var last = parseInt(ls('dlu_last') || '', 10), pick = U.cur && U.sheets.some(function (s) { return s.id === U.cur.id; }) ? U.cur.id : (U.sheets.some(function (s) { return s.id === last; }) ? last : (U.sheets[0] && U.sheets[0].id));
@@ -75,28 +107,76 @@
     var e = $('dlu-engine'); if (!e) return; var r = U.engine || {};
     e.innerHTML = r.ok ? 'Engine: numpy ' + E(r.numpy) + ' \u00b7 scipy ' + E(r.scipy) + ' \u2713' : '<span style="color:#b0412f">Engine: ' + E(r.error || 'self-test failed') + '</span>';
   }
+  /* ---------- collapsible sections of the control panels (remembered; expanded unless the user collapsed them) ---------- */
+  var CS = null, CS_DEFAULT = { 'compare models': 1, 'do the groups differ?': 1 };   /* collapsed until the user opens them (the choice is then remembered either way) */
+  function csClosed(key) { var cs = csGet(); return key in cs ? !!cs[key] : !!CS_DEFAULT[key]; }
+  function csGet() { if (CS) return CS; try { CS = JSON.parse(ls('dlu_cs') || '{}') || {}; } catch (e) { CS = {}; } return CS; }
+  function enhanceCtl(root) {
+    var cs = csGet(); Array.prototype.forEach.call(root.querySelectorAll('.dlu-ctl'), function (c) {
+      var cur = null; Array.prototype.slice.call(c.children).forEach(function (k) {
+        if (k.classList.contains('dlu-cs') || k.classList.contains('runbar')) { cur = null; return; }   /* a .runbar stays outside the sections so it can stick to the bottom of the panel */
+        if (k.tagName === 'H4') {
+          var key = k.textContent.replace(/\s*\(.*\)\s*$/, '').trim().toLowerCase(), w = document.createElement('div'), b = document.createElement('div');
+          var shut = csClosed(key); w.className = 'dlu-cs' + (shut ? ' c' : '') + (!k.previousElementSibling ? ' f' : ''); w.setAttribute('data-cs', key); b.className = 'dlu-csb';
+          c.insertBefore(w, k); k.classList.add('dlu-csh'); k.setAttribute('role', 'button'); k.tabIndex = 0; k.setAttribute('aria-expanded', shut ? 'false' : 'true'); w.appendChild(k); w.appendChild(b); cur = b;
+        } else if (cur) cur.appendChild(k);
+      });
+    });
+  }
+  function toggleSection(h) { var w = h.parentNode, key = w.getAttribute('data-cs'), c = !w.classList.contains('c'), cs = csGet(); w.classList.toggle('c', c); h.setAttribute('aria-expanded', c ? 'false' : 'true'); cs[key] = c ? 1 : 0; ls('dlu_cs', JSON.stringify(cs)); }
+  function watchSections(main) {
+    if (!main || main.__dluw) return; main.__dluw = 1;
+    main.addEventListener('click', function (e) { var h = e.target.closest && e.target.closest('h4.dlu-csh'); if (h) toggleSection(h); });
+    main.addEventListener('keydown', function (e) { var h = e.target.closest && e.target.closest('h4.dlu-csh'); if (h && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleSection(h); } });
+    if (window.MutationObserver) new MutationObserver(function () { enhanceCtl(main); }).observe(main, { childList: true, subtree: true });
+    enhanceCtl(main);
+  }
+  function phone() { return !!(window.matchMedia && matchMedia('(max-width:760px) and (pointer:coarse)').matches); }
+  /* ---------- the screen shown when nothing is open (first run, or tables exist but none is open) ---------- */
+  function welcomeHtml() {
+    var has = U.sheets.length, steps = ['Enter data', 'Graph'].concat(HOOK.tabs.map(function (t) { return t.label; })), recent = U.sheets.slice(0, 4);
+    if (HOOK.modes && HOOK.modes.figure) steps.push('Figure');
+    var cards = [['pri', '_dlu.newTable()', '+ New table', 'Type or paste numbers: columns, grouped data, or X / Y time courses.'], ['', '_dlu.importOpen()', 'Import a file', 'A CSV, Excel sheet or pasted text becomes a table; headers and replicates are picked out for you.']];
+    if (window._dlp && _dlp.importOpen) cards.push(['', '_dlp.importOpen()', 'Import a plate reader run', 'A BMG LABTECH .xlsx: subtract the blank, normalise and graph every well and group.']);
+    return '<div class="dlu-empty dlu-welcome"><h2>' + (has ? 'Open a table' : 'Welcome to Data Lab') + '</h2><div class="dlu-wsub">' + (has ? 'Choose one from the list, or start something new.' : 'Everything you make is saved as you go. Start with your data:') + '</div>' +
+      (has ? '<div class="dlu-wrecent">' + recent.map(function (s) { return '<button type="button" class="dlu-wchip" onclick="_dlu.open(' + s.id + ')">' + E(s.name) + '</button>'; }).join('') + '</div>' : '') +
+      '<div class="dlu-wcards">' + cards.map(function (c) { return '<button type="button" class="dlu-wcard ' + c[0] + '" onclick="' + c[1] + '"><b>' + E(c[2]) + '</b><span>' + E(c[3]) + '</span></button>'; }).join('') + '</div>' +
+      '<div class="dlu-wsteps" aria-label="How it flows">' + steps.map(function (t, i) { return (i ? '<i aria-hidden="true">\u203a</i>' : '') + '<span>' + E(t) + '</span>'; }).join('') + '</div></div>';
+  }
+  function sideSet(c) { var s = $('dlu-side'), b = $('dlu-stog'); if (!s) return; s.classList.toggle('sc', c); if (b) { b.textContent = c ? 'Tables \u25b8' : 'Tables \u25be'; b.setAttribute('aria-expanded', c ? 'false' : 'true'); } }
+  var PG = null;
+  function pgGet() { if (PG) return PG; try { PG = JSON.parse(ls('dlu_pg') || '{}') || {}; } catch (e) { PG = {}; } return PG; }
+
   function drawList() {
     var l = $('dlu-list'); if (!l) return; var q = U.q.toLowerCase();
     var items = U.sheets.filter(function (s) { return !q || (s.name + ' ' + (s.project || '')).toLowerCase().indexOf(q) >= 0; });
-    l.innerHTML = items.length ? items.map(function (s) { return '<div class="dlu-item' + (U.cur && U.cur.id === s.id ? ' on' : '') + '" tabindex="0" role="button" data-id="' + s.id + '" onclick="_dlu.open(' + s.id + ')" onkeydown="if(event.key===\'Enter\')_dlu.open(' + s.id + ')">' + E(s.name) + '<small>' + KIND_LABEL[s.kind] + (s.project ? ' \u00b7 ' + E(s.project) : '') + ' \u00b7 ' + (s.updated || '').slice(0, 10) + (s.graphs ? ' \u00b7 ' + s.graphs + ' graph' + (s.graphs === 1 ? '' : 's') : '') + '</small></div>'; }).join('') : '<div style="padding:10px;color:#8a7f72;font-size:12.5px">' + (U.sheets.length ? 'No table matches.' : 'No tables yet. Make one, or import a file.') + '</div>';
+    var pj = {}; items.forEach(function (s) { pj[(s.project || '').trim()] = 1; }); var pnames = Object.keys(pj).sort(function (a, b) { return a === '' ? 1 : b === '' ? -1 : a.toLowerCase() < b.toLowerCase() ? -1 : 1; }), grouped = pnames.length > 1 || (pnames.length === 1 && pnames[0] !== '');
+    function itemHtml(s) { return '<div class="dlu-item' + (U.cur && U.cur.id === s.id ? ' on' : '') + '" tabindex="0" role="button" data-id="' + s.id + '" onclick="_dlu.open(' + s.id + ')" onkeydown="if(event.key===\'Enter\')_dlu.open(' + s.id + ')">' + E(s.name) + '<small>' + KIND_LABEL[s.kind] + (s.project ? ' \u00b7 ' + E(s.project) : '') + ' \u00b7 ' + (s.updated || '').slice(0, 10) + (s.graphs ? ' \u00b7 ' + s.graphs + ' graph' + (s.graphs === 1 ? '' : 's') : '') + '</small></div>'; }
+    var pg = pgGet(); U.pgNames = pnames;
+    l.innerHTML = !items.length ? '<div style="padding:10px;color:#8a7f72;font-size:12.5px">' + (U.sheets.length ? 'No table matches.' : 'No tables yet. Make one, or import a file.') + '</div>'
+    : !grouped ? items.map(itemHtml).join('')
+    : pnames.map(function (pn, gi) { var mine = items.filter(function (s) { return (s.project || '').trim() === pn; }), closed = !U.q && pg[pn === '' ? '\u0000' : pn]; return '<div class=\"dlu-pg' + (closed ? ' c' : '') + '\" tabindex=\"0\" role=\"button\" aria-expanded=\"' + (closed ? 'false' : 'true') + '\" onclick=\"_dlu.pgToggle(' + gi + ')\" onkeydown=\"if(event.key===\'Enter\')_dlu.pgToggle(' + gi + ')\">' + (pn === '' ? 'No project' : E(pn)) + '<span class=\"n\">' + mine.length + '</span></div><div class=\"dlu-pgb' + (closed ? ' c' : '') + '\">' + mine.map(itemHtml).join('') + '</div>'; }).join('');
     if (HOOK.list) l.innerHTML += HOOK.list(U.q);
   }
   async function openSheet(id) {
-    flush(); U.mode = 'sheet';
+    flush(); U.mode = 'sheet'; ls('dlu_mode', 'sheet');   /* so a reload reopens the table, not the plate run or figure seen before it */
     try { U.cur = await api('GET', '/api/datalab/sheets/' + id); var g = await api('GET', '/api/datalab/sheets/' + id + '/graphs'); U.graphs = g.items || []; } catch (e) { T('Could not open that table: ' + errText(e), true); return; }
-    U.gi = 0; U.sel = { r0: 0, c0: 0, r1: 0, c1: 0, ar: 0, ac: 0 }; U.undo = []; U.ed = null; ls('dlu_last', String(id)); normalise(U.cur.data); drawList(); drawMain();
+    U.gi = 0; U.sel = { r0: 0, c0: 0, r1: 0, c1: 0, ar: 0, ac: 0 }; U.undo = []; U.ed = null; ls('dlu_last', String(id)); normalise(U.cur.data); drawList(); drawMain(); if (phone()) sideSet(true);
   }
   function normalise(d) { var n = d.cols.length; d.rows = (d.rows || []).map(function (r) { r = r.slice(0, n); while (r.length < n) r.push(null); return r; }); }
 
   function drawMain() {
     var m = $('dlu-main'); if (!m) return;
     if (U.mode === 'plate' && HOOK.main && HOOK.main()) return;
-    if (!U.cur) { m.innerHTML = '<div class="dlu-empty"><div style="font-size:15px;margin-bottom:6px">No table open</div>Make a table or import a file to start. A table holds your data; graphs and (soon) analyses hang off it.</div>'; return; }
-    var s = U.cur;
+    if (U.mode !== 'sheet' && HOOK.modes[U.mode] && HOOK.modes[U.mode].main()) return;   /* other top-level things (figures) draw their own main area */
+    if (!U.cur) { m.innerHTML = welcomeHtml(); return; }
+    var s = U.cur, extra = HOOK.tabs.filter(function (t) { return !t.show || t.show(s.data); });
+    if (U.tab !== 'data' && U.tab !== 'graph' && !extra.some(function (t) { return t.key === U.tab; })) U.tab = 'data';
     m.innerHTML = '<div class="dlu-head"><input class="dlu-name" id="dlu-nm" value="' + E(s.name) + '" aria-label="Table name" onchange="_dlu.rename(this.value)"><input id="dlu-pj" list="global-projects" placeholder="Project" value="' + E(s.project || '') + '" aria-label="Project" style="width:150px" onchange="_dlu.setProject(this.value)">' +
-      '<span class="hint" style="font-size:11.5px;color:#8a7f72">' + KIND_LABEL[s.kind] + ' table</span><button type="button" class="dlu-btn" onclick="_dlu.duplicate()">Duplicate</button><button type="button" class="dlu-btn" onclick="_dlu.remove()">Delete</button>' +
-      '<span id="dlu-saved" style="font-size:11.5px;color:#8a7f72" aria-live="polite"></span><div class="dlu-tabs" role="tablist"><button type="button" class="dlu-tab' + (U.tab === 'data' ? ' on' : '') + '" role="tab" onclick="_dlu.tab(\'data\')">Data</button><button type="button" class="dlu-tab' + (U.tab === 'graph' ? ' on' : '') + '" role="tab" onclick="_dlu.tab(\'graph\')">Graph</button></div></div><div class="dlu-body" id="dlu-body"></div>';
-    if (U.tab === 'graph') drawGraphPane(); else drawDataPane();
+      '<span class="hint" style="font-size:11.5px;color:#8a7f72">' + KIND_LABEL[s.kind] + ' table</span><button type="button" class="dlu-btn" onclick="_dlu.duplicate()">Duplicate</button><button type="button" class="dlu-btn danger" onclick="_dlu.remove()">Delete</button>' +
+      '<span id="dlu-saved" style="font-size:11.5px;color:#8a7f72" aria-live="polite"></span><div class="dlu-tabs" role="tablist"><button type="button" class="dlu-tab' + (U.tab === 'data' ? ' on' : '') + '" role="tab" onclick="_dlu.tab(\'data\')">Data</button><button type="button" class="dlu-tab' + (U.tab === 'graph' ? ' on' : '') + '" role="tab" onclick="_dlu.tab(\'graph\')">Graph</button>' + extra.map(function (t) { return '<button type="button" class="dlu-tab' + (U.tab === t.key ? ' on' : '') + '" role="tab" onclick="_dlu.tab(\'' + t.key + '\')">' + E(t.label) + '</button>'; }).join('') + '</div></div><div class="dlu-body" id="dlu-body"></div>';
+    var cur = extra.filter(function (t) { return t.key === U.tab; })[0];
+    if (U.tab === 'graph') drawGraphPane(); else if (cur) cur.draw(); else drawDataPane();
   }
 
   /* ---------- saving ---------- */
@@ -146,7 +226,7 @@
     }
     t.innerHTML = '<thead>' + h1 + '</tr>' + h2 + '</tr></thead><tbody>' + body + '</tbody>'; paintSel(); gridStatus();
   }
-  function gridStatus() { var g = $('dlu-gs'); if (!g || !U.cur) return; var d = U.cur.data, n = 0; d.rows.forEach(function (r) { r.forEach(function (v) { if (DL.isNum(v)) n++; }); }); g.textContent = d.rows.length + ' rows \u00b7 ' + d.cols.length + ' columns \u00b7 ' + n + ' numbers' + (U.sel ? ' \u00b7 selected ' + (Math.abs(U.sel.r1 - U.sel.r0) + 1) + '\u00d7' + (Math.abs(U.sel.c1 - U.sel.c0) + 1) : ''); }
+  function gridStatus() { var g = $('dlu-gs'); if (!g || !U.cur) return; var d = U.cur.data, n = 0; d.rows.forEach(function (r) { r.forEach(function (v) { if (DL.isNum(v)) n++; }); }); var pl = function (k, w) { return k + ' ' + w + (k === 1 ? '' : 's'); }; g.textContent = pl(d.rows.length, 'row') + ' \u00b7 ' + pl(d.cols.length, 'column') + ' \u00b7 ' + pl(n, 'number') + (U.sel ? ' \u00b7 selected ' + (Math.abs(U.sel.r1 - U.sel.r0) + 1) + '\u00d7' + (Math.abs(U.sel.c1 - U.sel.c0) + 1) : ''); }
   document.addEventListener('mouseup', function () { U.drag = false; });
   var shown = [];
   function paintSel() {
@@ -363,7 +443,7 @@
       '<h4>Y axis</h4><div class="dlu-row"><label>Title <input type="text" data-k="y.title" value="' + E(sy.title || '') + '" onchange="_dlu.setSpec(this)" style="width:190px"></label></div><div class="dlu-row"><label>Min ' + num('y.min', sy.min, 62) + '</label><label>Max ' + num('y.max', sy.max, 62) + '</label>' + sel('y.scale', sy.scale || 'linear', [['linear', 'Linear'], ['log10', 'Log10']]) + '</div>' +
       '<h4>Data</h4><div class="dlu-row"><label>Error bars ' + sel('errorBars', sp.errorBars || 'sd', [['sd', 'SD'], ['sem', 'SEM'], ['ci95', '95% CI'], ['range', 'Range'], ['none', 'None']]) + '</label></div><div class="dlu-row">' + chk('showReplicates', sp.showReplicates, 'Show individual values') + '</div>' +
       (k === 'xy' ? '<div class="dlu-row">' + chk('showLine', sp.showLine !== false, 'Connect points') + chk('showSymbols', sp.showSymbols !== false, 'Symbols') + '</div>' : '') + (k === 'column' ? '<div class="dlu-row"><label>Style ' + sel('columnStyle', sp.columnStyle || 'bar', [['bar', 'Bars'], ['dots', 'Dots + mean']]) + '</label></div>' : '') +
-      (k !== 'column' ? '<div class="dlu-row"><label>Legend ' + sel('legend', sp.legend || 'right', [['right', 'Right'], ['topright', 'Inside, top right'], ['none', 'None']]) + '</label></div>' : '') + '<h4>Groups</h4>';
+      (k !== 'column' ? '<div class="dlu-row"><label>Legend ' + sel('legend', sp.legend || 'right', [['right', 'Right'], ['topright', 'Inside, top right'], ['none', 'None']]) + '</label></div>' : '') + bracketCtl(sp, k) + curveCtl(sp, k) + (HOOK.graphCtl ? HOOK.graphCtl(sp, k) : '') + '<h4>Groups</h4>';
     groups.forEach(function (g, i) {
       var st = DL.styleFor(sp, g.name, i), nm = E(g.name);
       ctl += '<div class="dlu-row"><input type="color" value="' + st.color + '" data-k="series.' + nm + '.color" onchange="_dlu.setSpec(this)" aria-label="Colour of ' + nm + '">' + (k === 'xy' ? sel('series.' + nm + '.symbol', st.symbol, DL.symbols.map(function (s) { return [s, s]; })) : '') + '<input type="text" data-k="series.' + nm + '.label" value="' + E(st.label) + '" onchange="_dlu.setSpec(this)" style="width:' + (k === 'xy' ? 90 : 150) + 'px" aria-label="Label of ' + nm + '">' + (k === 'xy' ? '<label title="Connect this group"><input type="checkbox" data-k="series.' + nm + '.line"' + (st.line ? ' checked' : '') + ' onchange="_dlu.setSpec(this)">line</label><label title="Filled symbols"><input type="checkbox" data-k="series.' + nm + '.filled"' + (st.filled ? ' checked' : '') + ' onchange="_dlu.setSpec(this)">fill</label>' : '') + '</div>';
@@ -371,10 +451,19 @@
     b.innerHTML = '<div class="dlu-gwrap"><div class="dlu-ctl" id="dlu-ctl">' + ctl + '</div><div class="dlu-prevwrap"><div class="dlu-gtabs" id="dlu-gt"></div><div class="dlu-prev" id="dlu-prev"></div><div class="hint" id="dlu-notes" style="padding:0 14px;font-size:11.5px;color:#b0412f"></div><div class="dlu-exp" id="dlu-exp"></div></div></div>';
     drawGraphTabs(); drawPreview();
   }
+  function bEnd(e, k) { return k === 'column' ? e.group : (e.cat + (e.group ? ' / ' + e.group : '')); }
+  function bracketCtl(sp, k) {   /* the significance brackets on this graph (they are added from the Analyze tab) */
+    if (k === 'xy' || !sp.brackets || !sp.brackets.length) return '';
+    return '<h4>Significance brackets</h4>' + sp.brackets.map(function (b, i) { return '<div class="dlu-row"><span style="flex:1">' + E(bEnd(b.a, k) + ' \u2013 ' + bEnd(b.b, k)) + ' <b>' + E(b.text || '') + '</b></span><button type="button" class="dlu-btn" onclick="_dlu.delBracket(' + i + ')" aria-label="Remove this bracket">\u00d7</button></div>'; }).join('') + '<div class="dlu-row"><button type="button" class="dlu-btn" onclick="_dlu.clearBrackets()">Remove all brackets</button></div>';
+  }
+  function curveCtl(sp, k) {   /* the fitted curves on this graph (added from the Fit tab) */
+    if (k !== 'xy' || !sp.curves || !sp.curves.length) return '';
+    return '<h4>Fitted curves</h4>' + sp.curves.map(function (c, i) { return '<div class="dlu-row"><span style="flex:1">' + E(c.group) + (c.lo ? ' (with band)' : '') + '</span><button type="button" class="dlu-btn" onclick="_dlu.delCurve(' + i + ')" aria-label="Remove this fitted curve">\u00d7</button></div>'; }).join('') + '<div class="dlu-row"><button type="button" class="dlu-btn" onclick="_dlu.clearCurves()">Remove all fitted curves</button></div>';
+  }
   function drawGraphTabs() {
     var t = $('dlu-gt'), e = $('dlu-exp'); if (!t) return;
-    t.innerHTML = U.graphs.map(function (g, i) { return '<button type="button" class="dlu-tab' + (i === U.gi ? ' on' : '') + '" onclick="_dlu.graph(' + i + ')" ondblclick="_dlu.renameGraph(' + i + ')" title="Double-click to rename">' + E(g.name) + '</button>'; }).join('') + '<button type="button" class="dlu-btn" onclick="_dlu.newGraph()">+ Graph</button><button type="button" class="dlu-btn" onclick="_dlu.delGraph()">Delete graph</button>';
-    e.innerHTML = '<button type="button" class="dlu-btn" onclick="_dlu.exportSvg()">Export SVG</button><label style="font-size:12px;display:flex;gap:4px;align-items:center">PNG <select id="dlu-scale"><option value="2">2\u00d7</option><option value="3" selected>3\u00d7</option><option value="4">4\u00d7</option></select></label><button type="button" class="dlu-btn" onclick="_dlu.exportPng()">Export PNG</button><button type="button" class="dlu-btn" onclick="_dlu.copyPng()">Copy image</button><button type="button" class="dlu-btn pri" onclick="_dlu.toWorkflow()">Add to Workflow\u2026</button>';
+    t.innerHTML = U.graphs.map(function (g, i) { return '<button type="button" class="dlu-tab' + (i === U.gi ? ' on' : '') + '" onclick="_dlu.graph(' + i + ')" ondblclick="_dlu.renameGraph(' + i + ')" title="Double-click to rename">' + E(g.name) + '</button>'; }).join('') + '<button type="button" class="dlu-btn" onclick="_dlu.newGraph()">+ Graph</button><button type="button" class="dlu-btn danger" onclick="_dlu.delGraph()">Delete graph</button>';
+    e.innerHTML = '<span class="grp"><button type="button" class="dlu-btn" onclick="_dlu.exportSvg()">Export SVG</button><label style="font-size:12px;display:flex;gap:4px;align-items:center">PNG <select id="dlu-scale"><option value="2">2\u00d7</option><option value="3" selected>3\u00d7</option><option value="4">4\u00d7</option></select></label><button type="button" class="dlu-btn" onclick="_dlu.exportPng()">Export PNG</button>' + (window._dlx ? '<button type="button" class="dlu-btn" onclick="_dlx.openGraph()" title="Export at a journal\'s width in mm and resolution in dpi">Journal size\u2026</button>' : '') + '</span><span class="grp"><button type="button" class="dlu-btn" onclick="_dlu.copyPng()">Copy image</button><button type="button" class="dlu-btn pri" onclick="_dlu.toWorkflow()">Add to Workflow\u2026</button></span>';
   }
   function curSvg() { var g = U.graphs[U.gi]; return DL.render(U.cur.data, g.spec); }
   function drawPreview() { var p = $('dlu-prev'); if (!p || !U.graphs[U.gi]) return; var r = curSvg(); p.innerHTML = r.svg; var n = $('dlu-notes'); if (n) n.textContent = (r.notes || []).join(' \u00b7 '); }
@@ -418,11 +507,17 @@
     closeOv: closeOv, newTable: newTable, createTable: createTable, importOpen: importOpen, importText: importText, pasteOpen: pasteOpen, importGo: importGo, undo: undo, setSpec: setSpec, wfGo: wfGo,
     open: function (id) { U.tab = U.tab || 'data'; openSheet(id); },
     search: function (v) { U.q = v; drawList(); },
+    pgToggle: function (gi) { var n = U.pgNames[gi]; if (n === undefined) return; var k = n === '' ? '\u0000' : n, pg = pgGet(); if (pg[k]) delete pg[k]; else pg[k] = 1; ls('dlu_pg', JSON.stringify(pg)); drawList(); },
+    sideToggle: function () { var c = !$('dlu-side').classList.contains('sc'); sideSet(c); ls('dlu_side', c ? 'c' : ''); },
+    delBracket: function (i) { var g = U.graphs[U.gi]; if (!g || !g.spec.brackets) return; g.spec.brackets.splice(i, 1); gdirty(); drawGraphPane(); },
+    delCurve: function (i) { var g = U.graphs[U.gi]; if (!g || !g.spec.curves) return; g.spec.curves.splice(i, 1); gdirty(); drawGraphPane(); },
+    clearCurves: function () { var g = U.graphs[U.gi]; if (!g) return; g.spec.curves = []; gdirty(); drawGraphPane(); },
+    clearBrackets: function () { var g = U.graphs[U.gi]; if (!g) return; g.spec.brackets = []; gdirty(); drawGraphPane(); },
     tab: function (t) { flush(); U.tab = t; drawMain(); },
     rename: async function (v) { v = v.trim(); if (!v) { $('dlu-nm').value = U.cur.name; return; } try { var r = await api('PUT', '/api/datalab/sheets/' + U.cur.id, { name: v }); U.cur.name = r.name; var it = U.sheets.filter(function (x) { return x.id === U.cur.id; })[0]; if (it) it.name = r.name; drawList(); stat('Saved \u2713'); } catch (e) { T(errText(e), true); } },
     setProject: async function (v) { try { var r = await api('PUT', '/api/datalab/sheets/' + U.cur.id, { project: v.trim() }); U.cur.project = r.project; var it = U.sheets.filter(function (x) { return x.id === U.cur.id; })[0]; if (it) it.project = r.project; drawList(); stat('Saved \u2713'); } catch (e) { T(errText(e), true); } },
     duplicate: async function () { flush(); try { var s = await api('POST', '/api/datalab/sheets/' + U.cur.id + '/duplicate'); U.sheets.unshift({ id: s.id, name: s.name, project: s.project, kind: s.kind, updated: s.updated, graphs: 0 }); await openSheet(s.id); T('Duplicated'); } catch (e) { T(errText(e), true); } },
-    remove: async function () { if (!confirm('Delete the table \u201c' + U.cur.name + '\u201d and its graphs? This cannot be undone.')) return; try { await api('DELETE', '/api/datalab/sheets/' + U.cur.id); U.sheets = U.sheets.filter(function (x) { return x.id !== U.cur.id; }); U.cur = null; U.graphs = []; drawList(); if (U.sheets.length) await openSheet(U.sheets[0].id); else drawMain(); } catch (e) { T(errText(e), true); } },
+    remove: async function () { if (!confirm('Delete the table \u201c' + U.cur.name + '\u201d and its graphs and analyses? This cannot be undone.')) return; try { await api('DELETE', '/api/datalab/sheets/' + U.cur.id); U.sheets = U.sheets.filter(function (x) { return x.id !== U.cur.id; }); U.cur = null; U.graphs = []; drawList(); if (U.sheets.length) await openSheet(U.sheets[0].id); else drawMain(); } catch (e) { T(errText(e), true); } },
     addRows: function (n) { pushUndo(); var d = U.cur.data; if (d.rows.length + n > 20000) { T('That is more than 20 000 rows', true); return; } for (var i = 0; i < n; i++) d.rows.push(blankRow()); drawGrid(); dirty(); },
     insertRow: function () { var q = range(), d = U.cur.data; pushUndo(); d.rows.splice(q.r0, 0, blankRow()); drawGrid(); dirty(); },
     delRows: function () { var q = range(), d = U.cur.data; if (d.rows.length - (q.r1 - q.r0 + 1) < 1) { T('A table needs at least one row', true); return; } pushUndo(); d.rows.splice(q.r0, q.r1 - q.r0 + 1); U.sel = { r0: Math.min(q.r0, d.rows.length - 1), c0: q.c0, r1: Math.min(q.r0, d.rows.length - 1), c1: q.c0, ar: Math.min(q.r0, d.rows.length - 1), ac: q.c0 }; drawGrid(); dirty(); },
@@ -438,7 +533,7 @@
     copyPng: async function () { var r = curSvg(); try { var b = await svgToPng(r.svg, r.width, r.height, 3); if (!(navigator.clipboard && window.ClipboardItem)) { T('This browser cannot copy images. Use Export PNG', true); return; } await navigator.clipboard.write([new ClipboardItem({ 'image/png': b })]); T('Image copied'); } catch (e) { T('Could not copy: ' + errText(e), true); } },
     toWorkflow: toWorkflow
   };
-  window._dluApi = { U: U, HOOK: HOOK, T: T, E: E, $: $, errText: errText, today: today, drawList: drawList, drawMain: drawMain, overlay: overlay, closeOv: closeOv, download: download, svgToPng: svgToPng, postDialog: postDialog, ls: ls, stat: stat };
+  window._dluApi = { autoCollapse: function () { if (phone()) sideSet(true); }, curSvg: curSvg, fileName: fileName, svgToPng: svgToPng, gdirty: gdirty, drawGraphPane: drawGraphPane, U: U, HOOK: HOOK, T: T, E: E, $: $, errText: errText, today: today, drawList: drawList, drawMain: drawMain, overlay: overlay, closeOv: closeOv, download: download, svgToPng: svgToPng, postDialog: postDialog, ls: ls, stat: stat };
   registerView('datalab', renderDatalab, { wide: true });
 })();
 /* END (datalab) */
