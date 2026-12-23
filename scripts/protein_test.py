@@ -40,6 +40,34 @@ def check(label, cond, extra=""):
 
 
 def main():
+    # ── POI segments: a carrier before a TEV site, POI after it ──────────
+    # M + Strep-II + 50 aa + TEV + 30 aa. The core (longest gap) is the
+    # 50-aa stretch, but the 30-aa stretch after TEV must still be a
+    # segment, flagged as downstream of the protease.
+    from features.protein import modules as _mods
+    from features.protein import cds_scan as _cds
+    fake_mods = [
+        {"name": "Strep-II", "category": "tag", "sequence": "WSHPQFEK",
+         "match_mode": "exact", "id": 1},
+        {"name": "TEV site", "category": "protease", "sequence": "ENLYFQ",
+         "match_mode": "exact", "id": 2},
+    ]
+    d = _mods.decompose("M" + "WSHPQFEK" + "A" * 50 + "ENLYFQ" + "C" * 30, fake_mods)
+    check("decompose core is longest gap", d["core"] == "A" * 50
+          and d["core_start"] == 10 and d["core_end"] == 59, str(d))
+    check("decompose returns both segments", len(d["segments"]) == 2, str(d["segments"]))
+    check("segment after TEV flagged", len(d["segments"]) == 2
+          and d["segments"][1]["downstream_of_protease"] is True
+          and d["segments"][1]["preceded_by"] == "TEV site"
+          and d["segments"][1]["is_core"] is False, str(d["segments"]))
+    check("genomic span + strand", _cds.genomic_span_for_aa(101, 385, 1, 10, 59) == (128, 277),
+          str(_cds.genomic_span_for_aa(101, 385, 1, 10, 59)))
+    check("genomic span - strand", _cds.genomic_span_for_aa(101, 385, -1, 10, 59) == (209, 358),
+          str(_cds.genomic_span_for_aa(101, 385, -1, 10, 59)))
+    check("genomic span wraps is None", _cds.genomic_span_for_aa(101, 385, 1, 10, 59, wraps=True) == (None, None))
+    check("nt_for_aa slices in frame", len(_cds.nt_for_aa("A" * 285, 10, 59)) == 150
+          and _cds.nt_for_aa("A" * 285, 10, 59) == "A" * 150)
+
     with TestClient(app) as client:
         # Seed a DNA component: a part whose sequence has ATG at position 3.
         with core.database.get_db() as conn:
@@ -64,6 +92,28 @@ def main():
         check("protein detail translates + stats", d.get("translation", {}).get("protein") == "MA"
               and d.get("stats", {}).get("length") == 2 and d["stats"].get("kda") is not None
               and d["stats"].get("pi") is not None, str(r.text[:300]))
+
+        # ── Add as fusion module: copy a saved protein's sequence ───────
+        # ATG AAA ATA TAA -> MKI, a 3-residue protein (module minimum).
+        with core.database.get_db() as conn:
+            cur = conn.execute(
+                "INSERT INTO parts (name, sequence, created) VALUES (?,?,?)",
+                ("mod-part", "ATGAAAATATAA", "2026-01-01T00:00:00"))
+            mod_part_id = cur.lastrowid
+            conn.commit()
+        r = client.post("/api/protein/proteins", json={
+            "name": "mod-source", "dna_kind": "part", "dna_id": mod_part_id})
+        check("create protein for as-module", r.status_code == 200, str(r.text[:200]))
+        mid = r.json()["id"]
+        r = client.post("/api/protein/proteins/%d/as-module" % mid,
+                        json={"name": "TestMod", "category": "tag"})
+        check("protein as-module copies sequence", r.status_code == 200
+              and r.json().get("sequence") == "MKI"
+              and r.json().get("category") == "tag", str(r.text[:300]))
+        r = client.post("/api/protein/proteins/%d/as-module" % mid,
+                        json={"name": "TestMod", "category": "tag"})
+        check("as-module duplicate name rejected", r.status_code == 409, str(r.text[:200]))
+
         r = client.post("/api/protein/calculate", json={"sequence": "MKTA"})
         check("calculate protein MW/pi", r.status_code == 200 and r.json()["stats"]["mw_da"] > 400
               and r.json()["stats"]["pi"] > 0, str(r.text[:300]))

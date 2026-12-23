@@ -162,7 +162,17 @@ def decompose(protein, modules, min_core=20):
     """Split a protein into recognised modules plus the leftover core.
 
     Returns {"modules": [...], "core": str, "core_start": int,
-             "core_end": int, "architecture": str}
+             "core_end": int, "architecture": str, "segments": [...]}
+
+    `segments` is every stretch no module claimed (at least `min_core`
+    residues), in order, with 1-based inclusive aa coordinates. The core
+    is the longest segment — the default POI for grouping and matching,
+    because that is what a construct and its tagged sibling share — but
+    the POI is not always the longest piece: in a carrier–protease–POI
+    construct the real POI sits *after* the TEV/3C site and can be much
+    shorter than the carrier. So every segment is returned, flagged with
+    `downstream_of_protease` and `preceded_by`, and the caller can show
+    and add each one on its own instead of guessing which one is meant.
 
     Overlaps are resolved longest-first, which is why `load_modules`
     orders by length: His8 wins over His6 at the same position, and a
@@ -171,7 +181,7 @@ def decompose(protein, modules, min_core=20):
     protein = (protein or "").upper()
     if not protein:
         return {"modules": [], "core": "", "core_start": 0, "core_end": 0,
-                "architecture": ""}
+                "architecture": "", "segments": []}
 
     hits = []
     for mod in modules:
@@ -192,7 +202,8 @@ def decompose(protein, modules, min_core=20):
     kept.sort(key=lambda h: h["start"])
 
     # The core is the longest stretch no module claimed. A fusion can leave
-    # several gaps (linkers between modules); the biggest is the POI.
+    # several gaps (linkers between modules); the biggest is the default
+    # POI, but all of them are kept as segments (see above).
     gaps, pos = [], 0
     for h in kept:
         if h["start"] > pos:
@@ -201,7 +212,9 @@ def decompose(protein, modules, min_core=20):
     if pos < len(protein):
         gaps.append((pos, len(protein)))
     gaps = [g for g in gaps if (g[1] - g[0]) >= min_core]
-    core_start, core_end = (max(gaps, key=lambda g: g[1] - g[0]) if gaps else (0, 0))
+    core_idx = (max(range(len(gaps)), key=lambda i: gaps[i][1] - gaps[i][0])
+                if gaps else -1)
+    core_start, core_end = gaps[core_idx] if core_idx >= 0 else (0, 0)
     # Trim short glycine/serine runs left on the ends. Cloning linkers are
     # almost always GS-rich and rarely in the library verbatim, so without
     # this a "GS" stub stays glued to the POI and stops it matching the
@@ -217,13 +230,32 @@ def decompose(protein, modules, min_core=20):
             b -= 1; n += 1
         if (b - a) >= min_core:
             core_start, core_end = a, b
+            if core_idx >= 0:
+                gaps[core_idx] = (core_start, core_end)
     core = protein[core_start:core_end]
+
+    segments = []
+    for idx, (s, e) in enumerate(gaps):
+        preceded_by = ""
+        for h in kept:
+            if h["end"] <= s:
+                preceded_by = h["name"]
+        segments.append({
+            "start": s + 1, "end": e, "length": e - s,
+            "protein": protein[s:e],
+            "is_core": idx == core_idx,
+            "downstream_of_protease": any(
+                h.get("category") == "protease" and h["end"] <= s for h in kept),
+            "preceded_by": preceded_by,
+        })
 
     parts = []
     for h in kept:
         parts.append((h["start"], h["name"]))
-    if core:
-        parts.append((core_start, "POI(%d aa)" % len(core)))
+    for seg in segments:
+        parts.append((seg["start"] - 1,
+                      "POI(%d aa)" % seg["length"] if seg["is_core"]
+                      else "%d aa" % seg["length"]))
     parts.sort()
     architecture = " - ".join(p[1] for p in parts)
 
@@ -231,7 +263,8 @@ def decompose(protein, modules, min_core=20):
         h["terminus"] = ("N" if h["end"] <= core_start else
                          ("C" if h["start"] >= core_end else "internal")) if core else "unknown"
     return {"modules": kept, "core": core, "core_start": core_start + 1,
-            "core_end": core_end, "architecture": architecture}
+            "core_end": core_end, "architecture": architecture,
+            "segments": segments}
 
 
 def core_of(protein, modules, min_core=20):

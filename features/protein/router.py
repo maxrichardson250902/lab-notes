@@ -17,7 +17,7 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from core.database import register_table, get_db, ensure_column
@@ -1160,6 +1160,32 @@ def cds_scan(body: CdsScanRequest):
                                  ignore_tags=bool(body.ignore_tags))
         if body.only_with_matches and not matches:
             continue
+        # Segments: every unclaimed stretch, with its own nucleotides and
+        # forward genomic span, so a POI that is not the longest piece
+        # (e.g. the stretch after a TEV site) can be mapped and added on
+        # its own. poi_* is the core (longest) segment, or the whole CDS
+        # when nothing was recognised.
+        full_nt = g.get("nt") or ""
+        seg_items = []
+        for seg in (arch.get("segments") or []):
+            gs, ge = _cds.genomic_span_for_aa(
+                g.get("start"), g.get("end"), g.get("strand", 1),
+                seg["start"], seg["end"], wraps=bool(g.get("wraps")))
+            seg_items.append({
+                "aa_start": seg["start"], "aa_end": seg["end"],
+                "length": seg["length"], "protein": seg.get("protein") or "",
+                "is_core": bool(seg.get("is_core")),
+                "downstream_of_protease": bool(seg.get("downstream_of_protease")),
+                "preceded_by": seg.get("preceded_by") or "",
+                "nt": _cds.nt_for_aa(full_nt, seg["start"], seg["end"]),
+                "genomic_start": gs, "genomic_end": ge,
+            })
+        core_seg = next((s for s in seg_items if s["is_core"]), None)
+        if core_seg:
+            poi_nt, poi_start, poi_end = (core_seg["nt"], core_seg["genomic_start"],
+                                          core_seg["genomic_end"])
+        else:
+            poi_nt, poi_start, poi_end = full_nt, g.get("start"), g.get("end")
         first = g["occurrences"][0] if g["occurrences"] else {}
         items.append({
             "key": g["key"],
@@ -1187,6 +1213,10 @@ def cds_scan(body: CdsScanRequest):
             "core_len": len(arch.get("core") or ""),
             "core_start": arch.get("core_start"),
             "core_end": arch.get("core_end"),
+            "segments": seg_items,
+            "poi_nt": poi_nt,
+            "poi_start": poi_start,
+            "poi_end": poi_end,
             "suggested_name": suggested,
             # What the annotation TEXT names, independent of sequence
             # matching — an annotation can say "MBP (MalE native)" long
@@ -1441,6 +1471,65 @@ def delete_module(module_id: int):
         conn.execute("DELETE FROM protein_modules WHERE id=?", (module_id,))
         conn.commit()
     return {"ok": True}
+
+
+class AsModuleBody(BaseModel):
+    name: Optional[str] = None
+    category: Optional[str] = None
+    min_identity: Optional[float] = 90.0
+    notes: Optional[str] = ""
+
+
+@router.post("/protein/proteins/{protein_id}/as-module")
+def protein_as_module(protein_id: int, body: AsModuleBody):
+    """Copy a saved protein's translated sequence into the fusion modules.
+
+    This is how a carrier like MBP gets into the library: create it from a
+    CDS scan (POI only), open it, and add it here — the next scan then
+    recognises it by sequence instead of only by annotation text. The
+    sequence is re-translated from the linked DNA when the cached stats
+    are missing, so it cannot be stale from a previous edit.
+    """
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        row = conn.execute("SELECT * FROM proteins WHERE id=?", (protein_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Protein not found")
+        row = dict(row)
+        if not row.get("protein_seq"):
+            row = _refresh_row_stats(conn, row)
+            conn.commit()
+        seq = "".join(c for c in (row.get("protein_seq") or "").upper() if c.isalpha())
+        if len(seq) < 3:
+            raise HTTPException(400, "No translated sequence for this protein — link a DNA component and recompute first")
+        bad = sorted(set(c for c in seq if c not in RESIDUE_MASS))
+        if bad:
+            raise HTTPException(400, "Not a protein sequence — unexpected: " + ", ".join(bad))
+        cat = (body.category or "").lower()
+        if not cat:
+            cat = "carrier" if len(seq) >= 25 else "tag"
+        if cat not in _mods.CATEGORIES:
+            raise HTTPException(400, "category must be one of " + ", ".join(_mods.CATEGORIES))
+        name = (body.name or row.get("name") or "").strip()[:80]
+        if not name:
+            raise HTTPException(400, "A name is required")
+        if conn.execute("SELECT 1 FROM protein_modules WHERE lower(name)=lower(?)",
+                        (name,)).fetchone():
+            raise HTTPException(409, "A fusion module named %s already exists" % name)
+        mode = "exact" if len(seq) < 25 else "identity"
+        now = datetime.utcnow().isoformat()
+        _modules_ready(conn)
+        cur = conn.execute(
+            "INSERT INTO protein_modules (name, category, sequence, match_mode, "
+            "min_identity, foldable, builtin, aliases, notes, created) "
+            "VALUES (?,?,?,?,?,?,0,'',?,?)",
+            (name, cat, seq, mode,
+             max(50.0, min(100.0, float(body.min_identity if body.min_identity is not None else 90.0))),
+             int(len(seq) >= 40),
+             (body.notes or ("Added from protein #%d" % protein_id))[:400], now))
+        conn.commit()
+        return dict(conn.execute("SELECT * FROM protein_modules WHERE id=?",
+                                 (cur.lastrowid,)).fetchone())
 
 
 class DecomposeBody(BaseModel):
@@ -1729,7 +1818,7 @@ def annotate_cds(body: AnnotateCdsBody):
     for f in existing:
         if f["type"] == (body.type or "CDS") and f["start"] == body.start and f["end"] == body.end:
             raise HTTPException(409, "A %s feature already covers %d-%d (%s)"
-                                     % (f["type"], f["start"], f["end"], f["name"] or "unnamed"))
+                                  % (f["type"], f["start"], f["end"], f["name"] or "unnamed"))
     with get_db() as conn:
         rev = _gbh.snapshot(conn, body.kind, body.dna_id, path, "cds-scan",
                             "Before annotating %s at %d-%d" % (body.name, body.start, body.end))

@@ -301,7 +301,7 @@ def classify(ref_protein, ref_nt, cand_protein, cand_nt, max_subs=25,
 
     if len(ref_protein) == len(cand_protein):
         diffs = [{"position": i + 1, "from": a, "to": b}
-                 for i, (a, b) in enumerate(zip(ref_protein, cand_protein)) if a != b]
+                  for i, (a, b) in enumerate(zip(ref_protein, cand_protein)) if a != b]
         if not diffs or len(diffs) > max_subs:
             return None, None, None
         identity = round(100.0 * (len(ref_protein) - len(diffs)) / len(ref_protein), 2)
@@ -618,3 +618,40 @@ def strip_tags(protein, tags=None):
     # GS/SG linkers that almost always flank one.
     out = out.strip("GS")
     return out
+
+
+# ── sub-regions of a CDS ─────────────────────────────────────────────────────
+# A CDS is a construct, not a protein: Strep-MBP-TEV-POI translates as one
+# chain, but only one stretch of it is usually wanted on its own. The UI
+# shows a single segment on the map and creates a library protein from that
+# segment, so a segment needs its own nucleotides and its own forward
+# genomic coordinates.
+
+def nt_for_aa(nt, aa_start, aa_end):
+    """Nucleotides for residues aa_start..aa_end (1-based inclusive) of a
+    coding sequence in frame. Returns "" when the range is unusable."""
+    nt = (nt or "").upper()
+    if not aa_start or not aa_end or aa_end < aa_start:
+        return ""
+    lo, hi = (aa_start - 1) * 3, aa_end * 3
+    if lo < 0 or hi > len(nt) or hi - lo < 3:
+        return ""
+    return nt[lo:hi]
+
+
+def genomic_span_for_aa(cds_start, cds_end, strand, aa_start, aa_end, wraps=False):
+    """Forward 1-based inclusive genomic span for residues aa_start..aa_end
+    of a CDS occupying cds_start..cds_end, or (None, None) when there is no
+    single linear span (origin-spanning ORF, missing coordinates). For a
+    minus-strand CDS residue 1 sits at the high-coordinate end."""
+    if wraps or not cds_start or not cds_end or not aa_start or not aa_end:
+        return None, None
+    if aa_end < aa_start:
+        return None, None
+    if int(strand or 1) == -1:
+        span = (cds_end - (aa_end - 1) * 3 - 2, cds_end - (aa_start - 1) * 3)
+    else:
+        span = (cds_start + (aa_start - 1) * 3, cds_start + (aa_end - 1) * 3 - 1)
+    if span[0] < cds_start or span[1] > cds_end or span[0] > span[1]:
+        return None, None
+    return span
