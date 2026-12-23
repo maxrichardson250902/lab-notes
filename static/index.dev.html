@@ -4,91 +4,150 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Lab Notes</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,300;0,400;0,600;1,300;1,400&family=JetBrains+Mono:wght@300;400;500&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+<div class="layout">
 
-<!-- ══════════════ SIDEBAR ══════════════ -->
-<aside id="sidebar">
-  <div class="sidebar-header">
-    <div class="logo">Lab Notes</div>
-    <button class="icon-btn" id="sidebar-collapse" title="Collapse sidebar">«</button>
+<!-- Sidebar peek zone: invisible 14px strip on the left edge. Hovering it
+     reveals the sidebar when in auto-hide mode. No-op when auto-hide is off. -->
+<div class="sidebar-peek-zone" id="sidebar-peek-zone"></div>
+
+<!-- Sidebar -->
+<aside class="sidebar" id="sidebar">
+  <div class="sidebar-logo">
+    <h1>Lab Notes</h1>
+    <p>notebook + protocols</p>
   </div>
-  <nav id="nav"></nav>
-  <div class="sidebar-footer">
-    <button class="icon-btn" id="settings-btn" title="Settings">⚙</button>
-    <span class="llm-status" id="llm-status" title="LLM status"></span>
-    <span class="app-version" id="app-version" title="App version"></span>
+  <div class="sidebar-scroll">
+    <div class="nav-section">Views</div>
+    <div class="nav-item" id="nav-workflow" onclick="setView('workflow')">
+      <span>&#128336;</span><span>Workflow</span>
+    </div>
+    <div class="nav-item active" id="nav-notebook" onclick="setView('notebook')">
+      <span>&#128221;</span><span>Notebook</span><span class="count" id="cnt-entries">0</span>
+    </div>
+    <div class="nav-item" id="nav-protocols" onclick="setView('protocols')">
+      <span>&#128196;</span><span>Protocols</span><span class="count" id="cnt-protocols">0</span>
+    </div>
+    <!-- Summaries: removed, the Notebook page and the Workflow notes replace it -->
+    <div class="nav-item" id="nav-pipeline" onclick="setView('pipeline')">
+      <span>&#128200;</span><span>Pipeline</span>
+    </div>
+    <div class="nav-item" id="nav-import_data" onclick="setView('import_data')">
+      <span>&#128736;</span><span>DNA manager</span><span class="count" id="cnt-project-flow">0</span>
+    </div>
+    <div class="nav-item" id="nav-scratch" onclick="setView('scratch')">
+      <span>&#9654;</span><span>Protocol runs</span>
+    </div>
+    <div class="nav-item" id="nav-reminders" onclick="setView('reminders')">
+      <span>&#128276;</span><span>Reminders</span><span class="count" id="cnt-reminders">0</span>
+    </div>
+    <div class="nav-item" id="nav-hours" onclick="setView('hours')">
+      <span>&#9200;</span><span>Work log</span>
+    </div>
+    <div class="nav-divider"></div>
+    <div class="nav-section">Tools</div>
+    <div class="nav-item" id="nav-gel_annotation" onclick="setView('gel_annotation')">
+      <span>&#128247;</span><span>Gel Annotation</span>
+    </div>
+    <!-- Timeline: now a tab of the Notebook page -->
+    <div class="nav-item" id="nav-cloning" onclick="setView('cloning')">
+      <span>&#129516;</span><span>Cloning</span>
+    </div>
+    <div class="nav-item" id="nav-codon" onclick="setView('codon')">
+      <span>&#128300;</span><span>Codon Tools</span>
+    </div>
+    <div class="nav-item" id="nav-protein" onclick="setView('protein')">
+      <span>&#129514;</span><span>Protein</span>
+    </div>
+    <div class="nav-item" id="nav-boltz" onclick="setView('boltz')">
+      <span>&#129516;</span><span>Boltz</span>
+    </div>
+    <div class="nav-item" id="nav-sanger" onclick="setView('sanger')">
+      <span>&#129514;</span><span>Sanger</span>
+    </div>
+    <div class="nav-item" id="nav-papers" onclick="setView('papers')">
+      <span>&#128218;</span><span>Papers</span>
+    </div>
+    <div class="nav-item" id="nav-circuits" onclick="setView('circuits')">
+      <span>&#128268;</span><span>Circuits</span>
+    </div>
+    <div class="nav-item" id="nav-datalab" onclick="setView('datalab')">
+      <span>&#128200;</span><span>Data Lab</span>
+    </div>
+    <div class="nav-item" id="nav-dilution" onclick="setView('dilution')">
+      <span>&#9874;</span><span>Dilution Calc</span>
+    </div>
+    <div class="nav-item" id="nav-tm_calc" onclick="setView('tm_calc')">
+      <span>&#127777;</span><span>Tm Calculator</span>
+    </div>
+    <div class="nav-item" id="nav-import" onclick="setView('import')">
+      <span>&#128229;</span><span>Import</span>
+    </div>
+    <div class="nav-item" id="nav-backup" onclick="setView('backup')">
+      <span>&#128190;</span><span>Backup</span>
+    </div>
+    <div class="nav-item" id="nav-settings" onclick="setView('settings')">
+      <span>&#9881;</span><span>Settings</span>
+    </div>
+    <div class="nav-item" id="nav-llm_status" onclick="setView('llm_status')">
+      <span>&#129302;</span><span>LLM Status</span>
+    </div>
+    <div class="nav-item" id="nav-llm_chat" onclick="setView('llm_chat')">
+      <span>&#128172;</span><span>LLM Chat</span>
+    </div>
+    <div class="nav-divider"></div>
+    <!-- Dynamic nav items from features go here -->
+    <div id="dynamic-nav"></div>
+    <div class="nav-divider"></div>
+    <div class="nav-section">Projects</div>
+    <div id="group-nav"></div>
   </div>
 </aside>
-<button id="sidebar-peek" title="Show sidebar"></button>
 
-<!-- ══════════════ MAIN ══════════════ -->
-<main id="main">
-  <div id="content"></div>
-</main>
-
-<!-- ══════════════ MODALS ══════════════ -->
-<div class="modal-overlay" id="modal-overlay" style="display:none">
-  <div class="modal" id="modal">
-    <div class="modal-header">
-      <h3 id="modal-title"></h3>
-      <button class="icon-btn" id="modal-close">✕</button>
+<!-- Main -->
+<div class="main">
+  <header>
+    <button class="toggle-sb" onclick="toggleSidebar()">&#9776;</button>
+    <div class="page-title" id="page-title">Notebook</div>
+    <div class="header-right">
+      <!-- Enrich button removed: it only fed the retired Scratch Pad inbox and Summaries (the code stays in features/enrichment) -->
+      <button class="btn primary" id="add-btn" onclick="showAddForm()">+ New entry</button>
     </div>
-    <div class="modal-body" id="modal-body"></div>
-    <div class="modal-footer" id="modal-footer"></div>
+  </header>
+  <div class="content" id="content">
+    <div class="empty"><big>&#128221;</big>Loading...</div>
   </div>
 </div>
-
-<!-- Toast -->
+</div>
 <div id="toast"></div>
 
 <!-- SCRIPTS_START -->
 <script src="/static/core.js"></script>
-<script src="/static/features/notebook.js"></script>
-<script src="/static/features/wf_editor.js"></script>
-<script src="/static/features/workflow.js"></script>
-<script src="/static/features/wf_plan.js"></script>
-<script src="/static/features/protocols.js"></script>
-<script src="/static/features/summaries.js"></script>
-<script src="/static/features/pipeline.js"></script>
-<script src="/static/features/addform.js"></script>
-<script src="/static/features/scratch.js"></script>
-<script src="/static/features/reminders.js"></script>
-<script src="/static/features/hours.js"></script>
 <script src="/static/features/gel_annotation.js"></script>
-<script src="/static/features/gel_plan.js"></script>
-<script src="/static/features/timeline.js"></script>
-<script src="/static/features/plan_converter.js"></script>
-<script src="/static/features/circuits.js"></script>
+<script src="/static/features/sanger.js"></script>
+<script src="/static/features/pipeline.js"></script>
+<script src="/static/features/backup.js"></script>
 <script src="/static/features/cloning.js"></script>
-<script src="/static/features/codon.js"></script>
 <script src="/static/features/ribbon.js"></script>
 <script src="/static/features/ribbon-ui.js"></script>
 <script src="/static/features/protein.js"></script>
-<script src="/static/features/fold_launcher.js"></script>
 <script src="/static/features/boltz.js"></script>
-<script src="/static/features/sanger.js"></script>
-<script src="/static/features/papers.js"></script>
-<script src="/static/features/dilution.js"></script>
-<script src="/static/features/import_data.js"></script>
-<script src="/static/features/datalab_core.js"></script>
-<script src="/static/features/datalab.js"></script>
-<script src="/static/features/datalab_plate_core.js"></script>
-<script src="/static/features/datalab_plate.js"></script>
-<script src="/static/features/datalab_stats.js"></script>
-<script src="/static/features/datalab_fit.js"></script>
-<script src="/static/features/datalab_report_core.js"></script>
-<script src="/static/features/datalab_report.js"></script>
-<script src="/static/features/datalab_figure_core.js"></script>
-<script src="/static/features/datalab_figure.js"></script>
-<script src="/static/features/datalab_template_core.js"></script>
-<script src="/static/features/datalab_template.js"></script>
-<script src="/static/features/datalab_export_core.js"></script>
-<script src="/static/features/datalab_export.js"></script>
-<script src="/static/features/sanger_link.js"></script>
-<script src="/static/features/backup.js"></script>
 <script src="/static/features/tm_calc.js"></script>
+<script src="/static/features/notebook.js"></script>
+<script src="/static/features/import_data.js"></script>
+<script src="/static/features/protocols.js"></script>
+<script src="/static/features/summaries.js"></script>
+<script src="/static/features/addform.js"></script>
+<script src="/static/features/workflow.js"></script>
+<script src="/static/features/scratch.js"></script>
+<script src="/static/features/reminders.js"></script>
+<script src="/static/features/timeline.js"></script>
+<script src="/static/features/dilution.js"></script>
 <script src="/static/features/import.js"></script>
 <script src="/static/features/enrichment.js"></script>
 <script src="/static/features/llm_status.js"></script>
@@ -97,8 +156,9 @@
 <script src="/static/features/settings.js"></script>
 <script src="/static/features/projects.js"></script>
 <script src="/static/proto-timer.js"></script>
+
+<!-- Boot -->
 <script>boot();</script>
 <!-- SCRIPTS_END -->
-
 </body>
 </html>
