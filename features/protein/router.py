@@ -591,7 +591,7 @@ def update_protein(protein_id: int, body: UpdateProtein):
         conn.execute("UPDATE proteins SET " + ", ".join(k + "=?" for k in fields) + " WHERE id=?",
                      tuple(fields.values()) + (protein_id,))
         conn.commit()
-        row = dict(conn.execute("SELECT * FROM proteins WHERE id=?", (cur.lastrowid,)).fetchone())
+        row = dict(conn.execute("SELECT * FROM proteins WHERE id=?", (protein_id,)).fetchone())
     return row
 
 
@@ -878,7 +878,7 @@ def pdb_suggest(protein_id: int, identity: float = 0.3, rows: int = 10):
                     if ctx.get("alignment_length") and len(seq):
                         cover = round(100.0 * float(ctx["alignment_length"]) / len(seq), 1)
                     if ctx.get("evalue") is not None:
-                        evalue = ctx.get("evalue")
+                        evalue = ctx["evalue"]
         items.append({"pdb_id": pdb_id, "entity": ident,
                       "score": round(float(hit.get("score") or 0), 3),
                       "identity_percent": pct, "coverage_percent": cover,
@@ -939,7 +939,7 @@ def pdb_fetch(protein_id: int, body: PdbFetch):
         cur = conn.execute(
             "INSERT INTO protein_structures (protein_id, name, file_kind, filename, stored_name, source, notes, size, created) "
             "VALUES (?,?,?,?,?,?,?,?,?)",
-            (protein_id, (name or os.path.splitext(fname)[0]).strip(), "cif", "%s.cif" % pdb_id,
+            (protein_id, (body.name or "PDB %s" % pdb_id).strip(), "cif", "%s.cif" % pdb_id,
              stored, "RCSB %s" % pdb_id,
              "Experimental structure from RCSB. B-factors are crystallographic, not pLDDT.",
              len(content), now))
@@ -1181,10 +1181,10 @@ def cds_scan(body: CdsScanRequest):
                 "downstream_of_protease": bool(seg.get("downstream_of_protease")),
                 "preceded_by": seg.get("preceded_by") or "",
                 "scar": seg.get("scar") or "",
-                "scar_len": int(seg.get("scar_len") or 0),
+                "scar_len": int(seg.get("scar_len", 0)),
                 "raw_end": seg.get("raw_end") or seg["end"],
                 "next_module": seg.get("next_module") or "",
-                "next_module_len": int(seg.get("next_module_len") or 0),
+                "next_module_len": int(seg.get("next_module_len", 0)),
                 "nt": _cds.nt_for_aa(full_nt, seg["start"], seg["end"]),
                 "genomic_start": gs, "genomic_end": ge,
             })
@@ -1306,6 +1306,8 @@ def create_from_cds(body: CreateFromCds):
             (body.name.strip(), body.description or "", body.kind.lower(), body.dna_id,
              body.start, body.end, strand, body.project or "", "", now, now))
         conn.commit()
+        row = dict(conn.execute("SELECT * FROM proteins WHERE id=?", (cur.lastrowid,)).fetchone())
+    return row
 
 
 # ── Card thumbnails ──────────────────────────────────────────────────────────
@@ -1457,10 +1459,10 @@ def add_module(body: ModuleBody):
         _modules_ready(conn)
         cur = conn.execute(
             "INSERT INTO protein_modules (name, category, sequence, match_mode, "
-            "min_identity, foldable, builtin, notes) VALUES (?,?,?,?,?,?,0,?)",
+            "min_identity, foldable, builtin, notes, created) VALUES (?,?,?,?,?,?,0,?,?)",
             (body.name.strip()[:80], cat, seq, mode,
              max(50.0, min(100.0, float(body.min_identity or 90.0))),
-             int(foldable), (body.notes or "")[:400]))
+             int(foldable), (body.notes or "")[:400], now))
         conn.commit()
         row = dict(conn.execute("SELECT * FROM protein_modules WHERE id=?", (cur.lastrowid,)).fetchone())
     return row
@@ -1737,11 +1739,6 @@ class GbEditBody(BaseModel):
 
 @router.post("/protein/gb/{kind}/{dna_id}/annotate")
 def gb_annotate(kind: str, dna_id: int, body: GbEditBody):
-    """Write an accepted 'use' note back onto the DNA record.
-
-    Only touches the free-text note column. It never rewrites a sequence
-    or a .gb file.
-    """
     path = _gb_path_for(kind, dna_id)
     if not os.path.isfile(path):
         raise HTTPException(404, "No .gb file for that record")
@@ -1769,27 +1766,15 @@ def gb_annotate(kind: str, dna_id: int, body: GbEditBody):
 
 @router.get("/protein/gb/history/{revision_id}")
 def gb_revision(revision_id: int):
-    path = _gb_path_for(kind, dna_id)
-    if not os.path.isfile(path):
-        raise HTTPException(404, "No .gb file for that record")
-    existing = _gbh.read_features(path)
-    for f in existing:
-        if f["type"] == (body.type or "CDS") and f["start"] == body.start and f["end"] == body.end:
-            raise HTTPException(409, "A %s feature already covers %d-%d (%s)"
-                                % (f["type"], f["start"], f["end"], f["name"] or "unnamed"))
     with get_db() as conn:
-        rev = _gbh.snapshot(conn, kind, dna_id, path, "cds-scan",
-                            "Before annotating %s at %d-%d" % (body.name, body.start, body.end))
-        try:
-            n = _gbh.apply_edits(path, {}, [{
-                "name": body.name, "start": body.start, "end": body.end,
-                "strand": body.strand, "type": body.type or "CDS",
-                "colour": body.colour or "#5b7a5e", "note": body.note or "",
-            }], [])
-        except ValueError as e:
-            raise HTTPException(400, str(e))
-        conn.commit()
-    return {"ok": True, "revision": rev, "features": n}
+        row = conn.execute("SELECT * FROM gb_revisions WHERE id=?", (revision_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Revision not found")
+    row = dict(row)
+    return PlainTextResponse(row["content"], media_type="chemical/seq-na-genbank",
+                             headers={"Content-Disposition":
+                                      'attachment; filename="%s_%s_rev%d.gb"'
+                                      % (row["kind"], row["dna_id"], revision_id)})
 
 
 @router.post("/protein/gb/history/{revision_id}/revert")
@@ -1798,7 +1783,7 @@ def gb_revert(revision_id: int):
         try:
             row = _gbh.revert(conn, revision_id)
         except ValueError as e:
-            raise HTTPException(404, str(e))
+            raise HTTPException(404, "Revision not found")
         conn.commit()
     return {"ok": True, "kind": row["kind"], "dna_id": row["dna_id"],
             "restored_from": revision_id,
