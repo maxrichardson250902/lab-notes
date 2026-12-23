@@ -3,7 +3,7 @@
 // Three views, switched by state rather than by routing:
 //   library  — full-width card grid, each card a "top trumps" tile with a
 //              structure thumbnail once one exists
-//   detail   — one protein, full screen: big Ribbon viewer, a wide table of
+//   detail   — one protein, full screen: the 3D viewer panel, a wide table of
 //              values, and a BOTTOM DOCK of tool panels (Analyze, Boltz,
 //              Structures, Informatics). This mirrors the Cloning page's
 //              dock mode: one panel at a time, full width, pinned to the
@@ -11,10 +11,12 @@
 //   cds      — scan DNA records for coding sequences and match them across
 //              the library at the amino acid level.
 //
-// Thumbnails: the browser renders the structure with RibbonUI anyway, so when
-// it does it posts a PNG snapshot back to the server. That avoids needing a
-// headless GL renderer in the container and costs one small write per
-// structure instead of one per card.
+// The viewer is ribbon.js + ribbon-ui.js (plain scripts, no dependencies),
+// loaded from /static/features/ the first time a structure is opened.
+//
+// Thumbnails: the browser renders the structure (Ribbon.snapshot) and posts a
+// PNG back to the server. That avoids needing a headless GL renderer in the
+// container and costs one small write per structure instead of one per card.
 //
 // Event handling is delegation-based throughout: controls carry data-act and
 // a single listener dispatches, so no handler attributes are built out of JS
@@ -29,9 +31,11 @@ var _pr = {
 };
 
 var _pv = {
-  lib: null, loading: null, viewers: {}, mode: {}, style: {},
-  structureFor: {}, meta: {}, text: {}, shot: {},
-  ui: null, uiId: null
+  loading: null,       // promise while ribbon.js / ribbon-ui.js are loading
+  cur: null,           // the ONE live viewer: { id, host, ui, sid }
+  structureFor: {},    // protein id -> chosen structure id
+  text: {},            // structure id -> file text, so switching back is instant
+  shot: {}             // protein id -> a card picture was already attempted
 };
 
 var _prMode = 'library';
@@ -47,7 +51,6 @@ var _PR_DOCK_TABS = [
 ];
 
 // Residue selection in the sequence box, mirrored into the 3D viewer.
-var _pvSel = {};
 
 var _prCds = { running: false, result: null, error: null, seqFor: null,
                doneOpen: false, doneExpand: {},   // the "already in your library" section
@@ -71,31 +74,32 @@ try {
   if (_sc) _prCols = Math.max(1, Math.min(10, parseInt(_sc, 10) || 6));
 } catch (e) {}
 
-var _PLDDT_BANDS = [
-  { min: 90, colour: '#0053d6', label: 'Very high (>90)' },
-  { min: 70, colour: '#65cbf3', label: 'Confident (70-90)' },
-  { min: 50, colour: '#ffdb13', label: 'Low (50-70)' },
-  { min: 0,  colour: '#ff7d45', label: 'Very low (<50)' }
-];
+/* ── the structure viewer: ribbon.js + ribbon-ui.js ───────────────────────
+   Plain scripts, no dependencies. build.py inlines them ahead of this file
+   (FEATURE_ORDER: "ribbon", "ribbon-ui"), so window.Ribbon and window.RibbonUI
+   exist at boot and nothing is fetched. If they are somehow missing (an entry
+   dropped from FEATURE_ORDER), they are loaded from /static/features/ instead
+   of leaving the page without a 3D view. */
+var _PV_SCRIPTS = ['/static/features/ribbon.js?v=4', '/static/features/ribbon-ui.js?v=4'];
 
-/* ── Ribbon viewer (bundled: static/features/ribbon.js, ribbon-ui.js) ── */
-// What the file's B column means, when the page knows. RCSB entries carry
-// crystallographic B-factors; Boltz output carries pLDDT. Anything else
-// is left for RibbonUI to inspect (its guessKind reads the headers and
-// checks whether the B-factors are flat).
-function _pvKind(struct) {
-  var src = struct.source || '';
-  if (/rcsb/i.test(src)) return 'bfactor';
-  if (/boltz/i.test(src)) return 'plddt';
-  return null;
+function _pvLoadScript(src) {
+  return new Promise(function(resolve, reject) {
+    var el = document.createElement('script');
+    el.src = src;
+    el.onload = resolve;
+    el.onerror = function() { reject(new Error('could not load ' + src)); };
+    document.head.appendChild(el);
+  });
 }
 
-// One viewer at a time. Re-rendering the page destroys the panel's DOM,
-// but not its WebGL context or listeners, so dispose before replacing it.
-function _prDisposeViewer() {
-  if (_pv.ui) { try { _pv.ui.dispose(); } catch (e) {} }
-  _pv.ui = null;
-  _pv.uiId = null;
+function _pvEnsureLib() {
+  if (window.Ribbon && window.RibbonUI) return Promise.resolve();
+  if (_pv.loading) return _pv.loading;
+  _pv.loading = _pvLoadScript(_PV_SCRIPTS[0]).then(function() { return _pvLoadScript(_PV_SCRIPTS[1]); })
+    .then(function() {
+      if (!(window.Ribbon && window.RibbonUI)) throw new Error('the viewer scripts did not register');
+    }).catch(function(err) { _pv.loading = null; throw err; });
+  return _pv.loading;
 }
 
 /* ── data ─────────────────────────────────────────────────────────────── */
@@ -149,7 +153,6 @@ function _prApplyFilters() {
 
 /* ── top-level render ─────────────────────────────────────────────────── */
 async function renderProtein(el) {
-  _prDisposeViewer();
   if (!_pr.loaded) await _prLoadAll();
 
   if (_pr.openId) { await _prRenderDetail(el); return; }
@@ -315,13 +318,12 @@ async function _prRenderDetail(el) {
 
   if (p.description) h += '<div class="pr-ddesc">' + esc(p.description) + '</div>';
 
-  // ── viewer: the RibbonUI panel owns colour, show, reset, spin,
-  // save-picture, fullscreen, ligands, the value chart and the
-  // sequence list. All this page keeps is the structure picker and
-  // the server-side card image.
-  h += '<div class="pr-viewer-bar">';
+  // ── viewer. The panel (ribbon-ui.js) brings its own toolbar, colour
+  // modes, legend, selection and sequence list; this bar only holds what the
+  // panel does not: which structure to show, the card picture, copying.
   if (structs.length) {
     var chosen = _pv.structureFor[p.id] || structs[0].id;
+    h += '<div class="pr-viewer-bar">';
     h += '<select class="pr-select pr-vsel" data-act="pick-structure" data-id="' + p.id + '">';
     structs.forEach(function(s) {
       h += '<option value="' + s.id + '"' + (Number(chosen) === Number(s.id) ? ' selected' : '') + '>' +
@@ -329,16 +331,24 @@ async function _prRenderDetail(el) {
     });
     h += '</select>';
     h += '<button class="pr-btn" data-act="vshot" data-id="' + p.id + '" title="Use the current view as this protein\u2019s card picture">Set card image</button>';
+    h += '<button class="pr-btn" data-act="copy-seq" data-id="' + p.id + '" title="Copy this protein\u2019s sequence">Copy sequence</button>';
+    h += '</div>';
+    h += '<div class="pr-viewer pr-viewer-big" id="pr-viewer-' + p.id + '"><div class="pr-viewer-msg">Loading viewer\u2026</div></div>';
   } else {
-    h += '<span class="muted pr-hint">No structure yet \u2014 upload one or pull a PDB entry from the Structures tab, or run Boltz.</span>';
+    h += '<div class="pr-viewer-bar"><span class="muted pr-hint">No structure yet \u2014 upload one or pull a PDB entry from the Structures tab, or run Boltz.</span></div>';
   }
-  h += '</div>';
-  h += '<div class="pr-viewer pr-viewer-big" id="pr-viewer-' + p.id + '"><div class="pr-viewer-msg">' +
-       (structs.length ? 'Loading viewer\u2026' : 'Nothing to show yet.') + '</div></div>';
 
   if (!structs.length) h += _prNoStructurePrompt(p);
 
   h += '<div class="pr-vtable">' + _prValuesRow(p) + '</div>';
+
+  // ── sequence. With a structure the viewer's own list shows it (and links
+  // to the 3D view). Without one there is no panel, so show it plainly.
+  if (!structs.length && p.protein_seq) {
+    h += '<div class="pr-sect"><div class="pr-sect-h">Sequence<span class="pr-spacer"></span>' +
+         '<button class="pr-btn" data-act="copy-seq" data-id="' + p.id + '">Copy</button></div>' +
+         '<div class="pr-seqplain">' + esc(p.protein_seq.replace(/(.{10})/g, '$1 ').trim()) + '</div></div>';
+  }
 
   // ── analysis, inline
   h += '<div class="pr-sect pr-two"><div><div class="pr-sect-h">Composition</div>' + _prCompositionHTML(p) + '</div>';
@@ -829,64 +839,150 @@ function _prPdbHitsHTML(p) {
   return h;
 }
 
+/* ── clipboard ────────────────────────────────────────────────────────── */
+// navigator.clipboard only exists on https and localhost, so on a lab server
+// reached over plain http the old copy buttons silently did nothing. Fall
+// back to a hidden textarea and execCommand, which works there.
+function _prCopy(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  return new Promise(function(resolve, reject) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    ta.remove();
+    if (ok) resolve(); else reject(new Error('the browser blocked copying'));
+  });
+}
+
 /* ── viewer ───────────────────────────────────────────────────────────── */
+// Browsers allow only about 16 live WebGL views, so the viewer is disposed
+// before every re-mount, when its host is replaced or detached, and on
+// unload. There is only ever one.
+function _pvDispose() {
+  var c = _pv.cur;
+  _pv.cur = null;
+  if (c && c.ui) { try { c.ui.dispose(); } catch (e) { /* already gone */ } }
+}
+
+// Another view rendering over the page removes the host without telling us,
+// and the panel would keep its graphics memory. Watch for that.
+var _pvWatching = false;
+function _pvWatchHost() {
+  if (_pvWatching || typeof MutationObserver === 'undefined') return;
+  _pvWatching = true;
+  new MutationObserver(function() {
+    if (_pv.cur && !document.body.contains(_pv.cur.host)) _pvDispose();
+  }).observe(document.body, { childList: true, subtree: true });
+  window.addEventListener('pagehide', _pvDispose);
+}
+
+// 'plddt' for predictions, 'bfactor' for crystal structures. Said outright
+// whenever the page knows where the file came from; left out otherwise, so
+// the viewer inspects the file and decides.
+function _pvKind(struct) {
+  var src = struct.source || '';
+  if (/rcsb/i.test(src)) return 'bfactor';
+  if (/boltz|alphafold|colabfold/i.test(src + ' ' + (struct.name || ''))) return 'plddt';
+  return undefined;
+}
+
 async function _prMountViewer(id) {
+  // Callers read the id from an attribute, so it can arrive as a string, and
+  // the lookups below compare strictly. (The structure picker passed a string,
+  // so choosing another structure showed "Nothing to show" even before this
+  // viewer replaced the old one.)
+  id = Number(id);
   var p = _prById(id);
   if (!p) return;
   var host = document.getElementById('pr-viewer-' + id);
   if (!host) return;
   var structs = _prStructuresFor(id);
-  if (!structs.length) {
-    _prDisposeViewer();
-    host.innerHTML = '<div class="pr-viewer-msg">Nothing to show.</div>';
-    return;
-  }
+  if (!structs.length) { host.innerHTML = '<div class="pr-viewer-msg">Nothing to show.</div>'; return; }
 
   var sid = _pv.structureFor[id] || structs[0].id;
   _pv.structureFor[id] = sid;
   var struct = structs.filter(function(s) { return Number(s.id) === Number(sid); })[0] || structs[0];
   if (struct.file_kind === 'fasta') {
-    _prDisposeViewer();
     host.innerHTML = '<div class="pr-viewer-msg">That file is a sequence, not a structure.</div>';
     return;
   }
-  if (typeof RibbonUI === 'undefined') {
-    host.innerHTML = '<div class="pr-viewer-msg">The 3D viewer did not load.</div>';
+  try { await _pvEnsureLib(); }
+  catch (e) {
+    host.innerHTML = '<div class="pr-viewer-msg">Could not load the structure viewer (' + esc(e.message || '') +
+                     '). Check that /static/features/ribbon.js and ribbon-ui.js are being served.</div>';
     return;
   }
-  var opts = {
-    url: '/api/protein/structures/' + struct.id + '/download',
-    format: struct.file_kind === 'cif' ? 'cif' : 'pdb',
-    name: struct.name || struct.filename,
-    background: '#f7f4ee'
-  };
-  var kind = _pvKind(struct);
-  if (kind) opts.kind = kind;
-
-  if (!(_pv.ui && Number(_pv.uiId) === Number(id))) {
-    _prDisposeViewer();
-    host.innerHTML = '';
-    _pv.ui = RibbonUI.mount(host, { background: '#f7f4ee' });
-    _pv.uiId = id;
+  var text = _pv.text[sid];
+  if (text === undefined) {
+    try {
+      var resp = await fetch('/api/protein/structures/' + sid + '/download');
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      text = await resp.text();
+      _pv.text[sid] = text;
+    } catch (e) {
+      host.innerHTML = '<div class="pr-viewer-msg">Could not fetch the structure: ' + esc(e.message || '') + '</div>';
+      return;
+    }
   }
-  var ok = await _pv.ui.load(opts);
-  // First render of a structure with no card picture yet: capture one.
-  if (ok && !p.has_thumbnail && !_pv.shot[id]) {
+  // The page may have re-rendered while the file was downloading.
+  if (document.getElementById('pr-viewer-' + id) !== host || !document.body.contains(host)) return;
+
+  var fmt = (struct.file_kind === 'cif') ? 'cif' : 'pdb';
+  var kind = _pvKind(struct);
+  var opt = { text: text, format: fmt, name: struct.name || struct.filename || p.name };
+  if (kind) opt.kind = kind;
+
+  _pvWatchHost();
+  var cur = _pv.cur, ok;
+  if (cur && cur.host === host && document.body.contains(host)) {
+    // Same panel, another structure: load into it rather than mounting again.
+    ok = await cur.ui.load(opt);
+    cur.sid = sid;
+  } else {
+    _pvDispose();
+    host.innerHTML = '';
+    var ui = RibbonUI.mount(host, opt);
+    _pv.cur = { id: id, host: host, ui: ui, sid: sid };
+    ok = true;
+  }
+  if (ok === false) {
+    host.innerHTML = '<div class="pr-viewer-msg">The viewer could not read this ' + esc(fmt) + ' file.</div>';
+    return;
+  }
+  // First time this structure is shown and there is no card picture yet.
+  if (!p.has_thumbnail && !_pv.shot[id]) {
     _pv.shot[id] = true;
-    setTimeout(function() { _prCaptureThumb(id, true); }, 700);
+    setTimeout(function() { _prAutoThumb(id, text, fmt, kind); }, 400);
   }
 }
 
-// Snapshot the live panel and store it server-side as this protein's card
-// picture. RibbonUI's png() draws the current view straight to a data URL.
-async function _prCaptureThumb(id, quiet) {
-  var host = document.getElementById('pr-viewer-' + id);
-  if (!_pv.ui || Number(_pv.uiId) !== Number(id) || !host || !host.querySelector('.rb')) {
-    if (!quiet) toast('Open the viewer first', true);
-    return;
-  }
+// Card pictures are stills, never live viewers. Made once and stored.
+async function _prAutoThumb(id, text, fmt, kind) {
+  id = Number(id);
+  var p = _prById(id);
+  if (!p || p.has_thumbnail || !window.Ribbon) return;
   var uri;
-  try { uri = _pv.ui.png(); } catch (e) { uri = null; }
+  try { uri = Ribbon.snapshot(text, fmt, { width: 480, height: 360, color: kind === 'plddt' ? 'plddt' : 'chain' }); }
+  catch (e) { uri = null; }
+  if (!uri) return;
+  try {
+    await api('POST', '/api/protein/proteins/' + id + '/thumbnail', { png: uri });
+    p.has_thumbnail = true;
+  } catch (e) { /* the card just keeps its placeholder */ }
+}
+
+// "Set card image": whatever the live view shows right now.
+async function _prCaptureThumb(id, quiet) {
+  id = Number(id);
+  var cur = _pv.cur;
+  if (!cur || cur.id !== id) { if (!quiet) toast('Open the viewer first', true); return; }
+  var uri;
+  try { uri = cur.ui.png(480, 360); } catch (e) { uri = null; }
   if (!uri) { if (!quiet) toast('Could not capture the view', true); return; }
   try {
     await api('POST', '/api/protein/proteins/' + id + '/thumbnail', { png: uri });
@@ -2362,8 +2458,6 @@ async function _prUploadStructure(id) {
     // Multipart, so raw fetch rather than api().
     var resp = await fetch('/api/protein/proteins/' + id + '/structures', { method: 'POST', body: fd });
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
-    var saved = await resp.json();
-    if (saved && saved.id) _pv.structureFor[id] = saved.id;
     toast('Structure uploaded');
     _pr.structures = (await api('GET', '/api/protein/structures')).items || [];
     _prRenderDock();
@@ -2385,8 +2479,7 @@ async function _prPdbFetch(id, pdbId) {
   if (!pdbId) pdbId = ((document.getElementById('pr-pdb-id') || {}).value || '').trim();
   if (!pdbId) { toast('Enter a PDB id', true); return; }
   try {
-    var saved = await api('POST', '/api/protein/proteins/' + id + '/pdb-fetch', { pdb_id: pdbId });
-    if (saved && saved.id) _pv.structureFor[id] = saved.id;
+    await api('POST', '/api/protein/proteins/' + id + '/pdb-fetch', { pdb_id: pdbId });
     toast('Pulled ' + pdbId.toUpperCase() + ' from RCSB');
     _pr.structures = (await api('GET', '/api/protein/structures')).items || [];
     _prRenderDock();
@@ -2597,7 +2690,7 @@ function _prRootClick(ev) {
   }
   else if (act === 'cds-copy') {
     var cit = _prCdsFind(btn.getAttribute('data-key'));
-    if (cit && navigator.clipboard) navigator.clipboard.writeText(cit.protein).then(function() { toast('Sequence copied'); });
+    if (cit) _prCopy(cit.protein).then(function() { toast('Sequence copied'); }, function(e) { toast('Could not copy: ' + e.message, true); });
   }
   else if (act === 'job-results') _prJobResults(id);
   else if (act === 'job-attach') _prJobAttachUI(id);
@@ -2638,7 +2731,7 @@ function _prPanelAction(btn, act) {
   else if (act === 'vshot') _prCaptureThumb(id, false);
   else if (act === 'copy-seq') {
     var p = _prById(id);
-    if (p && p.protein_seq && navigator.clipboard) navigator.clipboard.writeText(p.protein_seq).then(function() { toast('Sequence copied'); });
+    if (p && p.protein_seq) _prCopy(p.protein_seq).then(function() { toast('Sequence copied'); }, function(e) { toast('Could not copy: ' + e.message, true); });
   }
   else if (act === 'view-structure') {
     _pv.structureFor[id] = btn.getAttribute('data-sid');
@@ -2646,6 +2739,7 @@ function _prPanelAction(btn, act) {
   }
   else if (act === 'del-structure') {
     var sid = btn.getAttribute('data-sid');
+    delete _pv.text[sid];
     api('DELETE', '/api/protein/structures/' + sid).then(async function() {
       toast('Structure deleted');
       _pr.structures = (await api('GET', '/api/protein/structures')).items || [];
@@ -2708,12 +2802,12 @@ function _prStyles() {
   '.pr-ddesc{color:#6b6054;font-size:.85rem;margin:0 0 .6rem;line-height:1.4}' +
   '.pr-viewer-bar{display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;margin-bottom:.5rem}' +
   '.pr-vsel{max-width:18rem}' +
-  '.pr-vgroup{display:inline-flex;border:1px solid #d5cec0;border-radius:4px;overflow:hidden}' +
   '.pr-tog{background:#faf8f4;border:none;border-right:1px solid #e7e0d4;padding:.26rem .55rem;font-size:.73rem;color:#6b6054;cursor:pointer;font-family:inherit}' +
   '.pr-tog:last-child{border-right:none}.pr-tog.on{background:#5b7a5e;color:#fff}' +
   '.pr-viewer{position:relative;width:100%;border:1px solid #d5cec0;border-radius:6px;background:#f7f4ee;overflow:hidden}' +
   // Sized off the viewport so the viewer fills the screen, minus the dock.
-  '.pr-viewer-big{height:calc(100vh - var(--pr-dock-h,46px) - 330px);min-height:620px}' +
+  '.pr-viewer-big{height:min(900px,calc(100vh - var(--pr-dock-h,46px) - 120px));min-height:640px}' +
+  '.pr-seqplain{font-family:"SF Mono",Monaco,Consolas,monospace;font-size:.82rem;line-height:1.7;background:#fff;border:1px solid #d5cec0;border-radius:6px;padding:.6rem;max-height:220px;overflow:auto;word-break:break-all;user-select:text}' +
   '.pr-viewer-msg{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);color:#8a7f72;font-size:.84rem;text-align:center;padding:1rem;max-width:80%}' +
   '.pr-vtable{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:1px;background:#e7e0d4;border:1px solid #e7e0d4;border-radius:6px;overflow:hidden}' +
   '.pr-vcell{background:#fff;padding:.5rem .55rem}' +
@@ -2905,7 +2999,7 @@ function _prStyles() {
   // narrow screens override the chosen column count
   '@media(max-width:1200px){.pr-grid{grid-template-columns:repeat(min(var(--pr-cols,4),4),minmax(0,1fr))}}' +
   '@media(max-width:900px){.pr-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.prw.prw-dock{right:0!important}}' +
-  '@media(max-width:600px){.pr-grid{grid-template-columns:1fr}.pr-viewer-big{height:50vh}}' +
+  '@media(max-width:600px){.pr-grid{grid-template-columns:1fr}}' +
   '</style>';
 }
 

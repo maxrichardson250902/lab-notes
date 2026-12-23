@@ -2886,7 +2886,7 @@ function _dnaEscRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 function _dnaLinkifyElement(el) {
   if (!_dna.linkRegex) return;
   if (el.dataset && el.dataset.dnaLinked) return;
-  if (el.closest && (el.closest('.dna-manager') || el.closest('.dna-popover') || el.closest('.dna-modal'))) return;
+  if (el.closest && (el.closest('.dna-manager') || el.closest('.dna-popover') || el.closest('.dna-modal') || el.closest('.rb'))) return;
   var tag = (el.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'textarea' || tag === 'script' || tag === 'style' || tag === 'code') return;
 

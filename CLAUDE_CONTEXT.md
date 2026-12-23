@@ -2043,3 +2043,58 @@ The scan response has `gblocks_scanned`. The bulk dialog says WHY the gBlock
 column is empty: "No gBlocks were scanned ... tick gBlocks under Match against",
 or "N were scanned but none encode these proteins", or how many have a note.
 <!-- END (gblock-match) -->
+
+<!-- BEGIN (ribbon-viewer) -->
+## The protein viewer is ribbon.js + ribbon-ui.js (3Dmol is gone)
+
+**Files.** `static/features/ribbon.js` (WebGL renderer) and `ribbon-ui.js` (the
+panel: toolbar, 3D view, ligand buttons, value chart, sequence list). Plain
+JS, no dependencies. `build.py` inlines both ahead of `protein.js` via
+`FEATURE_ORDER` ("ribbon", "ribbon-ui"), so `window.Ribbon` / `window.RibbonUI`
+exist at boot and nothing is fetched. `_pvEnsureLib` falls back to loading
+them from `/static/features/` if they are missing, rather than leaving the
+page with no 3D view. There is no CDN dependency any more.
+
+**protein.js.** One panel at a time (`_pv.cur = {id, host, ui, sid}`).
+`_prMountViewer` mounts it, or calls `ui.load()` when the structure changes.
+The panel owns colour, show, reset, spin, save picture, full screen, ligands,
+the value chart and the sequence list, so the old style/colour toolbar, the
+pLDDT legend and the sequence box (with `_pvSel` and its drag handlers) were
+removed. Kept: the structure picker, **Set card image** (`ui.png(480,360)`),
+**Copy sequence**. A protein with NO structure shows its sequence as plain
+text, since there is no panel. Residue numbers are the file's own.
+`kind` is `bfactor` for RCSB sources and `plddt` for Boltz/AlphaFold, else
+left out so the panel inspects the file.
+
+**Lifecycle (browsers allow ~16 live WebGL views).** `_pvDispose` runs before
+every re-mount, on `pagehide`, and when a MutationObserver sees the host leave
+the page (another view rendered over it). Card pictures are stills made once
+with `Ribbon.snapshot` (480x360, 4:3) and stored; never live viewers.
+
+**Bugs found and fixed on the way**
+- **A corrupted `ribbon.js` gave a SILENT blank 3D view.** One copy had lost
+  `2 * (x * z + w * y), ` from the 3x3 rotation matrix in `mats` (8 elements,
+  not 9): no error, just 0 % of the view drawn. If the 3D view is ever blank
+  with a clean console, check that line first.
+- The structure picker passed the protein id as a STRING and `_prStructuresFor`
+  compares strictly, so choosing another structure showed "Nothing to show"
+  (this was already broken with 3Dmol). `_prMountViewer`, `_prCaptureThumb`
+  and `_prAutoThumb` now coerce the id.
+- `navigator.clipboard` does not exist over plain http, so every copy button
+  silently did nothing on a lab server reached by http. `_prCopy` falls back
+  to a hidden textarea + `execCommand`.
+- The site's DNA-name linker (`_dnaLinkifyElement` in import_data.js) rewrote
+  words in the viewer's header that matched a DNA record name. The viewer
+  (`.rb`) is now excluded, like `.dna-manager` / `.dna-popover` / `.dna-modal`.
+
+**Verified in headless Chromium with software WebGL against real structures**
+(1UBQ, and 1MBN with its heme iron; the prediction case was 1UBQ with pLDDT-like
+values written to the B-factor column): labelling, ligands, drag-select and
+click-select both ways, 25 opens in a row with no pile-up, card pictures,
+the no-structure fallback, copy without the clipboard API, leaving the page,
+an emulated phone. NOT verified: a real phone, Firefox, Safari, a real GPU,
+real Boltz output.
+
+**Removed:** `scripts/apply_ribbon_viewer.py` is obsolete (its anchors no longer
+exist; it refuses to write). `git rm` it.
+<!-- END (ribbon-viewer) -->
