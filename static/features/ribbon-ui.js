@@ -35,11 +35,11 @@ const CSS = `
 .rb-plot canvas{display:block;width:100%;height:74px;cursor:crosshair;touch-action:pan-y}
 .rb-seq{border-top:1px solid var(--line);padding:.5rem .75rem .6rem}
 .rb-tools{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;min-height:2rem}.rb-tools b{margin-right:.3rem}.rb-tools .rb-say{color:var(--soft);flex:1 1 12rem}.rb-tools input{width:9rem;border:1px solid var(--line);border-radius:5px;padding:.28rem .5rem;background:#fff}
-.rb-aas{margin-top:.4rem;padding:.5rem .65rem;background:#fff;border:1px solid var(--line);border-radius:6px;max-height:8.6rem;overflow:auto;position:relative;font:14px/1.75 "SF Mono",Consolas,Menlo,monospace;user-select:none;-webkit-user-select:none;touch-action:pan-y;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.rb-aas{text-align:center;margin-top:.4rem;padding:.5rem .65rem;background:#fff;border:1px solid var(--line);border-radius:6px;max-height:8.6rem;overflow:auto;position:relative;font:14px/1.75 "SF Mono",Consolas,Menlo,monospace;user-select:none;-webkit-user-select:none;touch-action:pan-y;cursor:pointer;-webkit-tap-highlight-color:transparent}
 .rb-aas h4{font:600 12px/1.4 inherit;font-family:inherit;margin:.2rem 0;color:var(--soft)}.rb-aas h4:first-child{margin-top:0}
-.rb-ten{display:inline-block;white-space:nowrap;margin-right:.75rem}.rb-ten small{color:var(--soft);font-size:11px;display:inline-block;min-width:1.9rem;text-align:right;margin-right:.35rem}
+.rb-ten{display:inline-block;white-space:nowrap;margin:0 .375rem}.rb-ten small{color:var(--soft);font-size:11px;display:inline-block;min-width:1.9rem;text-align:right;margin-right:.35rem}
 .rb-aas u{text-decoration:none;display:inline-block;width:1.16em;text-align:center;border-bottom:3px solid transparent;line-height:1.35}
-.rb-aas u.h{background:#ffd666}.rb-aas u.s{background:#e0118a;color:#fff}.rb-aas u.s.h{background:#a50a64}.rb-aas u.k{outline:2px solid var(--ink);outline-offset:-1px}.rb-aas em{color:var(--soft);font-style:normal;margin-right:.75rem;font-size:11px}
+.rb-aas u.h{background:#ffd666}.rb-aas u.s{background:#e0118a;color:#fff}.rb-aas u.s.h{background:#a50a64}.rb-aas u.k{outline:2px solid var(--ink);outline-offset:-1px}.rb-aas em{color:var(--soft);font-style:normal;margin:0 .375rem;font-size:11px}
 .rb-empty{position:absolute;inset:0;display:grid;place-content:center;text-align:center;padding:1rem;z-index:2;pointer-events:none}.rb-drop .rb-stage{outline:3px dashed var(--red);outline-offset:-8px}
 .rb [hidden]{display:none!important}
 .rb-full{position:fixed!important;inset:0;z-index:99999;height:100%!important;min-height:0;overflow:auto;border:0;border-radius:0}

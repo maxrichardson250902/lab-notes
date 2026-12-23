@@ -2098,3 +2098,67 @@ real Boltz output.
 **Removed:** `scripts/apply_ribbon_viewer.py` is obsolete (its anchors no longer
 exist; it refuses to write). `git rm` it.
 <!-- END (ribbon-viewer) -->
+
+<!-- BEGIN (protein-polish) -->
+## Protein page: full width, card trees, Fold all, and duplicate guards
+
+**Duplicates: how they got in (reproduced against the real code).**
+- A scan row is compared only with proteins already SAVED (`near_library`).
+  With an empty library, or two new constructs of one protein, every row looked
+  new, so bulk add made them all unrelated roots (P, P+5 aa, P-2 aa = 3 cards).
+- `Save whole construct as a protein` (`/protein/from-cds`) and `+ New protein`
+  (`POST /protein/proteins`) never checked the library at all.
+- `adopt` only reused a row on an exact sequence match (start Met ignored).
+
+**What changed (router.py).**
+- `NEAR_END_AA = 10`. `_near_duplicate(ref, cand)`: identical, or differing only
+  within 10 residues of an end (`extension`/`truncation`, or end-only
+  substitutions via `_differs_only_at_ends`). A POINT MUTANT is never a
+  duplicate: those are deliberate and go in the tree.
+- `_find_library_duplicates`, `_duplicate_error`, `_check_new_row_duplicate`.
+- `POST /protein/adopt`: a NEW protein that is a near-duplicate (or the same
+  protein of interest under other tags) is refused with 409
+  `{code:"duplicate", message, existing_id, existing_name, relation, summary}`,
+  unless `parent_id` is given (the person chose the relation) or
+  `allow_near_duplicate: true`. An exact match still reuses the row.
+- `POST /protein/from-cds` and `POST /protein/proteins`: 409 the same way after
+  the row is created and its sequence worked out (the row is deleted again);
+  `force: true` saves anyway. `batch-add` skips such entries with the reason.
+- Scan items: `near_library.ends_only` (differs only at an end from a saved
+  protein) and `batch_dup_of {key, summary, name, relation}` (near-duplicate of
+  another NEW row in the same scan; the row with most records is kept).
+- `GET /protein/duplicates`: read-only groups of library proteins that are the
+  same protein. A direct parent/child pair is not compared with each other.
+
+**Front end (protein.js).**
+- `_prErrInfo(e)` unwraps FastAPI error JSON (api() throws the raw text).
+- Bulk add: near-duplicate rows are unticked, sorted after real ones, and say
+  what they duplicate. Ticking a row that duplicates another NEW row adds it
+  after that one, as its derived protein (`parent_key`).
+- Add to library / Save whole construct / + New protein: on 409 they offer the
+  way past it (derived of the existing one, or save anyway).
+- `Find duplicates` (library toolbar) lists the groups. Nothing is merged yet.
+- Card trees: `_prCardTreeHTML` draws the ancestors above a protein and
+  everything derived from it, from `_pr.proteins` (no extra request).
+- `Fold all (N)` in WT and variants folds every row with no model yet;
+  `Fold all WT...` (toolbar) folds the WT of every protein with no model, using
+  `/protein/tree` for the fold states. Both ask first; 409 "Already folding"
+  counts as already running. Single-sequence unless the MSA box is ticked (the
+  library-wide button is always single-sequence).
+- The protein view is registered `{wide:true}` and `.content:has(>.pr-page)`
+  lifts the width cap, so the viewer spans the screen.
+- Bug found on the way: `.pr-modal-wide` lost to `.pr-modal` (same specificity,
+  defined later), so the bulk-add dialog was 560px wide. Now
+  `.pr-modal.pr-modal-wide`.
+- ribbon-ui.js: `.rb-aas` is centred; `.rb-ten` uses a symmetric margin so the
+  last block in a row has no trailing gap. `_PV_SCRIPTS` is `ribbon-ui.js?v=5`.
+
+**Test.** `docker compose exec -T lab-notes python3 scripts/protein_dupes_test.py`
+(temporary database). `scripts/protein_test.py` already failed before this
+change (its URLs lack the `/api` prefix); it was left alone.
+
+**Not done / not known.** Existing duplicates are only REPORTED, not merged;
+merging has to move links, structures, Boltz jobs and children, and the map
+annotations carry the old name. Checked in headless Chromium with a seeded
+library and one real structure (1UBQ); not on a real phone, Firefox or Safari.
+<!-- END (protein-polish) -->
