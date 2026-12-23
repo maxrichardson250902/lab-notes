@@ -47,6 +47,29 @@ register_table("protein_modules", """CREATE TABLE IF NOT EXISTS protein_modules 
 # protein and is offered as a POI in its own right.
 CATEGORIES = ("tag", "carrier", "protease", "linker", "vector")
 
+# Initiator methionine. Met aminopeptidase removes it when the NEXT residue is
+# small (Gly, Ala, Ser, Thr, Cys, Pro, Val: the standard E. coli rule), which is
+# most proteins. So the mature WT does not start with the Met of its start
+# codon. One constant, so a different rule is a one-line change.
+NME_SMALL = "AGSTCPV"
+
+
+def drop_initiator_met(protein):
+    """The protein as it is after Met aminopeptidase: leading Met removed when
+    the next residue is small, otherwise unchanged."""
+    p = protein or ""
+    return p[1:] if len(p) > 2 and p[0] == "M" and p[1] in NME_SMALL else p
+
+
+def met_key(protein):
+    """A comparison key that ignores a leading Met, so the same protein
+    matches whether or not its initiator Met was kept (at the start of a CDS)
+    or absent (after a tag or protease site). Compare with this, never with
+    the raw sequence."""
+    p = protein or ""
+    return p[1:] if p[:1] == "M" and len(p) > 1 else p
+
+
 # Cloning scars: residues left in front of an affinity tag by the assembly
 # method. Not protein, so trimmed from the POI and annotated on the map.
 # One constant so a lab-specific scar is a one-line change.
@@ -308,6 +331,16 @@ def decompose(protein, modules, min_core=20):
                                  "next_module_len": nxt["end"] - nxt["start"]}
                 gaps[gi] = (s, e - len(sc))
                 break
+    # The initiator Met of the CDS is not part of the mature protein when the
+    # next residue is small. Only a stretch that begins at residue 1 can have
+    # one; a POI after a tag or protease site never does.
+    nme_idx = -1
+    for gi, (gs0, ge0) in enumerate(gaps):
+        if (gs0 == 0 and protein[:1] == "M" and len(protein) > 1 and protein[1] in NME_SMALL
+                and ge0 - 1 >= min_core):
+            gaps[gi] = (1, ge0)
+            nme_idx = gi
+        break
     core_idx = (max(range(len(gaps)), key=lambda i: gaps[i][1] - gaps[i][0])
                 if gaps else -1)
     core_start, core_end = gaps[core_idx] if core_idx >= 0 else (0, 0)
@@ -348,6 +381,7 @@ def decompose(protein, modules, min_core=20):
             "preceded_by": preceded_by,
             "scar": info.get("scar", ""),
             "scar_len": info.get("scar_len", 0),
+            "met_removed": idx == nme_idx,
             "raw_end": info.get("raw_end", e),
             "next_module": info.get("next_module", ""),
             "next_module_len": info.get("next_module_len", 0),

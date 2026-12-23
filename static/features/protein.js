@@ -49,6 +49,7 @@ var _PR_DOCK_TABS = [
 var _pvSel = {};
 
 var _prCds = { running: false, result: null, error: null, seqFor: null,
+               doneOpen: false, doneExpand: {},   // the "already in your library" section
                segByKey: {},   // key -> aa_start of the segment on the map, or 'whole', or 'aa:scar'
                opts: { sources: ['plasmid'], targets: ['plasmid', 'gblock'],
                        min_aa: 50, include_unannotated: true,
@@ -1307,6 +1308,10 @@ function _prCdsResultsHTML(res) {
   h += '<span class="pr-sum-n">' + (res.unique_proteins || res.total_cds) + '</span><span class="pr-sum-l">unique</span>';
   h += '<span class="pr-sum-n">' + res.records_scanned + '</span><span class="pr-sum-l">records</span>';
   if (res.hidden_common) h += '<span class="pr-chip">' + res.hidden_common + ' backbone hidden</span>';
+  var fresh = _prNewCandidates(), freshReal = fresh.filter(function(r) { return !r.junk; }).length;
+  if (freshReal) {
+    h += '<button class="btn primary" data-act="bulk-add" title="One list: records, use notes and an editable name for each">Add ' + freshReal + ' new protein' + (freshReal === 1 ? '' : 's') + '\u2026</button>';
+  }
   var known = _prLinkableKnown();
   if (known.length) {
     var nrec = 0; known.forEach(function(x) { nrec += (x.it.occurrences || []).length; });
@@ -1325,7 +1330,14 @@ function _prCdsResultsHTML(res) {
     h += '</div>';
   }
   if (!res.items.length) return h + '<div class="pr-empty">Nothing matched those settings. Try lowering the minimum length.</div>';
-  h += '<div class="pr-cds-list">' + res.items.map(_prCdsItemHTML).join('') + '</div>';
+  // Proteins already in the library and fully linked are finished business.
+  // They go to the bottom, collapsed, one compact row each, so the cards you
+  // still have to decide on are not buried under them.
+  var todo = res.items.filter(function(it) { return !_prCardDone(it); });
+  var done = res.items.filter(_prCardDone);
+  if (todo.length) h += '<div class="pr-cds-list">' + todo.map(_prCdsItemHTML).join('') + '</div>';
+  else h += '<div class="pr-empty">Everything found is already in your library.</div>';
+  if (done.length) h += _prDoneSectionHTML(done);
   return h;
 }
 
@@ -1334,6 +1346,44 @@ function _prCdsResultsHTML(res) {
 // can I do with it. The one action that matters — Add to library — creates
 // the protein, links every record carrying it and annotates their maps, so
 // it is the only prominent button. The rest is under "More".
+// The proteins in this scan that are already in the library with every record
+// linked. Maps being annotated or not is NOT a reason to keep a card up top:
+// auto-link links without annotating, so that would leave most of them there.
+function _prCardPoi(it) {
+  var segs = it.segments || [];
+  return segs.filter(function(x) { return x.role === 'poi' && x.is_core; })[0] ||
+         segs.filter(function(x) { return x.role === 'poi'; })[0] || null;
+}
+
+function _prCardDone(it) {
+  var seg = _prCardPoi(it);
+  return !!(seg && seg.library && seg.library.all_linked);
+}
+
+function _prDoneSectionHTML(done) {
+  var open = _prCds.doneOpen, unmarked = 0;
+  done.forEach(function(it) { if (!_prCardPoi(it).library.all_annotated) unmarked++; });
+  var h = '<div class="pr-done"><button class="pr-done-h" data-act="done-toggle">' +
+          '<span class="pr-done-c">' + (open ? '\u25be' : '\u25b8') + '</span> Already in your library <strong>(' + done.length + ')</strong>' +
+          (unmarked ? '<span class="muted pr-hint"> \u00b7 ' + unmarked + ' with maps not annotated yet</span>' : '') + '</button>';
+  if (!open) return h + '</div>';
+  h += '<div class="pr-done-b">';
+  done.forEach(function(it) {
+    var seg = _prCardPoi(it), lib = seg.library, occ = it.occurrences || [];
+    var recs = occ.slice(0, 3).map(function(o) { return o.name || (o.kind + ' #' + o.id); }).join(', ') + (occ.length > 3 ? ' +' + (occ.length - 3) : '');
+    var ex = !!_prCds.doneExpand[it.key];
+    h += '<div class="pr-done-r"><i style="background:' + (lib.colour || '#8a7f72') + '"></i>' +
+         '<strong>' + esc(lib.name) + '</strong><span class="muted pr-hint">' + seg.length + ' aa \u00b7 ' + esc(recs) + '</span>' +
+         '<span class="pr-spacer"></span>' +
+         (lib.all_annotated ? '<span class="pr-chip ok">maps annotated</span>'
+                            : '<button class="pr-btn" data-act="cds-adopt" data-key="' + esc(it.key) + '" data-aa="' + seg.aa_start + '" title="Write the POI, tags and scar onto these records\u2019 maps">Annotate maps</button>') +
+         '<button class="pr-btn" data-act="open-protein" data-id="' + lib.id + '">Open</button>' +
+         '<button class="pr-btn" data-act="done-expand" data-key="' + esc(it.key) + '">' + (ex ? 'Hide card' : 'Card') + '</button></div>';
+    if (ex) h += '<div class="pr-done-card">' + _prCdsItemHTML(it) + '</div>';
+  });
+  return h + '</div></div>';
+}
+
 function _prCdsItemHTML(it) {
   var open = _prCds.seqFor === it.key;
   var pieces = it.segments || [];
@@ -1347,6 +1397,7 @@ function _prCdsItemHTML(it) {
   h += '</div><div class="pr-cds-nums">';
   h += '<span class="pr-chip">' + it.aa_len + ' aa</span>';
   if (it.kda) h += '<span class="pr-chip">' + Number(it.kda).toFixed(1) + ' kDa</span>';
+  if (it.probable_other_frame) h += '<span class="pr-chip warn" title="Mostly covered by a longer ORF in the same record, so probably the same DNA read in another frame rather than a protein">probably another frame</span>';
   if (it.wraps) h += '<span class="pr-chip" title="This CDS crosses position 1 of the circular map. It is handled as one coding sequence.">crosses origin</span>';
   h += '</div></div>';
 
@@ -1412,6 +1463,7 @@ function _prCdsItemHTML(it) {
       var label = sp.role === 'carrier' ? (sp.carrier_name + ' (carrier)') : (sp.is_core ? 'POI' : 'protein');
       h += '<div class="pr-seg"><span class="pr-chip ' + (sp.role === 'carrier' ? 'tag' : 'ok') + '">' + esc(label) + '</span>';
       h += '<span class="pr-chip">' + sp.length + ' aa</span>';
+      if (sp.met_removed) h += '<span class="pr-chip" title="The start codon\u2019s Met is cleaved by methionine aminopeptidase (next residue is small), so the POI starts at residue 2">\u2212 Met</span>';
       if (sp.scar) h += '<span class="pr-chip warn" title="Trimmed from the POI and annotated separately">+ ' + esc(sp.scar) + ' scar</span>';
       if (sp.downstream_of_protease) h += '<span class="pr-chip">after ' + esc(sp.preceded_by || 'protease') + '</span>';
       h += '<span class="pr-spacer"></span>';
@@ -1668,6 +1720,121 @@ function _prAddDialog(o) {
       if (e.target === bg) finish(null);
     });
   });
+}
+
+// ── Bulk add ─────────────────────────────────────────────────────────────
+// Every protein in the scan that is not in the library yet, as one compact
+// list: which records carry it, what their "use" notes say, and a name box
+// already filled with the best suggestion. Edit what is wrong, untick what
+// you do not want, add the rest in one go.
+function _prNewCandidates() {
+  var out = [];
+  ((_prCds.result && _prCds.result.items) || []).forEach(function(it) {
+    var seg = (it.segments || []).filter(function(x) { return x.role === 'poi' && x.is_core; })[0] ||
+              (it.segments || []).filter(function(x) { return x.role === 'poi'; })[0];
+    if (seg && !seg.library) out.push({ it: it, seg: seg, junk: !!it.probable_other_frame });
+  });
+  // Real proteins first; probable other-frame ORFs sink to the bottom.
+  out.sort(function(a, b) { return (a.junk ? 1 : 0) - (b.junk ? 1 : 0); });
+  return out;
+}
+
+function _prBulkAddDialog(rows) {
+  var real = rows.filter(function(r) { return !r.junk; }).length;
+  return new Promise(function(resolve) {
+    var bg = document.createElement('div');
+    bg.className = 'pr-modal-bg';
+    var h = '<div class="pr-modal pr-modal-wide" role="dialog"><div class="pr-modal-h">Add <span id="pr-bulk-n">' + real + '</span> proteins to the library</div>';
+    if (rows.length > real) h += '<div class="muted pr-hint" style="margin:-.3rem 0 .5rem">' + (rows.length - real) + ' more at the bottom look like the same DNA read in another frame, so they are unticked.</div>';
+    h += '<div class="pr-row" style="margin-bottom:.4rem"><button type="button" class="pr-linkbtn" data-b="all">Select all</button>' +
+         '<button type="button" class="pr-linkbtn" data-b="none">None</button>' +
+         '<span class="muted pr-hint">Enter moves to the next name. Click a name box for other suggestions.</span></div>';
+    h += '<div class="pr-bulk"><table class="pr-bulk-t"><thead><tr><th></th><th>Records</th><th>Use</th><th>aa</th><th>Name</th></tr></thead><tbody>';
+    rows.forEach(function(r, i) {
+      var it = r.it, occ = it.occurrences || [];
+      var recs = occ.slice(0, 2).map(function(o) { return o.name || (o.kind + ' #' + o.id); }).join(', ') + (occ.length > 2 ? ' +' + (occ.length - 2) : '');
+      var tip = occ.map(function(o) { return (o.name || o.kind) + ': ' + (o.architecture || ''); }).join('\n');
+      var opts = (it.name_options || []).map(function(o) { return o.name; });
+      var first = it.suggested_name || opts[0] || it.cds_name || '';
+      var use = it.record_use || '';
+      h += '<tr data-i="' + i + '"' + (r.junk ? ' class="pr-bulk-junk"' : '') + '><td><input type="checkbox" class="pr-bulk-on"' + (r.junk ? '' : ' checked') + '></td>' +
+           '<td title="' + esc(tip) + '">' + esc(recs) + '</td>' +
+           '<td class="pr-bulk-use" title="' + esc(use) + '">' + esc(use.length > 56 ? use.slice(0, 55) + '\u2026' : use) + '</td>' +
+           '<td class="muted">' + r.seg.length + '</td>' +
+           '<td><input class="pr-input pr-bulk-name" list="pr-bulk-dl-' + i + '" value="' + esc(first) + '" placeholder="name">' +
+           '<datalist id="pr-bulk-dl-' + i + '">' + opts.map(function(n) { return '<option value="' + esc(n) + '">'; }).join('') + '</datalist></td></tr>';
+    });
+    h += '</tbody></table></div>';
+    h += '<label class="pr-check" style="margin-top:.6rem"><input type="checkbox" id="pr-bulk-annot"> Also write each protein\u2019s tags and scar onto its records\u2019 maps <span class="muted pr-hint">(a restore point is saved first for every file)</span></label>';
+    h += '<div class="pr-modal-f"><button type="button" class="pr-btn" data-b="cancel">Cancel</button>' +
+         '<button type="button" class="btn primary" data-b="ok">Add <span id="pr-bulk-n2">' + real + '</span></button></div></div>';
+    bg.innerHTML = h;
+    document.body.appendChild(bg);
+    function ticked() { return [].slice.call(bg.querySelectorAll('tbody tr')).filter(function(tr) { return tr.querySelector('.pr-bulk-on').checked; }); }
+    function refresh() {
+      var n = ticked().length;
+      bg.querySelector('#pr-bulk-n').textContent = n; bg.querySelector('#pr-bulk-n2').textContent = n;
+    }
+    var first = bg.querySelector('.pr-bulk-name'); if (first) { first.focus(); first.select(); }
+    function finish(v) { document.removeEventListener('keydown', onKey); bg.remove(); resolve(v); }
+    function accept() {
+      var picks = [], bad = null;
+      ticked().forEach(function(tr) {
+        var inp = tr.querySelector('.pr-bulk-name'), nm = inp.value.trim();
+        inp.classList.toggle('bad', !nm);
+        if (!nm) { bad = bad || inp; return; }
+        picks.push({ row: rows[Number(tr.getAttribute('data-i'))], name: nm });
+      });
+      if (bad) { bad.focus(); return; }
+      if (!picks.length) { finish(null); return; }
+      finish({ picks: picks, annotate: !!bg.querySelector('#pr-bulk-annot').checked });
+    }
+    function onKey(e) { if (e.key === 'Escape') finish(null); }
+    document.addEventListener('keydown', onKey);
+    bg.addEventListener('keydown', function(e) {
+      if (e.key !== 'Enter' || !e.target.classList.contains('pr-bulk-name')) return;
+      e.preventDefault();
+      var inputs = [].slice.call(bg.querySelectorAll('.pr-bulk-name')), at = inputs.indexOf(e.target);
+      if (at >= 0 && at < inputs.length - 1) { inputs[at + 1].focus(); inputs[at + 1].select(); } else accept();
+    });
+    bg.addEventListener('change', function(e) { if (e.target.classList.contains('pr-bulk-on')) refresh(); });
+    bg.addEventListener('click', function(e) {
+      var b = e.target.closest('[data-b]');
+      if (b) {
+        var v = b.getAttribute('data-b');
+        if (v === 'ok') accept(); else if (v === 'cancel') finish(null);
+        else { bg.querySelectorAll('tbody tr').forEach(function(tr) { tr.querySelector('.pr-bulk-on').checked = v === 'all' && !tr.classList.contains('pr-bulk-junk'); }); refresh(); }
+        return;
+      }
+      if (e.target === bg) finish(null);
+    });
+  });
+}
+
+async function _prBulkAdd() {
+  var rows = _prNewCandidates();
+  if (!rows.length) return;
+  var choice = await _prBulkAddDialog(rows);
+  if (!choice) return;
+  var added = 0, nrec = 0, feats = 0, failed = [];
+  for (var i = 0; i < choice.picks.length; i++) {
+    var pk = choice.picks[i], it = pk.row.it;
+    try {
+      var r = await api('POST', '/api/protein/adopt', {
+        poi_sequence: pk.row.seg.protein, name: pk.name, project: it.source.project || '',
+        annotate: choice.annotate,
+        occurrences: (it.occurrences || []).map(function(o) { return { kind: o.kind, id: o.id, start: o.start, end: o.end, strand: o.strand }; })
+      });
+      pk.row.seg.library = { id: r.protein_id, name: r.name, colour: '', all_linked: true, all_annotated: !!choice.annotate };
+      added++; nrec += (r.linked || []).length; feats += r.features_added || 0;
+    } catch (e) { failed.push(pk.name + ' (' + (e.message || e) + ')'); }
+  }
+  toast('Added ' + added + ' protein' + (added === 1 ? '' : 's') + ' \u00b7 ' + nrec + ' record' + (nrec === 1 ? '' : 's') + ' linked' +
+        (choice.annotate ? ' \u00b7 ' + feats + ' features written' : '') +
+        (failed.length ? ' \u00b7 ' + failed.length + ' failed: ' + failed.slice(0, 2).join('; ') : ''), failed.length > 0);
+  _pr.loaded = false;
+  await _prLoadAll();
+  await renderProtein(document.getElementById('content'));
 }
 
 // Cards whose protein is already in the library but whose records are not
@@ -2282,7 +2449,14 @@ function _prRootClick(ev) {
     renderProtein(content);
   }
   else if (act === 'cds-make') _prCreateFromCds(btn.getAttribute('data-key'));
+  else if (act === 'done-toggle') { _prCds.doneOpen = !_prCds.doneOpen; renderProtein(content); }
+  else if (act === 'done-expand') {
+    var dk = btn.getAttribute('data-key');
+    _prCds.doneExpand[dk] = !_prCds.doneExpand[dk];
+    renderProtein(content);
+  }
   else if (act === 'link-known') _prLinkAllKnown();
+  else if (act === 'bulk-add') _prBulkAdd();
   else if (act === 'cds-adopt') _prAdopt(btn.getAttribute('data-key'), btn.getAttribute('data-aa'));
   else if (act === 'modules-for') {
     // Jump to the editor with the name filled in, instead of telling you
@@ -2533,6 +2707,13 @@ function _prStyles() {
   '.pr-var-n{font-weight:600;color:#4a3f35;min-width:7rem}' +
   '.pr-vartable td{vertical-align:middle}.pr-wt td{background:#f6faf5;border-bottom:2px solid #cfe0cd}' +
   '.pr-var-ind{color:#b3a695;margin-right:.2rem}' +
+  '.pr-modal-wide{width:min(980px,96vw)}' +
+  '.pr-bulk{max-height:60vh;overflow:auto;border:1px solid #e7e0d4;border-radius:6px;background:#fff}' +
+  '.pr-bulk-t{width:100%;border-collapse:collapse;font-size:.78rem}' +
+  '.pr-bulk-t th{position:sticky;top:0;background:#f6f3ee;text-align:left;font-size:.6rem;letter-spacing:.09em;text-transform:uppercase;color:#8a7f72;padding:.3rem .5rem;border-bottom:1px solid #e7e0d4}' +
+  '.pr-bulk-t td{padding:.15rem .5rem;border-bottom:1px solid #f0ebe3;white-space:nowrap}' +
+  '.pr-bulk-junk td{opacity:.5}.pr-bulk-t tr:hover td{background:#faf8f4}.pr-bulk-use{color:#6b6054;max-width:22rem;overflow:hidden;text-overflow:ellipsis}' +
+  '.pr-bulk-name{width:100%;min-width:14rem;padding:.2rem .4rem}.pr-bulk-name.bad{border-color:#c0392b;background:#fdf1ef}' +
   '.pr-auto{margin:0;padding:.25rem .6rem;border:1px solid #cfe0cd;background:#f3f8f2;border-radius:14px;color:#3f6b45}.pr-autorep div{padding:.1rem 0}' +
   '.pr-linkbtn{background:none;border:none;padding:0;color:#2f6f9f;cursor:pointer;font-family:inherit;font-size:inherit;text-decoration:underline}.pr-linkbtn:hover{color:#1d4d70}' +
   '.pr-modal-bg{position:fixed;inset:0;background:rgba(40,34,28,.45);z-index:9000;display:flex;align-items:center;justify-content:center}' +
@@ -2552,6 +2733,13 @@ function _prStyles() {
   '.pr-sum-n{font-family:"SF Mono",Monaco,Consolas,monospace;font-size:1.05rem;color:#4a3f35;font-weight:600}' +
   '.pr-sum-l{font-size:.62rem;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;margin-right:.6rem}' +
   '.pr-cds-list{display:flex;flex-direction:column;gap:.7rem;margin-bottom:1.2rem}' +
+  '.pr-done{margin:.4rem 0 1.4rem;border:1px solid #d5cec0;border-radius:8px;background:#faf8f4}' +
+  '.pr-done-h{display:flex;align-items:center;gap:.4rem;width:100%;text-align:left;background:none;border:none;padding:.55rem .8rem;cursor:pointer;font-family:inherit;font-size:.86rem;color:#4a3f35}' +
+  '.pr-done-h:hover{background:#f0ebe3}.pr-done-c{color:#8a7f72;width:1rem}' +
+  '.pr-done-b{border-top:1px solid #e7e0d4;padding:.3rem .5rem}' +
+  '.pr-done-r{display:flex;align-items:center;gap:.5rem;padding:.3rem .4rem;border-bottom:1px dotted #e7e0d4;font-size:.82rem}' +
+  '.pr-done-r i{width:9px;height:9px;border-radius:50%;flex:none}' +
+  '.pr-done-card{padding:.3rem 0 .6rem}' +
   '.pr-cds{background:#fdfcfa;border:1px solid #d5cec0;border-left:4px solid #8a7f72;border-radius:8px;padding:.75rem .85rem}' +
   '.pr-cds.open{border-left-color:#5b7a5e}' +
   '.pr-cds-head{display:flex;justify-content:space-between;gap:.8rem;align-items:flex-start;flex-wrap:wrap}' +

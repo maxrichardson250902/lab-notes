@@ -1842,3 +1842,106 @@ feature has `start > end` (e.g. 2951..60 on a 3000 bp map).
   CDS, both under "More"; and the manual edit form, whose validator rejects
   coding_start > coding_end.
 <!-- END (origin-and-autolink) -->
+
+<!-- BEGIN (bulk-add) -->
+## Bulk add
+
+**"Add N new proteins..."** in the scan results opens one compact list: a row
+per protein not in the library yet, with the records carrying it (tooltip:
+each record's architecture), the `use` notes (`record_use`), the POI length
+and an editable name pre-filled with `suggested_name`. The name box has a
+`<datalist>` of every other candidate from `name_options`. Enter moves to the
+next name (and accepts on the last); empty names on ticked rows block adding;
+untick what you do not want. "Also write tags and scar onto the maps" is a
+checkbox, OFF by default (at scale it edits many .gb files; each is still
+snapshotted). Each row calls `/protein/adopt` (core POI piece, all of the
+card's records), sequentially, and one failure does not stop the rest. Rows
+left unticked stay available.
+
+**Probable other-frame ORFs.** The scan only suppresses stray ORFs that
+overlap an ANNOTATED CDS, so unannotated plasmids leave a crowd of
+accidental ORFs (other frames, other strand). Each item now carries
+`probable_other_frame`. Among ORFs overlapping in a record the real one is
+chosen by evidence: annotation, then recognised tags (`modules`), and only
+then length (accidental ORFs can be long). Overlap counts if it is >= half
+the smaller ORF, or >= 30 nt against an ORF that has evidence (an
+out-of-frame read-through; the floor keeps operon-style 1-4 nt overlaps
+safe). Flagged, never hidden: shown with a chip, sorted to the bottom of the
+bulk list, and unticked. The results-bar button counts only the likely-real
+ones and disappears when none are left.
+<!-- END (bulk-add) -->
+
+<!-- BEGIN (exact-span) -->
+## Exact translation for spans saved from a scan
+
+**Bug.** `_translate_from_start` searches the coding span for the first
+ATG/GTG/TTG in ANY frame. Right for the manual form (a rough region), wrong
+for a span taken from a scan, because the POI often does not begin with Met
+(the stretch after a TEV site, a mature carrier). A search that lands in the
+wrong frame stops early: adopt failed with "saved span did not translate back
+(31 vs 369 aa)". The same search silently stored wrong sequences via the older
+segment "Add to library", which had no such check.
+
+**Fix.** `_translate_from_start(..., exact=True)` translates the region in
+frame from its first codon, no start search. `proteins.span_exact` (new
+column, default 0) records that a span IS the coding sequence;
+`_translation_for_row` passes it in all three branches (plain, minus-strand
+mirror, origin-wrapped). `adopt`, `from-cds` and `batch-add` set it. The
+manual form leaves it 0 and keeps searching, so a sloppy start still finds the
+ATG. Verified on plus, minus and origin-crossing records.
+
+**Existing data.** `check-proteins.py` (ships beside the bundle, not in the
+repo) lists proteins whose stored sequence differs from their span translated
+exactly; `... python3 - ID ID < check-proteins.py` switches those ids to exact
+translation and recomputes them. Hand-made rows with a rough start are
+EXPECTED to differ: leave them alone.
+<!-- END (exact-span) -->
+
+<!-- BEGIN (initiator-met) -->
+## Initiator Met
+
+The Met of a start codon is removed by methionine aminopeptidase when the
+NEXT residue is small, so the mature WT does not start with it. It was being
+carried into the WT, and it also split proteins that should match: a POI at
+the start of a CDS keeps its Met, the same POI after a tag does not.
+
+- `modules.NME_SMALL = "AGSTCPV"` (the E. coli rule; one-line change) and
+  `drop_initiator_met(protein)`.
+- `decompose` removes the Met from the stretch that begins at residue 1
+  (`met_removed` on the segment), so POIs saved from a scan start at residue 2
+  and the stored span (span_exact) starts AFTER the ATG; the map's POI feature
+  excludes it too. A POI after a tag/protease site never had one. If residue 2
+  is not small, the Met is kept.
+- `modules.met_key(protein)` ignores a leading Met. EVERY comparison uses it:
+  scan grouping, library matching (`_piece_status`, `lib_match`), placing a
+  protein in a record (`_locate_piece`), find-variants, finding an existing
+  protein in adopt. So a library protein saved with its Met still matches, and
+  one card covers a POI whether or not a record carries the Met.
+- `_locate_piece` returns `poi_protein` (what THAT record encodes); adopt's
+  round-trip check compares against it, because records can differ by the Met.
+- A variant's sequence (`variant_seq`) is the whole CDS after the same rule, so
+  an N-terminal-tag construct (M then His: not small) keeps its Met.
+- `_variant_label` compares with `met_key`; a bare record is still "WT".
+- `_trim_initiator_met(conn, row)` + `trim-met.py` (beside the bundle, not in
+  the repo) remove the Met from proteins already saved: move the span 3 nt in
+  (plus: start, minus: end, modulo L so it works across the origin) and
+  accept only if the new span translates to exactly the old sequence minus its
+  Met. Refuses, with a reason, anything that does not verify.
+<!-- END (initiator-met) -->
+
+<!-- BEGIN (done-section) -->
+## "Already in your library" section on the scan
+
+A card whose POI piece has `library` with `all_linked` is finished business,
+so `_prCdsResultsHTML` splits the results: cards still needing a decision in
+the main list, the rest in a collapsed section at the bottom
+(`_prDoneSectionHTML`), one compact row each (name, length, records,
+Annotate maps / "maps annotated", Open, Card). **Card** expands the full
+card in place. `_prCds.doneOpen` / `doneExpand` survive re-renders and reset
+on reload; rows are only rendered when the section is open.
+
+Maps being annotated or not does NOT keep a card in the main list: auto-link
+links without annotating, so that rule would leave most of them there. The
+header says how many still have unannotated maps. Cards with a pending link,
+or only a near match ("Similar to ..."), stay in the main list.
+<!-- END (done-section) -->
