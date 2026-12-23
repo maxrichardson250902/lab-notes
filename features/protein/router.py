@@ -559,6 +559,97 @@ def _compare_proteins(ref, cand):
     return out
 
 
+# ── Duplicate detection ──────────────────────────────────────────────────────
+# Two proteins that differ only within a few residues of an end (a leftover
+# linker or scar, the extra Arg a gBlock overhang adds, a one-residue
+# truncation) are the same protein as far as the library is concerned. A point
+# mutant is NOT: those are deliberate and belong in the engineering tree.
+NEAR_END_AA = 10
+
+
+def _near_duplicate(ref, cand):
+    """None, or {relation, summary, identity} when `cand` is `ref` or differs
+    from it only within NEAR_END_AA residues of an end. relation is
+    identical | ends. The start Met is ignored on both."""
+    a, b = _mods.met_key(ref), _mods.met_key(cand)
+    if not a or not b:
+        return None
+    if a == b:
+        return {"relation": "identical", "summary": "identical", "identity": 100.0}
+    if abs(len(a) - len(b)) > NEAR_END_AA or min(len(a), len(b)) < 20:
+        return None
+    c_ = _compare_proteins(a, b)
+    if not c_:
+        return None
+    if abs(c_.get("n_ext", 0)) + abs(c_.get("c_ext", 0)) > NEAR_END_AA:
+        return None
+    if c_["kind"] in ("extension", "truncation") or (
+            c_["kind"] in ("point_mutant", "derivative") and _differs_only_at_ends(c_, len(a))):
+        return {"relation": "ends", "summary": c_["summary"], "identity": c_["identity"]}
+    return None
+
+
+def _find_library_duplicates(conn, seq, exclude_id=None, module_lib=None):
+    """Library proteins that ARE this sequence, differ from it only at an end,
+    or (given module_lib) carry the same protein of interest under different
+    tags. Identical first."""
+    seq = seq or ""
+    if not seq:
+        return []
+    mine = _kmer_set(seq)
+    core = None
+    if module_lib:
+        core = _mods.met_key(_mods.core_of(seq, module_lib) or seq)
+    out = []
+    for r in conn.execute("SELECT id, name, protein_seq FROM proteins WHERE protein_seq != ''").fetchall():
+        if exclude_id is not None and r["id"] == exclude_id:
+            continue
+        other = r["protein_seq"]
+        near = _near_duplicate(other, seq)
+        if near:
+            out.append({"id": r["id"], "name": r["name"], "relation": near["relation"],
+                        "summary": near["summary"], "identity": near["identity"]})
+            continue
+        if core is not None and len(core) >= 30:
+            ks = _kmer_set(other)
+            if ks and mine and len(mine & ks) >= 0.5 * min(len(mine), len(ks)):
+                if _mods.met_key(_mods.core_of(other, module_lib) or other) == core:
+                    out.append({"id": r["id"], "name": r["name"], "relation": "core",
+                                "summary": "same protein, different tags", "identity": 100.0})
+    out.sort(key=lambda m: {"identical": 0, "core": 1, "ends": 2}.get(m["relation"], 3))
+    return out
+
+
+def _duplicate_error(matches, what):
+    """The 409 for a protein the library already holds. The browser reads
+    `code` and `existing_id`, so it can offer a way past it."""
+    m = matches[0]
+    how = {"identical": "is identical to", "core": "carries the same protein as",
+           "ends": "is nearly identical to"}.get(m["relation"], "matches")
+    more = " (%s)" % m["summary"] if m["relation"] == "ends" else ""
+    msg = "%s %s '%s' (#%d)%s, which is already in the library." % (what, how, m["name"], m["id"], more)
+    return HTTPException(409, detail={
+        "code": "duplicate", "message": msg, "existing_id": m["id"], "existing_name": m["name"],
+        "relation": m["relation"], "summary": m["summary"]})
+
+
+def _check_new_row_duplicate(conn, row, force=False):
+    """Run right after a protein row is created. Works out its sequence and,
+    unless `force`, takes the row back out and refuses when the library
+    already holds that protein. Returns the row with its stats filled in."""
+    row = _refresh_row_stats(conn, row)
+    if force or not row.get("protein_seq"):
+        return row
+    _modules_ready(conn)
+    module_lib = _mods.load_modules(conn)
+    dups = _find_library_duplicates(conn, row["protein_seq"], exclude_id=row["id"], module_lib=module_lib)
+    if dups:
+        conn.execute("DELETE FROM proteins WHERE id=?", (row["id"],))
+        conn.commit()
+        raise _duplicate_error(dups, "This region")
+    return row
+
+
 def _trim_initiator_met(conn, row):
     """Remove the initiator Met from a stored protein by moving its coding span
     three nucleotides in, then check that the new span translates to EXACTLY
@@ -701,6 +792,7 @@ class CreateProtein(BaseModel):
     coding_end: Optional[int] = None
     project: Optional[str] = ""
     notes: Optional[str] = ""
+    force: Optional[bool] = False           # save even if the library already holds this protein
 
 
 class UpdateProtein(BaseModel):
@@ -786,6 +878,9 @@ def create_protein(body: CreateProtein):
              body.coding_start, body.coding_end, body.project or "", body.notes or "", now, now))
         conn.commit()
         row = dict(conn.execute("SELECT * FROM proteins WHERE id=?", (cur.lastrowid,)).fetchone())
+        _ensure_stat_columns(conn)
+        row = _check_new_row_duplicate(conn, row, bool(body.force))
+        conn.commit()
     return row
 
 
@@ -1423,7 +1518,9 @@ def cds_scan(body: CdsScanRequest):
         lp, c_ = best
         return {"id": lp["id"], "name": lp["name"], "colour": lp.get("colour") or "",
                 "kind": c_["kind"], "identity": c_["identity"], "summary": c_["summary"],
-                "mutations": ", ".join(c_["mutations"])}
+                "mutations": ", ".join(c_["mutations"]),
+                # differs only at an end: probably the same protein, not a new one
+                "ends_only": bool(_near_duplicate(lp["protein"], seq))}
 
     # Which (protein, record) pairs are already linked, so a card can say
     # "linked" instead of offering to add the same record again.
@@ -1672,6 +1769,35 @@ def cds_scan(body: CdsScanRequest):
         flags = shadow[id(it)]
         it["probable_other_frame"] = bool(flags) and all(flags)
 
+    # Near-duplicates of EACH OTHER. near_library only looks at proteins that
+    # are already saved, so with an empty library (or two new constructs of one
+    # protein) every row looked new and bulk add made them all unrelated roots.
+    # The row with the most records is kept; the others point at it.
+    def _poi_seg(it):
+        return (next((x for x in it["segments"] if x.get("role") == "poi" and x.get("is_core")), None)
+                or next((x for x in it["segments"] if x.get("role") == "poi"), None))
+
+    fresh = []
+    for it in items:
+        seg = _poi_seg(it)
+        if seg and not seg.get("library") and not it.get("probable_other_frame"):
+            fresh.append((it, seg["protein"]))
+    fresh.sort(key=lambda t: (-t[0]["occurrence_count"], len(t[1]), t[0]["key"]))
+    kept_rows = []
+    for it, prot in fresh:
+        hit = None
+        for rit, rprot in kept_rows:
+            near = _near_duplicate(rprot, prot)
+            if near:
+                hit = (rit, near)
+                break
+        if hit:
+            it["batch_dup_of"] = {"key": hit[0]["key"], "summary": hit[1]["summary"],
+                                  "name": hit[0].get("suggested_name") or hit[0].get("cds_name") or "",
+                                  "relation": hit[1]["relation"]}
+        else:
+            kept_rows.append((it, prot))
+
     # Auto-link: a record carrying a protein that is ALREADY in the library
     # is linked to it, unless it is already linked. Nothing new is created.
     # Database only (never writes a .gb). Idempotent: linking twice changes
@@ -1727,6 +1853,7 @@ class CreateFromCds(BaseModel):
     name: str
     description: Optional[str] = ""
     project: Optional[str] = ""
+    force: Optional[bool] = False
 
 
 @router.post("/protein/from-cds")
@@ -1757,6 +1884,8 @@ def create_from_cds(body: CreateFromCds):
              body.start, body.end, strand, body.project or "", "", now, now))
         conn.commit()
         row = dict(conn.execute("SELECT * FROM proteins WHERE id=?", (cur.lastrowid,)).fetchone())
+        row = _check_new_row_duplicate(conn, row, bool(body.force))
+        conn.commit()
     return row
 
 
@@ -1911,6 +2040,14 @@ def batch_add(body: BatchAddBody):
                     (name, entry.get("description") or "", kind, entry.get("dna_id"),
                      int(start), int(end), strand, entry.get("project") or "", "", now, now))
                 new_id = cur.lastrowid
+                try:
+                    _check_new_row_duplicate(
+                        conn, dict(conn.execute("SELECT * FROM proteins WHERE id=?", (new_id,)).fetchone()),
+                        bool(entry.get("force")))
+                except HTTPException as dup:
+                    skipped.append({"key": entry.get("key"), "name": name,
+                                    "reason": dup.detail["message"] if isinstance(dup.detail, dict) else str(dup.detail)})
+                    continue
                 for l in extra:
                     _add_link(conn, new_id, l.get("kind"), l.get("dna_id"),
                               l.get("start"), l.get("end"),
@@ -2707,6 +2844,9 @@ class AdoptBody(BaseModel):
     # Linking into an existing protein's table: also accept records carrying a
     # point mutant of it (shown as "G31W mutant" rows, promotable later).
     allow_mutants: Optional[bool] = False
+    # A NEW protein that is nearly identical to one already saved is refused
+    # (409), unless it is given a parent (the person chose the relation) or this.
+    allow_near_duplicate: Optional[bool] = False
 
 
 def _set_parent(conn, child_id, parent_id, parent_seq, child_seq, relation=None):
@@ -2795,6 +2935,14 @@ def adopt_poi(body: AdoptBody):
                 if _mods.met_key(r["protein_seq"]) == _mods.met_key(poi):
                     pid = r["id"]
                     break
+        # Not the same protein, but one differing only at an end (or the same
+        # protein under other tags): refuse, unless the person chose a parent
+        # for it. Without this, each construct of one protein became its own
+        # unrelated card.
+        if not pid and not body.parent_id and not body.allow_near_duplicate:
+            near = _find_library_duplicates(conn, poi, module_lib=module_lib)
+            if near:
+                raise _duplicate_error(near, "This protein")
         row = None
         if not pid:
             name = (body.name or "").strip()
@@ -3144,6 +3292,80 @@ def promote_variant(protein_id: int, body: PromoteBody):
         conn.execute("DELETE FROM protein_links WHERE id=?", (body.link_id,))
         conn.commit()
     return {"ok": True, "protein_id": child["protein_id"], "name": child["name"]}
+
+
+@router.get("/protein/duplicates")
+def protein_duplicates():
+    """Read-only: groups of library proteins that are the same protein (same
+    sequence, a difference only at an end, or the same protein of interest
+    under other tags). A protein and its direct parent are left alone, because
+    that pairing was chosen."""
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        _modules_ready(conn)
+        conn.commit()
+        module_lib = _mods.load_modules(conn)
+        rows = [dict(r) for r in conn.execute(
+            "SELECT id, name, project, protein_seq, seq_len, parent_id, created FROM proteins "
+            "WHERE protein_seq != '' ORDER BY id").fetchall()]
+        nlinks = {}
+        if _table_exists(conn, "protein_links"):
+            for r in conn.execute("SELECT protein_id, COUNT(*) AS n FROM protein_links GROUP BY protein_id").fetchall():
+                nlinks[r["protein_id"]] = r["n"]
+        nstruct = {}
+        if _table_exists(conn, "protein_structures"):
+            for r in conn.execute("SELECT protein_id, COUNT(*) AS n FROM protein_structures GROUP BY protein_id").fetchall():
+                nstruct[r["protein_id"]] = r["n"]
+    by = {r["id"]: r for r in rows}
+    parent = {r["id"]: r["id"] for r in rows}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def linked_in_tree(a, b):
+        return by[a].get("parent_id") == b or by[b].get("parent_id") == a
+
+    for i, a in enumerate(rows):
+        for b in rows[i + 1:]:
+            if linked_in_tree(a["id"], b["id"]):
+                continue
+            if _near_duplicate(a["protein_seq"], b["protein_seq"]):
+                parent[find(a["id"])] = find(b["id"])
+    cores = {}
+    for r in rows:
+        c_ = _mods.met_key(_mods.core_of(r["protein_seq"], module_lib) or r["protein_seq"])
+        if len(c_) >= 30:
+            cores.setdefault(c_, []).append(r["id"])
+    for ids in cores.values():
+        for other in ids[1:]:
+            if not linked_in_tree(ids[0], other):
+                parent[find(other)] = find(ids[0])
+    clusters = {}
+    for r in rows:
+        clusters.setdefault(find(r["id"]), []).append(r["id"])
+    groups = []
+    for ids in clusters.values():
+        if len(ids) < 2:
+            continue
+        # keep the one that has the most attached to it, then the oldest
+        keeper = sorted(ids, key=lambda i: (-(nlinks.get(i, 0) + nstruct.get(i, 0)), i))[0]
+        members = []
+        for i in sorted(ids, key=lambda i: (i != keeper, i)):
+            r = by[i]
+            note = ""
+            if i != keeper:
+                near = _near_duplicate(by[keeper]["protein_seq"], r["protein_seq"])
+                note = (near["summary"] if near else "same protein, different tags")
+            members.append({"id": i, "name": r["name"], "seq_len": r["seq_len"], "project": r["project"] or "",
+                            "links": nlinks.get(i, 0), "structures": nstruct.get(i, 0),
+                            "parent_id": r.get("parent_id"), "keeper": i == keeper, "note": note})
+        groups.append({"keeper_id": keeper, "members": members})
+    groups.sort(key=lambda g: (-len(g["members"]), g["keeper_id"]))
+    return {"groups": groups, "proteins": sum(len(g["members"]) for g in groups),
+            "checked": len(rows)}
 
 
 @router.get("/protein/tree")
