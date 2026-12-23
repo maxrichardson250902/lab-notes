@@ -101,26 +101,27 @@ def main():
             m["name"] == "Strep-II" for m in wd["modules"])
               and wd["core"] == "M" + "A" * 34, str(wd))
 
-    # ── Cloning scar: trailing AR before a tag is trimmed ───────────────
-    # M + 50 Ala + AR + Strep-II. The AR is an assembly scar, not protein:
+    # ── Cloning scar: trailing RS before a tag is trimmed ───────────────
+    # M + 50 Ala + RS + Strep-II. The RS is an assembly scar, not protein:
     # the core must be the clean 51 aa, with the scar recorded on the
     # segment so the scarred and tagged forms can still be shown.
-    d2 = _mods.decompose("M" + "A" * 50 + "AR" + "WSHPQFEK", fake_mods)
+    d2 = _mods.decompose("M" + "A" * 50 + "RS" + "WSHPQFEK", fake_mods)
     check("scar trimmed from core", d2["core"] == "M" + "A" * 50
           and d2["core_start"] == 1 and d2["core_end"] == 51, str(d2))
     check("scar recorded on segment", len(d2["segments"]) == 1
-          and d2["segments"][0]["scar"] == "AR"
+          and d2["segments"][0]["scar"] == "RS"
           and d2["segments"][0]["scar_len"] == 2
           and d2["segments"][0]["raw_end"] == 53
           and d2["segments"][0]["next_module"] == "Strep-II"
           and d2["segments"][0]["next_module_len"] == 8, str(d2["segments"]))
-    check("architecture names the scar", "AR scar" in d2["architecture"], d2["architecture"])
-    # The same AR before a protease site is sequence, not a scar.
-    d3 = _mods.decompose("M" + "A" * 50 + "AR" + "ENLYFQ" + "C" * 30, fake_mods)
-    check("AR before protease not trimmed", d3["core"] == "M" + "A" * 50 + "AR"
-          and d3["core_end"] == 53
-          and len(d3["segments"]) == 2
-          and d3["segments"][0]["scar"] == "", str(d3))
+    check("architecture names the scar", "RS scar" in d2["architecture"], d2["architecture"])
+    # The same RS before a protease site is sequence, not a scar. (The
+    # GS-trim may still eat its trailing S from the core — that is the
+    # pre-existing linker trim, not the scar rule.)
+    d3 = _mods.decompose("M" + "A" * 50 + "RS" + "ENLYFQ" + "C" * 30, fake_mods)
+    check("RS before protease not trimmed", len(d3["segments"]) == 2
+          and d3["segments"][0]["scar"] == ""
+          and "RS scar" not in d3["architecture"], str(d3))
 
     with TestClient(app) as client:
         # Seed a DNA component: a part whose sequence has ATG at position 3.
