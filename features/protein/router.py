@@ -1194,6 +1194,20 @@ def cds_scan(body: CdsScanRequest):
 
     groups = _cds.group_by_protein(source_entries, key_fn=_group_key)
 
+    # Every gBlock's CDSs, indexed by the same POI key the cards use. A gBlock
+    # is usually the cleanest description of the protein (its "use" says what
+    # it IS), but it only ever appeared on a card as a match against the whole
+    # tagged construct, so its note never reached the name suggestions.
+    gb_index = {}
+    for (gkind, gid), gfound in by_record.items():
+        if gkind != "gblock":
+            continue
+        grow = by_key.get((gkind, gid)) or {}
+        guse = (grow.get("use") or grow.get("description") or grow.get("notes") or "").strip()
+        for ge in gfound:
+            gb_index.setdefault(_group_key(ge), {})[gid] = {
+                "id": gid, "name": grow.get("name") or "", "use": guse}
+
     # Everything already in the protein library, so the scan can say "you
     # have this one" instead of offering to create a duplicate.
     with get_db() as conn:
@@ -1265,8 +1279,10 @@ def cds_scan(body: CdsScanRequest):
                                    (by_key.get((first_kind_of(g), first_id_of(g))) or {}).get("description")])),
             module_lib)
         src_row = by_key.get((first_kind_of(g), first_id_of(g))) or {}
+        gblocks = sorted(gb_index.get(g.get("group_key"), {}).values(), key=lambda x: x["name"])
+        gb_noted = [x for x in gblocks if x["use"]]
         suggested = _mods.suggest_poi_name(
-            [by_key.get((o.get("kind"), o.get("id"))) or {} for o in g["occurrences"]],
+            gb_noted or [by_key.get((o.get("kind"), o.get("id"))) or {} for o in g["occurrences"]],
             g.get("name"), module_lib)
         # Does the library already hold this protein? Compare cores, so a
         # saved untagged protein matches a tagged construct here.
@@ -1380,9 +1396,12 @@ def cds_scan(body: CdsScanRequest):
             "poi_start": poi_start,
             "poi_end": poi_end,
             "suggested_name": suggested,
+            "gblocks": gblocks,
+            "gblock_use": " | ".join("%s: %s" % (x["name"], x["use"]) for x in gb_noted[:3]),
             "name_options": _mods.name_options(
                 [by_key.get((o.get("kind"), o.get("id"))) or {} for o in g["occurrences"]],
-                g["occurrences"], suggested, module_lib),
+                g["occurrences"], suggested, module_lib, priority=gb_noted,
+                common_source="gBlock use" if gb_noted else "shared by the records"),
             "record_use": " | ".join(filter(None, [
                 ((by_key.get((o.get("kind"), o.get("id"))) or {}).get("use") or "").strip()[:120]
                 for o in g["occurrences"][:3]])),
@@ -2017,6 +2036,8 @@ def llm_annotate(body: LlmAnnotateBody):
         ]
         if it.get("cds_name"):
             bits.append("annotation: %s" % it["cds_name"])
+        if it.get("gblock_use"):
+            bits.append("gBlock note (best description of the protein): %s" % it["gblock_use"])
         if it.get("record_use"):
             bits.append("record note: %s" % it["record_use"])
         if it.get("architecture"):
