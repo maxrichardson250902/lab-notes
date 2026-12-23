@@ -75,6 +75,32 @@ def main():
     check("nt_for_aa slices in frame", len(_cds.nt_for_aa("A" * 285, 10, 59)) == 150
           and _cds.nt_for_aa("A" * 285, 10, 59) == "A" * 150)
 
+    # ── Wrap ORF: protein must cover BOTH chunks, tag past the origin ──
+    # M + 34 Ala (first chunk, at the end of the plasmid) then WSHPQFEK
+    # + stop (second chunk, at the start). The map draws from nt, so it
+    # shows the Strep-II; decompose/find_tags work on the protein, so a
+    # protein covering only the first chunk loses the C-terminal tag.
+    tag_nt = "TGGTCTCATCCTCAACTTTGAAAAA"  # WSHPQFEK
+    first_chunk = "ATG" + "AAA" * 34
+    wrap_seq = tag_nt + "TAA" + "GCGCGCGC" + first_chunk
+    wrap_rec = {"kind": "plasmid", "id": 999, "name": "wrap-test",
+                "sequence": wrap_seq, "circular": True, "gb_path": ""}
+    found = [e for e in _cds.collect_cds(wrap_rec, min_aa=20,
+                                         include_unannotated=True)
+             if e.get("wraps")]
+    check("wrap ORF found across origin", len(found) == 1, str(found))
+    if found:
+        w = found[0]
+        check("wrap protein covers both chunks", w["protein"] == "M" + "A" * 34 + "WSHPQFEK"
+              and w["aa_len"] == 43, w["protein"])
+        check("wrap C-term Strep-II detected", any(
+            t["name"] == "Strep-II" and t["terminus"] == "C"
+            for t in _cds.find_tags(w["protein"])), str(_cds.find_tags(w["protein"])))
+        wd = _mods.decompose(w["protein"], fake_mods)
+        check("wrap decompose claims Strep-II", any(
+            m["name"] == "Strep-II" for m in wd["modules"])
+              and wd["core"] == "M" + "A" * 34, str(wd))
+
     with TestClient(app) as client:
         # Seed a DNA component: a part whose sequence has ATG at position 3.
         with core.database.get_db() as conn:
@@ -143,7 +169,7 @@ def main():
         check("boltz rejects bad residue", r.status_code == 400, str(r.text[:200]))
         r = client.post("/api/protein/structures", files={
             "file": ("test.pdb", b"ATOM      1  N   MET A   1", "text/plain")})
-        check("structure upload", r.status_code == 200 and r.json()["file_kind"] == "pdb", str(r.text[:300]))
+        check("structure upload", r.status_code == 200 and r.json().get("file_kind") == "pdb", str(r.text[:300]))
         sid = r.json()["id"]
         check("structure download", client.get("/api/protein/structures/%d/download" % sid).status_code == 200)
         r = client.post("/api/protein/structures", files={
@@ -219,7 +245,7 @@ def main():
             r = client.get("/api/boltz/jobs/%d/log" % rid)
             check("job log has events", r.status_code == 200
                   and len(r.json().get("items", [])) >= 3, str(r.text[:300]))
-            r = client.get("/api/boltz/jobs/%d/results" % rid)
+            r = client.post("/api/boltz/jobs/%d/results" % rid)
             paths = [i["path"] for i in r.json().get("items", [])]
             check("results lists output + DONE", r.status_code == 200
                   and "model_0.cif" in paths and "DONE.txt" in paths, str(r.text[:300]))
@@ -234,7 +260,6 @@ def main():
             r = client.post("/api/boltz/submit", json={
                 "name": "fail-test", "protein_sequence": "MKTA", "source": "boltz"})
             fid = r.json()["id"]
-            _br._run_job(fid)
             r = client.get("/api/boltz/jobs/%d" % fid)
             check("failed run lands in error", r.status_code == 200
                   and r.json().get("status") == "error"
