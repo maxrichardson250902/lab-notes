@@ -32975,7 +32975,8 @@ var _prCds = { running: false, result: null, error: null, seqFor: null,
                segByKey: {},   // key -> aa_start of the segment on the map, or 'whole', or 'aa:scar'
                opts: { sources: ['plasmid'], targets: ['plasmid', 'gblock'],
                        min_aa: 50, include_unannotated: true,
-                       only_with_matches: false, hide_common: true,
+                       only_with_matches: false, hide_common: true, hide_other_frame: true,
+                       hide_short_unsupported: true, short_aa: 100,
                        common_threshold: 4, hide_standard_parts: false,
                        suppress_overlapping: true, min_identity: 70,
                        ignore_tags: true, group_by_core: true, auto_link: true } };
@@ -33935,11 +33936,14 @@ function _prCdsViewHTML() {
   h += '<div><div class="pr-sec">Thresholds</div><div class="pr-scan-row">';
   h += '<label class="pr-mini">Min identity %<input id="pr-scan-ident" class="pr-input pr-num" type="number" min="0" max="100" value="' + o.min_identity + '"></label>';
   h += '<label class="pr-mini">Backbone if in \u2265<input id="pr-scan-thresh" class="pr-input pr-num" type="number" min="2" max="99" value="' + o.common_threshold + '"></label>';
+  h += '<label class="pr-mini" title="Used by the short-ORF filter below">Short means under (aa)<input id="pr-scan-shortaa" class="pr-input pr-num" type="number" min="20" max="2000" value="' + o.short_aa + '"></label>';
   h += '</div></div>';
   h += '<div><div class="pr-sec">Filters</div>';
   [['pr-scan-unann', 'include_unannotated', 'Include unannotated ORFs'],
    ['pr-scan-overlap', 'suppress_overlapping', 'Drop ORFs overlapping an annotated CDS'],
    ['pr-scan-common', 'hide_common', 'Hide backbone parts'],
+   ['pr-scan-frame', 'hide_other_frame', 'Hide ORFs that are probably another frame'],
+   ['pr-scan-short', 'hide_short_unsupported', 'Hide short ORFs with no tag, fusion part, annotation or gBlock behind them'],
    ['pr-scan-std', 'hide_standard_parts', 'Hide recognised standard parts'],
    ['pr-scan-tags', 'ignore_tags', 'Ignore tags when matching'],
    ['pr-scan-core', 'group_by_core', 'One row per protein, however it is tagged'],
@@ -34122,6 +34126,8 @@ function _prCdsResultsHTML(res) {
   h += '<span class="pr-sum-n">' + (res.unique_proteins || res.total_cds) + '</span><span class="pr-sum-l">unique</span>';
   h += '<span class="pr-sum-n">' + res.records_scanned + '</span><span class="pr-sum-l">records</span>';
   if (res.hidden_common) h += '<span class="pr-chip">' + res.hidden_common + ' backbone hidden</span>';
+  if (res.hidden_short) h += '<span class="pr-chip" title="ORFs under ' + res.short_aa + ' aa with no annotation, tag or fusion part, gBlock (with a restriction site) or saved protein behind them. Untick the short-ORF filter under More options to see them.">' + res.hidden_short + ' short unsupported hidden</span>';
+  if (res.hidden_other_frame) h += '<span class="pr-chip" title="Mostly covered by a longer ORF in the same record, so the same DNA read in another frame. Untick \u201cHide ORFs that are probably another frame\u201d under More options to see them.">' + res.hidden_other_frame + ' other-frame hidden</span>';
   var fresh = _prNewCandidates(), freshReal = fresh.filter(function(r) { return !r.junk; }).length;
   if (freshReal) {
     h += '<button class="btn primary" data-act="bulk-add" title="One list: records, use notes and an editable name for each">Add ' + freshReal + ' new protein' + (freshReal === 1 ? '' : 's') + '\u2026</button>';
@@ -34460,8 +34466,9 @@ async function _prRunCdsScan() {
   var mi = (document.getElementById('pr-scan-ident') || {}).value;
   o.min_identity = (mi === '' || mi === undefined) ? 70 : Number(mi);
   o.common_threshold = Number((document.getElementById('pr-scan-thresh') || {}).value) || 4;
+  o.short_aa = Number((document.getElementById('pr-scan-shortaa') || {}).value) || 100;
   [['pr-scan-unann', 'include_unannotated'], ['pr-scan-overlap', 'suppress_overlapping'],
-   ['pr-scan-common', 'hide_common'], ['pr-scan-std', 'hide_standard_parts'],
+   ['pr-scan-common', 'hide_common'], ['pr-scan-frame', 'hide_other_frame'], ['pr-scan-short', 'hide_short_unsupported'], ['pr-scan-std', 'hide_standard_parts'],
    ['pr-scan-tags', 'ignore_tags'], ['pr-scan-core', 'group_by_core'],
    ['pr-scan-onlym', 'only_with_matches']].forEach(function(c) {
     o[c[1]] = !!(document.getElementById(c[0]) || {}).checked;

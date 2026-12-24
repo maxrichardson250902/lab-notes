@@ -2494,3 +2494,60 @@ under its WT, names from the earliest note with tags dropped, and apply through 
 check in headless Chromium: the dialog, tick rules, Add, and "asked again, all in library".
 Timing: 180 records, 1452 parts: 3 s.
 <!-- END (phase7-related-parts) -->
+
+<!-- BEGIN (phase8-hide-other-frame) -->
+## Phase 8: hide "probably another frame" ORFs in the CDS scan
+
+**Why.** On the real library a scan listed about 87 cards, about 33 of them tagged "probably
+another frame", and many small (39-60 aa) ones that recur in each plasmid of a shared backbone.
+A random stretch of DNA has stop-free runs in its other frames, so a real gene is shadowed by
+short ORFs inside it. The scan already worked out which cards those are (`probable_other_frame`:
+mostly covered by a longer ORF in the same record, with annotation, then tags, then length as the
+evidence) but its comment said "Flag, do not hide", so every one was still a card.
+
+**Change.** `CdsScanRequest.hide_other_frame` (default true): those cards are dropped from the
+result and counted in `hidden_other_frame`; a card whose protein is already saved is kept. The
+page has the checkbox "Hide ORFs that are probably another frame" under More options, and a chip
+"N other-frame hidden" in the summary. Untick it and scan again to see them, flagged as before.
+The bulk Add list no longer carries those rows either (they were already unticked).
+
+**Not changed.** Small ORFs that are NOT shadowed by a longer one but recur in 2-3 plasmids of a
+shared backbone still show: the backbone rule needs 4 or more records. Raising "Min length" is the
+lever for those (the scan default is 50; the paste showed cards down to 39).
+
+**Test.** `scripts/scan_noise_test.py` (temporary database); browser check of the chip, the
+absence of flagged cards, and the checkbox.
+<!-- END (phase8-hide-other-frame) -->
+
+<!-- BEGIN (phase9-short-orfs) -->
+## Phase 9: hide short ORFs that have nothing behind them (CDS scan)
+
+**Why.** Max has proteins as short as about 40 aa, so raising "Min length" would drop real ones.
+The recurring noise is random 40-60 aa ORFs that sit in every plasmid of a shared backbone.
+They have no annotation, no tag or fusion part, no gBlock and are not in the library; the real
+small proteins have at least one of those.
+
+**Rule (the evidence the scan already scores by, plus gBlocks with restriction sites).** An ORF
+under `short_aa` (default 100) is listed only if ANY of: the .gb annotates it (`sources` has
+`annotation`); it has a recognised tag, protease site, linker or fusion part (`modules`); a gBlock
+that carries the same protein has a BsaI site (`bsai_region`), i.e. it is a designed part (a gBlock
+with no site does not count); the protein, or a piece of it, is already in the library. Everything
+else under the cut-off is hidden and counted in `hidden_short`.
+
+**Where.** `CdsScanRequest.hide_short_unsupported` (default true) and `short_aa` (default 100);
+the response carries `hidden_short` and `short_aa`. The page has the checkbox "Hide short ORFs with
+no tag, fusion part, annotation or gBlock behind them", the number "Short means under (aa)" under
+More options, and a chip "N short unsupported hidden". It runs AFTER the other-frame filter, so
+an other-frame ORF is counted there, not here.
+
+**Consequence to know.** A genuine short protein that has none of those four things is hidden by
+default (a 90 aa protein with no tag, annotation or gBlock): untick the filter or lower the number.
+Tests that scan small unannotated proteins pass `hide_short_unsupported: false`.
+
+**Update-script change.** A later step can now carry a newer version of a file an earlier step
+created (here `scripts/scan_noise_test.py`): a copy that still holds an older version of ours is
+upgraded, anything else is left alone and reported.
+
+**Tests.** `scripts/scan_noise_test.py` (extended): noise hidden; tag, annotation, gBlock-with-site
+kept; gBlock-without-site not evidence; 100+ aa kept; counted; cut-off adjustable.
+<!-- END (phase9-short-orfs) -->

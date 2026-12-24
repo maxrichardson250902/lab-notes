@@ -82,7 +82,8 @@ def main():
         make_plasmid(6, "pF", back_translate(P[:60] + "W" + P[61:]))   # a point mutant
 
         r = c.post("/api/protein/cds-scan", json={"sources": ["plasmid"], "targets": ["plasmid"],
-                                                  "common_threshold": 0, "min_aa": 50}).json()
+                                                  "common_threshold": 0, "min_aa": 50,
+                                                  "hide_short_unsupported": False}).json()
         by = {}
         for it in r["items"]:
             occ = sorted(o["name"] for o in it["occurrences"])

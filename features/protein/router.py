@@ -1378,6 +1378,15 @@ class CdsScanRequest(BaseModel):
     # actually in use. 0 disables the filter.
     common_threshold: Optional[int] = 4
     hide_common: Optional[bool] = True
+    # Cards the scan marks "probably another frame" (mostly covered by a longer ORF in the same
+    # record) are the same DNA read in another frame, not proteins. Hidden unless asked for.
+    hide_other_frame: Optional[bool] = True
+    # A short ORF is only listed when something stands behind it: an annotation, a recognised tag
+    # or fusion part, a gBlock with a restriction site that carries the same protein, or a protein
+    # already in the library. Random ORFs of 40-60 aa recur in every plasmid of a shared backbone
+    # and have none of these. "Short" is under `short_aa`.
+    hide_short_unsupported: Optional[bool] = True
+    short_aa: Optional[int] = 100
     hide_standard_parts: Optional[bool] = False
     # Drop ORF-scan hits that lie across a CDS the .gb file already
     # annotates — same DNA read in another frame, not a discovery.
@@ -1846,12 +1855,46 @@ def cds_scan(body: CdsScanRequest):
             except HTTPException as e:
                 auto["skipped"].append({"name": lib_hit["name"], "reason": str(e.detail)[:160]})
 
+    # Other-frame ORFs: flagged above, hidden here. A card whose protein is already saved is kept.
+    hidden_other_frame = 0
+    if body.hide_other_frame:
+        kept = [it for it in items if not it.get("probable_other_frame")
+                or any(s.get("library") for s in it.get("segments") or [])]
+        hidden_other_frame = len(items) - len(kept)
+        items = kept
+
+    # Short ORFs with nothing behind them. The evidence is the same the scan uses elsewhere
+    # (annotation, tags / fusion parts), plus a gBlock that has a BsaI site and carries the
+    # protein (a designed part), plus the library.
+    def _gblock_with_site(ref):
+        rec = by_key.get(("gblock", ref))
+        return bool(rec and _cds.bsai_region(rec.get("sequence") or ""))
+
+    def _supported(it):
+        if "annotation" in (it.get("sources") or []) or it.get("modules") or it.get("library_match"):
+            return True
+        if any(s.get("library") for s in it.get("segments") or []):
+            return True
+        if any(_gblock_with_site(g.get("id")) for g in it.get("gblocks") or []):
+            return True
+        return any(o.get("kind") == "gblock" and _gblock_with_site(o.get("id")) for o in it.get("occurrences") or [])
+
+    hidden_short = 0
+    short_aa = max(20, min(2000, int(body.short_aa or 100)))
+    if body.hide_short_unsupported:
+        kept = [it for it in items if it["aa_len"] >= short_aa or _supported(it)]
+        hidden_short = len(items) - len(kept)
+        items = kept
+
     counts = {}
     for it in items:
         for m in it["matches"]:
             counts[m["relation"]] = counts.get(m["relation"], 0) + 1
     return {
         "items": items,
+        "hidden_other_frame": hidden_other_frame,
+        "hidden_short": hidden_short,
+        "short_aa": short_aa,
         "total_cds": len(items),
         "unique_proteins": len(groups),
         "hidden_common": hidden_common,
