@@ -2189,3 +2189,21 @@ workstation or real Boltz, only a stub pipeline (threads and processes).
 **Test.** `docker compose exec -T lab-notes python3 scripts/boltz_queue_test.py`
 (temporary database and lock file).
 <!-- END (boltz-queue) -->
+
+<!-- BEGIN (sc-fix) -->
+## Fix: saved "Across" setting broke every page after Protein
+
+`protein.js` had a top-level `var _sc = localStorage.getItem('pr-cols')`. All
+features are inlined into ONE script, so that `var` is a global: `window._sc`.
+`_sc` is also the keyboard-shortcut registry (shortcuts-settings in
+settings.js, `if (window._sc) return;`). Once the Across selector had been used,
+`pr-cols` was saved in the browser, `_sc` became the string "6" (truthy), the
+shortcuts module refused to install, and the next call to `_sc.label(...)` threw
+`TypeError: _sc.label is not a function`. Boot stopped there, so every view
+registered after it showed `View "x" not loaded` (20 of 28 views registered).
+It only showed in a browser that had the setting saved.
+
+Renamed to `_prColsSaved`. Lesson: a top-level `var` in a feature file is a
+global; keep names in a feature's own prefix (`_pr`, `_pv`, ...). Quick recovery
+in an affected browser: `localStorage.removeItem('pr-cols'); location.reload()`.
+<!-- END (sc-fix) -->
