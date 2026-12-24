@@ -18,7 +18,7 @@ import os
 import re
 from datetime import datetime
 
-from core.database import register_table, get_db
+from core.database import register_table
 
 register_table("gb_revisions", """CREATE TABLE IF NOT EXISTS gb_revisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

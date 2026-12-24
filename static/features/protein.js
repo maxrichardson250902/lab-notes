@@ -61,7 +61,7 @@ var _prCds = { running: false, result: null, error: null, seqFor: null,
                        common_threshold: 4, hide_standard_parts: false,
                        suppress_overlapping: true, min_identity: 70,
                        ignore_tags: true, group_by_core: true, auto_link: true } };
-var _prPdbHits = null, _prPdbTotal = null, _prBoltzCds = null;
+var _prPdbHits = null, _prPdbTotal = null;
 var _prModules = { items: null, open: false };
 var _prLlm = { busy: false, byKey: {}, note: '' };
 // The engineering tree: homologs at the top, mutants under them, fusions under each.
@@ -110,16 +110,6 @@ async function _prLoadAll() {
   try { _pr.boltzJobs = (await api('GET', '/api/boltz/jobs')).items || []; } catch (e) { _pr.boltzJobs = []; }
   try { _pr.runner = await api('GET', '/api/boltz/runner'); } catch (e) { _pr.runner = null; }
   _pr.loaded = true;
-}
-
-// api() throws the raw response text, which for a FastAPI error is JSON like
-// {"detail": "..."} or {"detail": {code, message, ...}}. Unwrap it.
-function _prErrInfo(e) {
-  var raw = (e && e.message) || String(e), d = raw;
-  try { var j = JSON.parse(raw); d = (j && j.detail !== undefined) ? j.detail : j; } catch (x) {}
-  if (d && typeof d === 'object' && !Array.isArray(d)) return d.message ? d : { message: JSON.stringify(d) };
-  if (Array.isArray(d)) d = d.map(function(x) { return (x && x.msg) || JSON.stringify(x); }).join('; ');
-  return { message: String(d) };
 }
 
 function _prById(id) {
@@ -310,7 +300,7 @@ function _prCardHTML(p) {
 // One protein's own family, under its card: the line of ancestors above it,
 // then everything derived from it (mutants, homologs, derivatives).
 function _prCtRow(x, depth, self) {
-  var rel = x.parent_id ? (x.relation === 'homolog' && x.identity ? 'homolog ' + Math.round(x.identity) + '%' : (x.relation || 'derived')) : '';
+  var rel = x.parent_id ? _prRelLabel(x) : '';
   var mut = x.mutations ? (x.mutations.length > 26 ? x.mutations.slice(0, 25) + '\u2026' : x.mutations) : '';
   return '<div class="pr-ct' + (self ? ' self' : '') + '" style="padding-left:' + (depth * 0.85) + 'rem">' +
     (depth ? '<span class="pr-ct-a">\u21b3</span>' : '') +
@@ -483,9 +473,9 @@ function _prStructuresInline(p) {
   });
   h += '</div><div>';
   h += '<div class="pr-row"><input id="pr-struct-file" type="file" accept=".pdb,.cif,.mmcif,.fasta,.fa"></div>';
-  h += '<div class="pr-row" style="margin-top:.4rem"><input id="pr-struct-source" class="pr-input" placeholder="Source" style="flex:1;min-width:8rem">';
+  h += '<div class="pr-row pr-mt4"><input id="pr-struct-source" class="pr-input" placeholder="Source" style="flex:1;min-width:8rem">';
   h += '<button class="pr-btn" data-act="upload-structure" data-id="' + p.id + '">Upload</button></div>';
-  h += '<div class="pr-row" style="margin-top:.4rem"><input id="pr-pdb-id" class="pr-input" placeholder="PDB id" maxlength="4" style="width:6.5rem">';
+  h += '<div class="pr-row pr-mt4"><input id="pr-pdb-id" class="pr-input" placeholder="PDB id" maxlength="4" style="width:6.5rem">';
   h += '<button class="pr-btn" data-act="pdb-fetch" data-id="' + p.id + '">Fetch</button></div>';
   h += '<div id="pr-pdb-hits">' + _prPdbHitsHTML(p) + '</div>';
   h += '</div></div>';
@@ -547,12 +537,12 @@ function _prClearDock() {
 }
 
 function _prAnyOpen() {
-  return _PR_DOCK_TABS.some(function(t) { return _prw.open[t[0]]; }) || !!_prBoltzCds;
+  return _PR_DOCK_TABS.some(function(t) { return _prw.open[t[0]]; });
 }
 
 function _prRenderDock() {
   var p = _prById(_pr.openId);
-  if (!p && !_prBoltzCds) { _prClearDock(); return; }
+  if (!p) { _prClearDock(); return; }
 
   var root = document.getElementById('prw-root');
   if (!root) {
@@ -562,13 +552,12 @@ function _prRenderDock() {
     root.addEventListener('click', _prDockClick);
   }
 
-  var cds = _prBoltzCds ? _prCdsTarget(_prBoltzCds) : null;
-  var tabs = cds ? [['boltz', 'Boltz', '#2f7fb8']] : _PR_DOCK_TABS;
+  var tabs = _PR_DOCK_TABS;
   var docked = _prwDocked();
 
   var h = '<div id="prw-tabs" class="pos-bottom">';
   tabs.forEach(function(t) {
-    var on = cds ? true : !!_prw.open[t[0]];
+    var on = !!_prw.open[t[0]];
     var bg = (docked && on && _prw.front && _prw.front !== t[0]) ? ' bg' : '';
     h += '<button class="prw-tab' + (on ? ' on' : '') + bg + '" data-act="prw-tab" data-k="' + t[0] +
          '" style="--c:' + t[2] + '"><span>' + t[1] + '</span></button>';
@@ -580,11 +569,11 @@ function _prRenderDock() {
 
   tabs.forEach(function(t) {
     var key = t[0];
-    var on = cds ? true : !!_prw.open[key];
+    var on = !!_prw.open[key];
     if (!on) return;
     // In dock mode only the front window is visible; the rest wait with a
     // dimmed tab, exactly as the Cloning dock does.
-    var hidden = docked && _prw.front && _prw.front !== key && !cds;
+    var hidden = docked && _prw.front && _prw.front !== key;
     var g = _prw.geom[key] || {};
     var style = '--c:' + t[2] + (hidden ? ';display:none' : '');
     if (!docked) {
@@ -595,13 +584,12 @@ function _prRenderDock() {
     h += '<section class="prw' + cls + '" data-k="' + key + '" style="' + style + '">';
     h += '<div class="prw-dh" data-act="prw-grip"></div>';
     h += '<div class="prw-h" data-act="prw-head" data-k="' + key + '">';
-    h += '<span class="prw-t">' + t[1] + (cds ? ' \u00b7 ' + esc(cds.name) : '') + '</span>';
+    h += '<span class="prw-t">' + t[1] + '</span>';
     h += '<button class="prw-md" data-act="prw-mode" title="' + (docked ? 'Float this window' : 'Dock at the bottom') + '">' +
          (docked ? '\u2922' : '\u2913') + '</button>';
     h += '<button class="prw-x" data-act="prw-close" data-k="' + key + '">\u00d7</button>';
     h += '</div><div class="prw-b">';
-    if (cds) h += _prBoltzPanel(cds);
-    else if (key === 'boltz') h += _prBoltzPanel(_prProteinTarget(p));
+    if (key === 'boltz') h += _prBoltzPanel(_prProteinTarget(p));
     else if (key === 'informatics') h += _prInformaticsPanel(p);
     h += '</div><div class="prw-r" data-act="prw-resize" data-k="' + key + '"></div></section>';
   });
@@ -693,7 +681,6 @@ function _prDockClick(ev) {
   var act = btn.getAttribute('data-act');
   if (act === 'prw-tab') {
     var k = btn.getAttribute('data-k');
-    if (_prBoltzCds) { _prBoltzCds = null; _prClearDock(); return; }
     if (_prw.open[k] && (!_prwDocked() || _prw.front === k)) { _prw.open[k] = false; }
     else { _prw.open[k] = true; _prw.front = k; }
     if (!_prw.open[_prw.front]) {
@@ -704,7 +691,6 @@ function _prDockClick(ev) {
   }
   if (act === 'prw-close') {
     var ck = btn.getAttribute('data-k');
-    if (_prBoltzCds) { _prBoltzCds = null; _prClearDock(); return; }
     _prw.open[ck] = false;
     if (_prw.front === ck) _prw.front = (_PR_DOCK_TABS.filter(function(t) { return _prw.open[t[0]]; })[0] || ['', ''])[0];
     _prRenderDock();
@@ -721,39 +707,10 @@ function _prDockClick(ev) {
   _prPanelAction(btn, act);
 }
 
-function _prRenderCdsDock() { _prRenderDock(); }
-
 /* ── dock panels ──────────────────────────────────────────────────────── */
 function _prProteinTarget(p) {
-  return { isCds: false, id: p.id, name: p.name, seq_len: p.seq_len,
+  return { id: p.id, name: p.name, seq_len: p.seq_len,
            kda: p.kda, protein_seq: p.protein_seq, colour: _prColour(p) };
-}
-
-function _prCdsTarget(it) {
-  var src = it.source || {};
-  return { isCds: true, name: it.cds_name || (src.name + ' ORF'), seq_len: it.aa_len,
-           kda: it.kda, protein_seq: it.protein, colour: '#7a5b6e',
-           ref: src.kind + ' #' + src.id + ' ' + (src.name || '') + ' \u00b7 ' +
-                (it.cds_name || 'ORF') + ' ' + it.start + '-' + it.end +
-                ' (' + (it.strand === -1 ? '-' : '+') + ')' };
-}
-
-function _prAnalyzePanel(p) {
-  var h = '<div class="pr-dock-cols">';
-  h += '<div class="pr-dcol"><div class="pr-sec">Sequence</div>';
-  h += '<textarea class="pr-seq" readonly rows="8">' + esc(p.protein_seq || '') + '</textarea>';
-  h += '<div class="pr-row" style="margin-top:.4rem">';
-  h += '<button class="pr-btn" data-act="copy-seq" data-id="' + p.id + '">Copy</button>';
-  h += '<button class="pr-btn" data-act="refresh-one" data-id="' + p.id + '">Recompute</button>';
-  h += '</div></div>';
-
-  h += '<div class="pr-dcol"><div class="pr-sec">Composition</div>' + _prCompositionHTML(p) + '</div>';
-
-  h += '<div class="pr-dcol"><div class="pr-sec">Notes</div>';
-  if (p.stats_note) h += '<div class="pr-warn">' + esc(p.stats_note) + '</div>';
-  h += '<div class="pr-panel-note">Stats are cached on the row. If the linked DNA changes, hit Recompute \u2014 the library deliberately does not re-translate every .gb on each load.</div>';
-  h += '</div></div>';
-  return h;
 }
 
 // A quick residue-class breakdown from the sequence we already hold, so the
@@ -792,9 +749,6 @@ function _prBoltzPanel(t) {
     return '<div class="pr-warn">No translated sequence, so there is nothing to submit. Link a DNA component, or set coding start/end, then Recompute.</div>';
   }
   var h = '';
-  if (t.isCds) {
-    h += '<div class="pr-panel-note">Submitting straight from the CDS scan \u2014 nothing is saved to the library. <strong>' + esc(t.ref || '') + '</strong></div>';
-  }
   var bad = (t.protein_seq || '').replace(/[ACDEFGHIKLMNPQRSTVWY]/g, '');
   if (bad) {
     return h + '<div class="pr-warn">This sequence contains ' +
@@ -815,7 +769,7 @@ function _prBoltzPanel(t) {
   [['2', 'Dimer'], ['3', 'Trimer'], ['4', 'Tetramer']].forEach(function(o) {
     h += '<button class="pr-btn" data-act="boltz-submit" data-copies="' + o[0] + '" data-intent="multimer">' + o[1] + '</button>';
   });
-  h += '</div><div class="pr-row" style="margin-top:.4rem">';
+  h += '</div><div class="pr-row pr-mt4">';
   h += '<input id="pr-copies" class="pr-input pr-num" type="number" min="2" max="8" value="5">';
   h += '<button class="pr-btn" data-act="boltz-submit-custom" data-intent="multimer">Submit custom N</button>';
   h += '</div><div class="pr-panel-note">Capped at 8 chains. Cost scales with total residues \u2014 a tetramer of a ' + (t.seq_len * 4) + '-residue complex.</div>';
@@ -828,7 +782,7 @@ function _prBoltzPanel(t) {
   h += '</div>';
 
   h += '<div class="pr-dcol"><div class="pr-sec">Jobs for this protein</div>';
-  var jobs = t.isCds ? [] : _prJobsFor(t.id);
+  var jobs = _prJobsFor(t.id);
   if (!jobs.length) h += '<div class="muted pr-hint">None yet.</div>';
   jobs.slice(0, 10).forEach(function(j) {
     h += '<div class="pr-jobline"><span class="pr-chip ' + _prJobChip(j.status) + '">' + esc(j.status) + '</span> ' +
@@ -839,41 +793,10 @@ function _prBoltzPanel(t) {
   return h;
 }
 
+// The protein page's chip CSS calls the error colour 'warn'.
 function _prJobChip(status) {
-  if (status === 'done') return 'ok';
-  if (status === 'error') return 'warn';
-  if (status === 'running' || status === 'waiting-gpu') return 'run';
-  return '';
-}
-
-function _prStructuresPanel(p) {
-  var structs = _prStructuresFor(p.id);
-  var h = '<div class="pr-dock-cols">';
-  h += '<div class="pr-dcol"><div class="pr-sec">Files</div>';
-  if (!structs.length) h += '<div class="muted pr-hint">None yet.</div>';
-  structs.forEach(function(s) {
-    h += '<div class="pr-file"><div><strong>' + esc(s.name || s.filename) + '</strong>' +
-         '<div class="muted pr-hint">' + esc(s.file_kind) + ' \u00b7 ' + Math.round((s.size || 0) / 1024) + ' kB' +
-         (s.source ? ' \u00b7 ' + esc(s.source) : '') + '</div></div>';
-    h += '<div><button class="pr-btn" data-act="view-structure" data-id="' + p.id + '" data-sid="' + s.id + '">View</button> ';
-    h += '<span class="dna-del" data-act="del-structure" data-sid="' + s.id + '">\u00d7</span></div></div>';
-  });
-  h += '</div>';
-
-  h += '<div class="pr-dcol"><div class="pr-sec">Upload</div>';
-  h += '<input id="pr-struct-file" type="file" accept=".pdb,.cif,.mmcif,.fasta,.fa">';
-  h += '<div class="pr-row" style="margin-top:.4rem">';
-  h += '<input id="pr-struct-source" class="pr-input" placeholder="Source, e.g. Boltz job 12" style="flex:1;min-width:9rem">';
-  h += '<button class="pr-btn" data-act="upload-structure" data-id="' + p.id + '">Upload</button></div>';
-  h += '</div>';
-
-  h += '<div class="pr-dcol"><div class="pr-sec">Pull from RCSB PDB</div><div class="pr-row">';
-  h += '<input id="pr-pdb-id" class="pr-input" placeholder="e.g. 1TFD" style="width:7rem">';
-  h += '<button class="pr-btn" data-act="pdb-fetch" data-id="' + p.id + '">Fetch</button>';
-  h += '<button class="pr-btn" data-act="pdb-suggest" data-id="' + p.id + '">Suggest by sequence</button></div>';
-  h += '<div id="pr-pdb-hits">' + _prPdbHitsHTML(p) + '</div>';
-  h += '</div></div>';
-  return h;
+  var c = jobStatusClass(status);
+  return c === 'bad' ? 'warn' : c;
 }
 
 function _prPdbHitsHTML(p) {
@@ -968,7 +891,7 @@ async function _prMountViewer(id) {
   }
   try { await _pvEnsureLib(); }
   catch (e) {
-    host.innerHTML = '<div class="pr-viewer-msg">Could not load the structure viewer (' + esc(e.message || '') +
+    host.innerHTML = '<div class="pr-viewer-msg">Could not load the structure viewer (' + esc(apiErr(e).message) +
                      '). Check that /static/features/ribbon.js and ribbon-ui.js are being served.</div>';
     return;
   }
@@ -980,7 +903,7 @@ async function _prMountViewer(id) {
       text = await resp.text();
       _pv.text[sid] = text;
     } catch (e) {
-      host.innerHTML = '<div class="pr-viewer-msg">Could not fetch the structure: ' + esc(e.message || '') + '</div>';
+      host.innerHTML = '<div class="pr-viewer-msg">Could not fetch the structure: ' + esc(apiErr(e).message) + '</div>';
       return;
     }
   }
@@ -1044,7 +967,7 @@ async function _prCaptureThumb(id, quiet) {
     var p = _prById(id);
     if (p) p.has_thumbnail = true;
     if (!quiet) toast('Card image set');
-  } catch (e) { if (!quiet) toast('Could not save the image: ' + (e.message || e), true); }
+  } catch (e) { if (!quiet) toast('Could not save the image: ' + apiErr(e).message, true); }
 }
 
 /* ── CDS scan ─────────────────────────────────────────────────────────── */
@@ -1080,6 +1003,7 @@ function _prCdsViewHTML() {
     h += '<button class="pr-btn" data-act="llm-annotate"' + (_prLlm.busy ? ' disabled' : '') + '>' +
          (_prLlm.busy ? 'Asking the model\u2026' : '\u2728 Suggest names') + '</button>';
   }
+  h += '<button class="pr-btn" data-act="families" title="Group the parts of every plasmid and gBlock into families: the WT from the earliest record, and what hangs off it">Related parts\u2026</button>';
   h += '<button class="btn primary" data-act="run-scan"' + (_prCds.running ? ' disabled' : '') + '>' +
        (_prCds.running ? 'Scanning\u2026' : 'Find proteins') + '</button>';
   h += '</div>';
@@ -1130,7 +1054,7 @@ function _prModulesHTML() {
   items.forEach(function(m) { (byCat[m.category] = byCat[m.category] || []).push(m); });
   ['carrier', 'tag', 'protease', 'linker', 'vector'].forEach(function(cat) {
     var list = byCat[cat] || [];
-    h += '<div class="pr-sec" style="margin-top:.5rem">' + cat + ' (' + list.length + ')</div>';
+    h += '<div class="pr-sec pr-mt5">' + cat + ' (' + list.length + ')</div>';
     if (!list.length) h += '<div class="muted pr-hint">None yet.</div>';
     h += '<div class="pr-modlist">';
     list.forEach(function(m) {
@@ -1143,7 +1067,7 @@ function _prModulesHTML() {
     });
     h += '</div>';
   });
-  h += '<div class="pr-sec" style="margin-top:.6rem">Add a module</div><div class="pr-row">';
+  h += '<div class="pr-sec pr-mt6">Add a module</div><div class="pr-row">';
   h += '<input id="pr-mod-name" class="pr-input" placeholder="Name, e.g. MBP" style="width:9rem">';
   h += '<select id="pr-mod-cat" class="pr-select">';
   ['carrier', 'tag', 'protease', 'linker', 'vector'].forEach(function(c) { h += '<option value="' + c + '">' + (c === 'vector' ? 'vector (never a POI)' : c) + '</option>'; });
@@ -1164,7 +1088,7 @@ async function _prAnnotateCds(key) {
   var it = _prCdsFind(key);
   if (!it) return;
   var suggested = it.suggested_name || it.cds_name || 'ORF';
-  var name = prompt('Feature name to write onto the map:', suggested);
+  var name = await uiAsk('Feature name to write onto the map:', suggested);
   if (!name) return;
   try {
     var r = await api('POST', '/api/protein/gb/annotate-cds', {
@@ -1181,7 +1105,7 @@ async function _prAnnotateCds(key) {
   } catch (e) {
     toast(e.message && e.message.indexOf('already covers') >= 0
           ? 'That region is already annotated on this map'
-          : 'Could not annotate: ' + (e.message || e), true);
+          : 'Could not annotate: ' + apiErr(e).message, true);
   }
 }
 
@@ -1191,7 +1115,7 @@ async function _prLoadGbHistory(it) {
     _prAnno.history = d.revisions || [];
   } catch (e) {
     _prAnno.history = [];
-    toast('Could not load history: ' + (e.message || e), true);
+    toast('Could not load history: ' + apiErr(e).message, true);
   }
   await renderProtein(document.getElementById('content'));
 }
@@ -1210,12 +1134,12 @@ async function _prShowGbHistory(key) {
 
 async function _prGbRevert(rev, key) {
   var it = _prCdsFind(key);
-  if (!confirm('Restore the map to revision ' + rev + '? The current version is saved first, so this is undoable too.')) return;
+  if (!(await uiConfirm('Restore the map to revision ' + rev + '? The current version is saved first, so this is undoable too.', 'Restore'))) return;
   try {
     await api('POST', '/api/protein/gb/history/' + rev + '/revert');
     toast('Map restored from revision ' + rev);
     if (it) await _prLoadGbHistory(it);
-  } catch (e) { toast('Revert failed: ' + (e.message || e), true); }
+  } catch (e) { toast('Revert failed: ' + apiErr(e).message, true); }
 }
 
 async function _prLlmAnnotate() {
@@ -1233,7 +1157,7 @@ async function _prLlmAnnotate() {
     (d.items || []).forEach(function(sgg) { _prLlm.byKey[sgg.key] = sgg; });
     toast((d.items || []).length + ' suggestion' + ((d.items || []).length === 1 ? '' : 's'));
   } catch (e) {
-    toast('LLM: ' + (e.message || e), true);
+    toast('LLM: ' + apiErr(e).message, true);
   }
   _prLlm.busy = false;
   await renderProtein(document.getElementById('content'));
@@ -1250,12 +1174,12 @@ async function _prLlmApply(key) {
     toast('Note saved to ' + it.source.kind + ' #' + it.source.id);
     delete _prLlm.byKey[key];
     await renderProtein(document.getElementById('content'));
-  } catch (e) { toast('Could not save: ' + (e.message || e), true); }
+  } catch (e) { toast('Could not save: ' + apiErr(e).message, true); }
 }
 
 async function _prLoadModules() {
   try { _prModules.items = (await api('GET', '/api/protein/modules')).items || []; }
-  catch (e) { _prModules.items = []; toast('Could not load modules: ' + (e.message || e), true); }
+  catch (e) { _prModules.items = []; toast('Could not load modules: ' + apiErr(e).message, true); }
   await renderProtein(document.getElementById('content'));
 }
 
@@ -1271,7 +1195,7 @@ async function _prAddModule() {
     toast('Module added \u2014 re-run the scan to use it');
     _prModules.items = null;
     await _prLoadModules();
-  } catch (e) { toast('Could not add: ' + (e.message || e), true); }
+  } catch (e) { toast('Could not add: ' + apiErr(e).message, true); }
 }
 
 function _prCdsResultsHTML(res) {
@@ -1608,7 +1532,7 @@ async function _prCdsMountSeqViz() {
       style: { height: Math.min(520, 180 + Math.round(nt.length / 12)), width: '100%' }
     }).render();
   } catch (e) {
-    mount.innerHTML = '<div class="muted pr-hint">Map failed to render: ' + esc(e.message || '') + '</div>';
+    mount.innerHTML = '<div class="muted pr-hint">Map failed to render: ' + esc(apiErr(e).message) + '</div>';
   }
 }
 
@@ -1631,7 +1555,7 @@ async function _prRunCdsScan() {
     _prCds.result = await api('POST', '/api/protein/cds-scan', o);
   } catch (e) {
     _prCds.result = null;
-    _prCds.error = 'Scan failed: ' + (e.message || e);
+    _prCds.error = 'Scan failed: ' + apiErr(e).message;
   }
   _prCds.running = false;
   var au = _prCds.result && _prCds.result.auto;
@@ -1652,10 +1576,25 @@ async function _prRunCdsScan() {
 // The "Add to library" dialog. Everything it is about to do is on screen,
 // because this is the confirmation: which name, which records get linked,
 // and that .gb maps will be written (each snapshotted first).
+// The shell the three dialogs below share: a backdrop, Escape to cancel (finish(null)), and
+// finish(v), which removes the backdrop and the key listener and hands the answer to `done`.
+// `onKey(e)` sees every other key. Each dialog keeps its own markup and click handling.
+function _prModal(html, done, onKey) {
+  var bg = document.createElement('div');
+  bg.className = 'pr-modal-bg';
+  bg.innerHTML = html;
+  document.body.appendChild(bg);
+  function key(e) {
+    if (e.key === 'Escape') finish(null);
+    else if (onKey) onKey(e);
+  }
+  function finish(v) { document.removeEventListener('keydown', key); bg.remove(); if (done) done(v); }
+  document.addEventListener('keydown', key);
+  return { bg: bg, finish: finish };
+}
+
 function _prAddDialog(o) {
   return new Promise(function(resolve) {
-    var bg = document.createElement('div');
-    bg.className = 'pr-modal-bg';
     var linking = !!o.libraryName;
     var h = '<div class="pr-modal" role="dialog"><div class="pr-modal-h">' +
             (linking ? 'Link records to <strong>' + esc(o.libraryName) + '</strong>' : 'Add to library') + '</div>';
@@ -1663,19 +1602,19 @@ function _prAddDialog(o) {
       h += '<label class="pr-label">Protein name</label>' +
            '<input id="pr-dlg-name" class="pr-input pr-dlg-wide" value="' + esc((o.options[0] || {}).name || '') + '" placeholder="Name this protein">';
       if (o.options.length) {
-        h += '<div class="pr-label" style="margin-top:.6rem">Suggestions from your records</div><div class="pr-dlg-opts">';
+        h += '<div class="pr-label pr-mt6">Suggestions from your records</div><div class="pr-dlg-opts">';
         o.options.forEach(function(op) {
           h += '<button type="button" class="pr-dlg-opt" data-name="' + esc(op.name) + '"><span>' + esc(op.name) +
                '</span><em>' + esc(op.source) + '</em></button>';
         });
         h += '</div>';
       } else {
-        h += '<div class="muted pr-hint" style="margin-top:.4rem">No annotation or use note to suggest from.</div>';
+        h += '<div class="muted pr-hint pr-mt4">No annotation or use note to suggest from.</div>';
       }
-      h += '<label class="pr-label" style="margin-top:.6rem">Project</label>' +
+      h += '<label class="pr-label pr-mt6">Project</label>' +
            '<input id="pr-dlg-proj" class="pr-input pr-dlg-wide" list="global-projects" value="' + esc(o.project || '') + '">';
       if ((o.parents || []).length) {
-        h += '<label class="pr-label" style="margin-top:.6rem">Related to <span class="muted pr-hint">(its parent in the engineering tree)</span></label>' +
+        h += '<label class="pr-label pr-mt6">Related to <span class="muted pr-hint">(its parent in the engineering tree)</span></label>' +
              '<select id="pr-dlg-parent" class="pr-input pr-dlg-wide"><option value="">None \u2014 a new root protein</option>';
         o.parents.forEach(function(pp) { h += '<option value="' + pp.id + '"' + (o.parentId === pp.id ? ' selected' : '') + '>' + esc(pp.name) + '</option>'; });
         h += '</select>' + (o.parentNote ? '<div class="muted pr-hint" style="margin-top:.25rem">' + esc(o.parentNote) + '</div>' : '');
@@ -1685,25 +1624,21 @@ function _prAddDialog(o) {
     o.records.forEach(function(r) {
       h += '<div><strong>' + esc(r.label) + '</strong><span>' + esc((r.arch || '').replace(/ - /g, ' \u2013 ')) + '</span></div>';
     });
-    h += '</div><div class="muted pr-hint" style="margin-top:.5rem">The protein, its tags and any cloning scar are written onto each record\u2019s map. A restore point is saved first for every file (Map history).</div>';
+    h += '</div><div class="muted pr-hint pr-mt5">The protein, its tags and any cloning scar are written onto each record\u2019s map. A restore point is saved first for every file (Map history).</div>';
     h += '<div class="pr-modal-f"><button type="button" class="pr-btn" data-d="cancel">Cancel</button>' +
          '<button type="button" class="btn primary" data-d="ok">' + (linking ? 'Link records' : 'Add to library') + '</button></div></div>';
-    bg.innerHTML = h;
-    document.body.appendChild(bg);
+    var m = _prModal(h, resolve, function(e) {
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); accept(); }
+    });
+    var bg = m.bg, finish = m.finish;
     var nameBox = bg.querySelector('#pr-dlg-name');
     if (nameBox) { nameBox.focus(); nameBox.select(); }
-    function finish(v) { document.removeEventListener('keydown', onKey); bg.remove(); resolve(v); }
     function accept() {
       var nm = nameBox ? nameBox.value.trim() : '';
       if (!linking && !nm) { nameBox.focus(); nameBox.classList.add('bad'); return; }
       finish({ name: nm, project: (bg.querySelector('#pr-dlg-proj') || {}).value || '',
                parent_id: Number((bg.querySelector('#pr-dlg-parent') || {}).value) || null });
     }
-    function onKey(e) {
-      if (e.key === 'Escape') finish(null);
-      else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); accept(); }
-    }
-    document.addEventListener('keydown', onKey);
     bg.addEventListener('click', function(e) {
       var opt = e.target.closest('.pr-dlg-opt');
       if (opt && nameBox) { nameBox.value = opt.getAttribute('data-name'); nameBox.classList.remove('bad'); nameBox.focus(); return; }
@@ -1743,17 +1678,15 @@ function _prBulkAddDialog(rows) {
   var nDup = rows.filter(function(r) { return !r.junk && r.dup; }).length;
   var parentOpts = _prParentChoices();
   return new Promise(function(resolve) {
-    var bg = document.createElement('div');
-    bg.className = 'pr-modal-bg';
     var h = '<div class="pr-modal pr-modal-wide" role="dialog"><div class="pr-modal-h">Add <span id="pr-bulk-n">' + real + '</span> proteins to the library</div>';
     // An empty gBlock column should say WHY, not just show dashes.
     var scanned = (_prCds.result && _prCds.result.gblocks_scanned) || 0;
     var withGb = rows.filter(function(r) { return !r.junk && (r.it.gblocks || []).some(function(g) { return g.use; }); }).length;
-    if (!scanned) h += '<div class="pr-warn" style="margin:-.3rem 0 .5rem">No gBlocks were scanned, so there are no gBlock notes to suggest from. Tick <strong>gBlocks</strong> under More options \u2192 Match against, then scan again.</div>';
-    else if (!withGb) h += '<div class="pr-warn" style="margin:-.3rem 0 .5rem">' + scanned + ' gBlocks were scanned, but none encodes these proteins, or the ones that do have no use note.</div>';
-    else h += '<div class="muted pr-hint" style="margin:-.3rem 0 .5rem">' + withGb + ' of ' + real + ' have a gBlock note (a Golden Gate gBlock matches even though its overhang adds a residue or two).</div>';
-    if (nDup) h += '<div class="pr-warn" style="margin:-.3rem 0 .5rem">' + nDup + ' row' + (nDup === 1 ? ' is' : 's are') + ' nearly identical to a protein that is already saved or to another row here (they differ only at an end), so ' + (nDup === 1 ? 'it is' : 'they are') + ' unticked. Tick one to add it as a derived protein of that one.</div>';
-    if (rows.length - real - nDup > 0) h += '<div class="muted pr-hint" style="margin:-.3rem 0 .5rem">' + (rows.length - real - nDup) + ' more at the bottom look like the same DNA read in another frame, so they are unticked.</div>';
+    if (!scanned) h += '<div class="pr-warn pr-hint-up">No gBlocks were scanned, so there are no gBlock notes to suggest from. Tick <strong>gBlocks</strong> under More options \u2192 Match against, then scan again.</div>';
+    else if (!withGb) h += '<div class="pr-warn pr-hint-up">' + scanned + ' gBlocks were scanned, but none encodes these proteins, or the ones that do have no use note.</div>';
+    else h += '<div class="muted pr-hint pr-hint-up">' + withGb + ' of ' + real + ' have a gBlock note (a Golden Gate gBlock matches even though its overhang adds a residue or two).</div>';
+    if (nDup) h += '<div class="pr-warn pr-hint-up">' + nDup + ' row' + (nDup === 1 ? ' is' : 's are') + ' nearly identical to a protein that is already saved or to another row here (they differ only at an end), so ' + (nDup === 1 ? 'it is' : 'they are') + ' unticked. Tick one to add it as a derived protein of that one.</div>';
+    if (rows.length - real - nDup > 0) h += '<div class="muted pr-hint pr-hint-up">' + (rows.length - real - nDup) + ' more at the bottom look like the same DNA read in another frame, so they are unticked.</div>';
     h += '<div class="pr-row" style="margin-bottom:.4rem"><button type="button" class="pr-linkbtn" data-b="all">Select all</button>' +
          '<button type="button" class="pr-linkbtn" data-b="none">None</button>' +
          '<span class="muted pr-hint">Enter moves to the next name. Click a name box for other suggestions.</span></div>';
@@ -1793,18 +1726,17 @@ function _prBulkAddDialog(rows) {
            '<td>' + parentCell + '</td></tr>';
     });
     h += '</tbody></table></div>';
-    h += '<label class="pr-check" style="margin-top:.6rem"><input type="checkbox" id="pr-bulk-annot"> Also write each protein\u2019s tags and scar onto its records\u2019 maps <span class="muted pr-hint">(a restore point is saved first for every file)</span></label>';
+    h += '<label class="pr-check pr-mt6"><input type="checkbox" id="pr-bulk-annot"> Also write each protein\u2019s tags and scar onto its records\u2019 maps <span class="muted pr-hint">(a restore point is saved first for every file)</span></label>';
     h += '<div class="pr-modal-f"><button type="button" class="pr-btn" data-b="cancel">Cancel</button>' +
          '<button type="button" class="btn primary" data-b="ok">Add <span id="pr-bulk-n2">' + real + '</span></button></div></div>';
-    bg.innerHTML = h;
-    document.body.appendChild(bg);
+    var m = _prModal(h, resolve);
+    var bg = m.bg, finish = m.finish;
     function ticked() { return [].slice.call(bg.querySelectorAll('tbody tr')).filter(function(tr) { return tr.querySelector('.pr-bulk-on').checked; }); }
     function refresh() {
       var n = ticked().length;
       bg.querySelector('#pr-bulk-n').textContent = n; bg.querySelector('#pr-bulk-n2').textContent = n;
     }
     var first = bg.querySelector('.pr-bulk-name'); if (first) { first.focus(); first.select(); }
-    function finish(v) { document.removeEventListener('keydown', onKey); bg.remove(); resolve(v); }
     function accept() {
       var picks = [], bad = null;
       ticked().forEach(function(tr) {
@@ -1820,8 +1752,6 @@ function _prBulkAddDialog(rows) {
       if (!picks.length) { finish(null); return; }
       finish({ picks: picks, annotate: !!bg.querySelector('#pr-bulk-annot').checked });
     }
-    function onKey(e) { if (e.key === 'Escape') finish(null); }
-    document.addEventListener('keydown', onKey);
     bg.addEventListener('keydown', function(e) {
       if (e.key !== 'Enter' || !e.target.classList.contains('pr-bulk-name')) return;
       e.preventDefault();
@@ -1861,7 +1791,7 @@ async function _prBulkAdd() {
       pk.row.seg.library = { id: r.protein_id, name: r.name, colour: '', all_linked: true, all_annotated: !!choice.annotate };
       madeByKey[it.key] = r.protein_id;
       added++; nrec += (r.linked || []).length; feats += r.features_added || 0;
-    } catch (e) { failed.push(pk.name + ' (' + _prErrInfo(e).message + ')'); }
+    } catch (e) { failed.push(pk.name + ' (' + apiErr(e).message + ')'); }
   }
   toast('Added ' + added + ' protein' + (added === 1 ? '' : 's') + ' \u00b7 ' + nrec + ' record' + (nrec === 1 ? '' : 's') + ' linked' +
         (choice.annotate ? ' \u00b7 ' + feats + ' features written' : '') +
@@ -1874,7 +1804,7 @@ async function _prBulkAdd() {
 // ── The tree ─────────────────────────────────────────────────────────────
 async function _prLoadTree() {
   try { _prTree.nodes = (await api('GET', '/api/protein/tree')).nodes || []; }
-  catch (e) { _prTree.nodes = []; toast('Could not load the tree: ' + (e.message || e), true); }
+  catch (e) { _prTree.nodes = []; toast('Could not load the tree: ' + apiErr(e).message, true); }
   await renderProtein(document.getElementById('content'));
 }
 
@@ -1886,9 +1816,14 @@ function _prHl(text, q) {
   return esc(text.slice(0, at)) + '<mark>' + esc(text.slice(at, at + q.length)) + '</mark>' + esc(text.slice(at + q.length));
 }
 
+// How a protein relates to its parent, as text: "homolog 62%", "mutant", or "derived".
+function _prRelLabel(n) {
+  return n.relation === 'homolog' && n.identity ? 'homolog ' + Math.round(n.identity) + '%' : (n.relation || 'derived');
+}
+
 function _prRelChip(n) {
   if (!n.parent_id && !n.relation) return '';
-  var label = n.relation === 'homolog' && n.identity ? 'homolog ' + Math.round(n.identity) + '%' : (n.relation || 'derived');
+  var label = _prRelLabel(n);
   return '<span class="pr-chip pr-rel-' + esc(n.relation || 'x') + '">' + esc(label) + '</span>';
 }
 
@@ -1995,8 +1930,8 @@ async function _prLinkAllKnown() {
   if (!list.length) return;
   var records = 0;
   list.forEach(function(x) { records += (x.it.occurrences || []).length; });
-  if (!confirm('Link ' + records + ' record' + (records === 1 ? '' : 's') + ' to ' + list.length + ' protein' +
-               (list.length === 1 ? '' : 's') + ' already in your library?\n\nTheir tags and scars are written onto each map; a restore point is saved first for every file.')) return;
+  if (!(await uiConfirm('Link ' + records + ' record' + (records === 1 ? '' : 's') + ' to ' + list.length + ' protein' +
+               (list.length === 1 ? '' : 's') + ' already in your library?\n\nTheir tags and scars are written onto each map; a restore point is saved first for every file.', 'Link records'))) return;
   var linked = 0, features = 0, skipped = 0, failed = 0;
   for (var i = 0; i < list.length; i++) {
     var x = list[i];
@@ -2061,9 +1996,9 @@ async function _prAdopt(key, aaStart) {
     var r;
     try { r = await send(choice.parent_id); }
     catch (e0) {
-      var inf = _prErrInfo(e0);
+      var inf = apiErr(e0);
       if (inf.code === 'duplicate' && inf.existing_id) {
-        if (!confirm(inf.message + '\n\nAdd it as a derived protein of ' + inf.existing_name + ' instead?\n\nOK adds it under ' + inf.existing_name + ' in the tree. Cancel adds nothing.')) { toast('Nothing added'); return; }
+        if (!(await uiConfirm(inf.message + '\n\nAdd it as a derived protein of ' + inf.existing_name + ' instead? It goes under ' + inf.existing_name + ' in the tree.', 'Add as derived'))) { toast('Nothing added'); return; }
         r = await send(inf.existing_id);
       } else throw e0;
     }
@@ -2076,7 +2011,7 @@ async function _prAdopt(key, aaStart) {
     _pr.loaded = false;
     await _prLoadAll();
     await renderProtein(document.getElementById('content'));
-  } catch (e) { toast('Could not add: ' + _prErrInfo(e).message, true); }
+  } catch (e) { toast('Could not add: ' + apiErr(e).message, true); }
 }
 
 // ── DNA records for one protein (the protein page) ───────────────────────
@@ -2143,7 +2078,7 @@ async function _prLoadVariants(id) {
     if (anyBusy) _prVar.timer = setTimeout(function() {
       if (document.getElementById('pr-variants')) _prLoadVariants(id);
     }, 15000);
-  } catch (e) { box.innerHTML = '<div class="muted pr-hint">Could not load variants: ' + esc(e.message || '') + '</div>'; }
+  } catch (e) { box.innerHTML = '<div class="muted pr-hint">Could not load variants: ' + esc(apiErr(e).message) + '</div>'; }
 }
 
 // Where this protein sits in the tree, and the controls to change it.
@@ -2171,7 +2106,7 @@ function _prChildrenHTML(children) {
           '<table class="dna-table pr-log"><thead><tr><th>Protein</th><th>Relation</th><th>Differences</th><th>Folded</th><th>Records</th><th></th></tr></thead><tbody>';
   children.forEach(function(c) {
     h += '<tr><td><button class="pr-linkbtn" data-act="open-protein" data-id="' + c.id + '">' + esc(c.name) + '</button><div class="muted pr-hint">' + (c.seq_len || '?') + ' aa</div></td>' +
-         '<td><span class="pr-chip pr-rel-' + esc(c.relation || 'x') + '">' + esc(c.relation === 'homolog' && c.identity ? 'homolog ' + Math.round(c.identity) + '%' : (c.relation || 'derived')) + '</span></td>' +
+         '<td><span class="pr-chip pr-rel-' + esc(c.relation || 'x') + '">' + esc(_prRelLabel(c)) + '</span></td>' +
          '<td>' + (c.mutations ? '<span class="pr-tn-mut">' + esc(c.mutations) + '</span>' : '<span class="muted">\u2014</span>') + '</td>' +
          '<td>' + _prFoldChip(c.fold && c.fold.state) + '</td><td>' + c.variant_count + '</td>' +
          '<td><button class="pr-btn" data-act="open-protein" data-id="' + c.id + '">Open</button></td></tr>';
@@ -2186,19 +2121,19 @@ async function _prSetParent(id) {
     toast(r.parent_id ? 'Parent set \u00b7 ' + (r.relation || '') + (r.mutations ? ' \u00b7 ' + r.mutations : '') : 'Now a root protein');
     _pr.loaded = false; await _prLoadAll();
     await renderProtein(document.getElementById('content'));
-  } catch (e) { toast('Could not set the parent: ' + (e.message || e), true); }
+  } catch (e) { toast('Could not set the parent: ' + apiErr(e).message, true); }
 }
 
 async function _prPromote(id, linkId) {
   var p = _prById(id);
-  if (!confirm('Give this mutant its own protein card?\n\nIt keeps its DNA record, gets its own structure and variants table, and stays under "' + (p ? p.name : 'this protein') + '" in the tree.')) return;
+  if (!(await uiConfirm('Give this mutant its own protein card?\n\nIt keeps its DNA record, gets its own structure and variants table, and stays under "' + (p ? p.name : 'this protein') + '" in the tree.', 'Give it its own card'))) return;
   try {
     var r = await api('POST', '/api/protein/proteins/' + id + '/promote', { link_id: Number(linkId) });
     toast('Created ' + r.name + ' \u2014 opening it');
     _pr.loaded = false; await _prLoadAll();
     _pr.openId = r.protein_id;
     await renderProtein(document.getElementById('content'));
-  } catch (e) { toast('Could not move it out: ' + (e.message || e), true); }
+  } catch (e) { toast('Could not move it out: ' + apiErr(e).message, true); }
 }
 
 // A mutant found by Find more records, added as its OWN protein straight away.
@@ -2223,7 +2158,7 @@ async function _prCandidateOwn(id, idx) {
     c.linked = true;
     _pr.loaded = false; await _prLoadAll();
     await _prLoadVariants(id);
-  } catch (e) { toast('Could not add: ' + (e.message || e), true); }
+  } catch (e) { toast('Could not add: ' + apiErr(e).message, true); }
 }
 
 function _prParentChoices() {
@@ -2235,46 +2170,162 @@ function _prParentChoices() {
 async function _prFoldAll(id) {
   var d;
   try { d = await api('GET', '/api/protein/proteins/' + id + '/variants'); }
-  catch (e) { toast('Could not read the variants: ' + _prErrInfo(e).message, true); return; }
+  catch (e) { toast('Could not read the variants: ' + apiErr(e).message, true); return; }
   var jobs = [];
   if (d.wt.fold.state === 'none' && d.wt.length > 0) jobs.push({ label: 'WT', link: null });
   (d.items || []).forEach(function(v) { if (v.fold.state === 'none' && v.has_sequence) jobs.push({ label: v.label, link: v.link_id }); });
   if (!jobs.length) { toast('Everything here is already folded or folding'); return; }
   var msa = !!(document.getElementById('pr-var-msa') || {}).checked;
-  if (!confirm('Fold ' + jobs.length + ' sequence' + (jobs.length === 1 ? '' : 's') + ' with Boltz (' + (msa ? 'with MSA' : 'single-sequence, no MSA') + ')?\n\n' +
-               jobs.map(function(j) { return j.label; }).join(', ') + '\n\nThey queue on the GPU and run one after another.')) return;
+  if (!(await uiConfirm('Fold ' + jobs.length + ' sequence' + (jobs.length === 1 ? '' : 's') + ' with Boltz (' + (msa ? 'with MSA' : 'single-sequence, no MSA') + ')?\n\n' +
+               jobs.map(function(j) { return j.label; }).join(', ') + '\n\nThey queue on the GPU and run one after another.', 'Fold'))) return;
+  await _prFoldMany(jobs.map(function(j) { return { id: id, link: j.link, label: j.label }; }), msa);
+  await _prLoadVariants(id);
+}
+
+// Post one fold-variant request per job ({id, link, label}) and show ONE toast:
+// how many were queued, how many were already running, which failed.
+// Shared by "Fold all" (one protein's variants) and "Fold all WT" (the library).
+async function _prFoldMany(jobs, msa) {
   var ok = 0, already = 0, failed = [];
   for (var i = 0; i < jobs.length; i++) {
-    try { await api('POST', '/api/protein/proteins/' + id + '/fold-variant', { link_id: jobs[i].link, use_msa: msa }); ok++; }
+    try { await api('POST', '/api/protein/proteins/' + jobs[i].id + '/fold-variant', { link_id: jobs[i].link, use_msa: msa }); ok++; }
     catch (e) {
-      var m = _prErrInfo(e).message;
+      var m = apiErr(e).message;
       if (/already folding/i.test(m)) already++; else failed.push(jobs[i].label + ': ' + m);
     }
   }
   toast('Queued ' + ok + ' fold' + (ok === 1 ? '' : 's') + (already ? ' \u00b7 ' + already + ' already running' : '') +
         (failed.length ? ' \u00b7 ' + failed.length + ' failed: ' + failed.slice(0, 2).join('; ') : ''), failed.length > 0);
-  await _prLoadVariants(id);
 }
 
 // Library-wide: fold the WT of every protein that has not been folded.
 async function _prFoldAllWT() {
   var nodes;
   try { nodes = (await api('GET', '/api/protein/tree')).nodes || []; }
-  catch (e) { toast('Could not read the library: ' + _prErrInfo(e).message, true); return; }
+  catch (e) { toast('Could not read the library: ' + apiErr(e).message, true); return; }
   var todo = nodes.filter(function(n) { return n.fold === 'none' && n.seq_len; });
   if (!todo.length) { toast('Every WT with a sequence is already folded or folding'); return; }
   var names = todo.slice(0, 8).map(function(n) { return n.name; }).join(', ') + (todo.length > 8 ? ' and ' + (todo.length - 8) + ' more' : '');
-  if (!confirm('Fold the WT of ' + todo.length + ' protein' + (todo.length === 1 ? '' : 's') + ' that ' + (todo.length === 1 ? 'has' : 'have') + ' no model yet?\n\n' + names +
-               '\n\nSingle-sequence (no MSA), one chain each. They queue on the GPU and run one after another.')) return;
-  var ok = 0, already = 0, failed = [];
-  for (var i = 0; i < todo.length; i++) {
-    try { await api('POST', '/api/protein/proteins/' + todo[i].id + '/fold-variant', { link_id: null, use_msa: false }); ok++; }
+  if (!(await uiConfirm('Fold the WT of ' + todo.length + ' protein' + (todo.length === 1 ? '' : 's') + ' that ' + (todo.length === 1 ? 'has' : 'have') + ' no model yet?\n\n' + names +
+               '\n\nSingle-sequence (no MSA), one chain each. They queue on the GPU and run one after another.', 'Fold'))) return;
+  await _prFoldMany(todo.map(function(n) { return { id: n.id, link: null, label: n.name }; }), false);
+  _pr.loaded = false;
+  await _prLoadAll();
+  await renderProtein(document.getElementById('content'));
+}
+
+/* ── Related parts ──────────────────────────────────────────────────────────
+   Every plasmid and gBlock is split into its parts (the stretches no tag, protease site or
+   linker claims), the same part in different records is grouped into a family, and the WT is
+   the part from the earliest record (a gBlock counts as earlier than a plasmid). The server only
+   reports (POST /protein/families). Nothing is saved until the person presses Add. */
+async function _prFamilies() {
+  toast('Looking for related parts\u2026');
+  var d;
+  try { d = await api('POST', '/api/protein/families', {}); }
+  catch (e) { toast('Could not search: ' + apiErr(e).message, true); return; }
+  if (!d.families.length) {
+    toast('No related parts found' + (d.hidden_common ? ' (' + d.hidden_common + ' backbone part' + (d.hidden_common === 1 ? '' : 's') + ' hidden)' : ''));
+    return;
+  }
+  var choice = await _prFamiliesDialog(d);
+  if (choice) await _prFamiliesAdd(d, choice);
+}
+
+function _prFamOccs(m) {
+  var n = m.occurrences.length, shown = m.occurrences.slice(0, 4).map(function(o) {
+    return '<span class="pr-chip' + (o.kind === 'gblock' ? ' pr-rel-homolog' : '') + '" title="' + esc((o.kind === 'gblock' ? 'gBlock' : 'plasmid') + (o.architecture ? ' \u00b7 ' + o.architecture : '')) + '">' +
+           esc(o.name || (o.kind + ' #' + o.id)) + '</span>';
+  }).join(' ');
+  var unplaced = m.occurrences.filter(function(o) { return !o.placed; }).length;
+  return shown + (n > 4 ? ' <span class="muted pr-hint">+' + (n - 4) + ' more</span>' : '') +
+         (unplaced ? ' <span class="pr-chip warn" title="Could not cut these to the protein, so they will not be linked">' + unplaced + ' not placed</span>' : '');
+}
+
+function _prFamiliesDialog(d) {
+  return new Promise(function(resolve) {
+    var h = '<div class="pr-modal pr-modal-wide" role="dialog"><div class="pr-modal-h">Related parts <span class="muted pr-hint">' +
+            d.families.length + ' famil' + (d.families.length === 1 ? 'y' : 'ies') + ' from ' + d.records_scanned + ' records</span></div>';
+    h += '<div class="muted pr-hint" style="margin-bottom:.5rem">The WT of each family is the part from the earliest record: a gBlock counts as earlier than any plasmid. ' +
+         'Tags are ignored when matching (they show when you hover a record). A mutant is added under its WT. Nothing is saved until you press Add.' +
+         (d.hidden_common ? ' ' + d.hidden_common + ' backbone part' + (d.hidden_common === 1 ? ' is' : 's are') + ' hidden: in ' + d.common_threshold + ' or more plasmids and in no gBlock.' : '') +
+         (d.left_out ? ' ' + d.left_out + ' part' + (d.left_out === 1 ? ' appears' : 's appear') + ' in only one record, so there is nothing to relate.' : '') + '</div>';
+    h += '<div class="pr-bulk"><table class="pr-bulk-t"><thead><tr><th></th><th>Name</th><th>Role</th><th>aa</th><th>Records</th><th>Status</th></tr></thead><tbody>';
+    d.families.forEach(function(f, fi) {
+      [f.wt].concat(f.mutants).forEach(function(m, mi) {
+        var isWt = mi === 0, opts = m.name_options || [];
+        h += '<tr data-f="' + fi + '" data-m="' + (isWt ? -1 : mi - 1) + '"' + (isWt ? '' : ' class="pr-fam-mut"') + '>' +
+             '<td><input type="checkbox" class="pr-fam-on" checked></td>' +
+             '<td' + (isWt ? '' : ' style="padding-left:1.4rem"') + '><input class="pr-input pr-fam-name" list="pr-fam-dl-' + fi + '-' + mi + '" value="' + esc(m.suggested_name || '') + '" placeholder="Name this protein">' +
+             '<datalist id="pr-fam-dl-' + fi + '-' + mi + '">' + opts.map(function(n) { return '<option value="' + esc(n) + '">'; }).join('') + '</datalist></td>' +
+             '<td>' + (isWt ? '<strong>WT</strong>' + (f.wt_from_gblock ? ' <span class="muted pr-hint">from gBlock ' + esc(f.wt.first.name) + '</span>' : ' <span class="muted pr-hint">from ' + esc(f.wt.first.name) + '</span>')
+                            : 'mutant <span class="pr-tn-mut">' + esc(m.mutations || '') + '</span>') + '</td>' +
+             '<td>' + m.aa_len + '</td><td>' + _prFamOccs(m) + '</td>' +
+             '<td>' + (m.library ? '<span class="pr-chip ok" title="Already saved: its records will be linked to it">in library: ' + esc(m.library.name) + '</span>' : '<span class="pr-chip">new</span>') + '</td></tr>';
+      });
+    });
+    h += '</tbody></table></div>';
+    h += '<div class="pr-modal-f"><button type="button" class="pr-btn" data-fam="cancel">Cancel</button>' +
+         '<button type="button" class="btn primary" data-fam="ok">Add <span id="pr-fam-n">0</span></button></div></div>';
+    var m_ = _prModal(h, resolve), bg = m_.bg, finish = m_.finish;
+    function ticked() { return [].slice.call(bg.querySelectorAll('tbody tr')).filter(function(tr) { return tr.querySelector('.pr-fam-on').checked; }); }
+    function refresh() { bg.querySelector('#pr-fam-n').textContent = ticked().length; }
+    refresh();
+    bg.addEventListener('change', function(e) {
+      if (!e.target.classList.contains('pr-fam-on')) return;
+      var tr = e.target.closest('tr'), fi = tr.getAttribute('data-f');
+      var rows = [].slice.call(bg.querySelectorAll('tr[data-f="' + fi + '"]'));
+      // a mutant needs its WT, and a WT that is left out takes its mutants with it
+      if (tr.getAttribute('data-m') === '-1') { if (!e.target.checked) rows.forEach(function(r) { r.querySelector('.pr-fam-on').checked = false; }); }
+      else if (e.target.checked && !d.families[fi].wt.library) rows[0].querySelector('.pr-fam-on').checked = true;
+      refresh();
+    });
+    bg.addEventListener('click', function(e) {
+      var b = e.target.closest('[data-fam]');
+      if (!b) { if (e.target === bg) finish(null); return; }
+      if (b.getAttribute('data-fam') === 'cancel') { finish(null); return; }
+      var picks = [], bad = null;
+      ticked().forEach(function(tr) {
+        var inp = tr.querySelector('.pr-fam-name'), nm = inp.value.trim();
+        inp.classList.toggle('bad', !nm);
+        if (!nm && !bad) bad = inp;
+        picks.push({ f: Number(tr.getAttribute('data-f')), m: Number(tr.getAttribute('data-m')), name: nm });
+      });
+      if (bad) { bad.focus(); return; }
+      finish(picks.length ? picks : null);
+    });
+  });
+}
+
+async function _prFamiliesAdd(d, picks) {
+  var made = 0, linked = 0, failed = [], byFam = {};
+  picks.forEach(function(p) { (byFam[p.f] = byFam[p.f] || []).push(p); });
+  var placed = function(m) {
+    return m.occurrences.filter(function(o) { return o.placed; }).map(function(o) { return { kind: o.kind, id: o.id, start: o.start, end: o.end, strand: o.strand }; });
+  };
+  async function adopt(m, name, parentId, existingId) {
+    var body = { poi_sequence: m.protein, name: name, occurrences: placed(m), annotate: false, protein_id: existingId || null, parent_id: parentId || null };
+    try { return await api('POST', '/api/protein/adopt', body); }
     catch (e) {
-      var m = _prErrInfo(e).message;
-      if (/already folding/i.test(m)) already++; else failed.push(todo[i].name + ': ' + m);
+      var inf = apiErr(e);       // nearly identical to a saved protein: link to that one instead of making a copy
+      if (inf.code === 'duplicate' && inf.existing_id && !existingId && !parentId) { body.protein_id = inf.existing_id; return await api('POST', '/api/protein/adopt', body); }
+      throw e;
     }
   }
-  toast('Queued ' + ok + ' fold' + (ok === 1 ? '' : 's') + (already ? ' \u00b7 ' + already + ' already running' : '') +
+  for (var fi in byFam) {
+    var f = d.families[fi], wtId = f.wt.library ? f.wt.library.id : null;
+    var list = byFam[fi].slice().sort(function(a, b) { return a.m - b.m; });     // the WT first
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i], m = p.m === -1 ? f.wt : f.mutants[p.m];
+      try {
+        var r = await adopt(m, p.name, p.m === -1 ? null : wtId, m.library ? m.library.id : null);
+        if (p.m === -1) wtId = r.protein_id;
+        if (r.created) made++;
+        linked += (r.linked || []).length;
+      } catch (e) { failed.push(p.name + ' (' + apiErr(e).message + ')'); if (p.m === -1) break; }
+    }
+  }
+  toast('Added ' + made + ' protein' + (made === 1 ? '' : 's') + ' \u00b7 linked ' + linked + ' record' + (linked === 1 ? '' : 's') +
         (failed.length ? ' \u00b7 ' + failed.length + ' failed: ' + failed.slice(0, 2).join('; ') : ''), failed.length > 0);
   _pr.loaded = false;
   await _prLoadAll();
@@ -2285,9 +2336,7 @@ async function _prFoldAllWT() {
 async function _prFindDuplicates() {
   var d;
   try { d = await api('GET', '/api/protein/duplicates'); }
-  catch (e) { toast('Could not check: ' + _prErrInfo(e).message, true); return; }
-  var bg = document.createElement('div');
-  bg.className = 'pr-modal-bg';
+  catch (e) { toast('Could not check: ' + apiErr(e).message, true); return; }
   var h = '<div class="pr-modal pr-modal-wide" role="dialog"><div class="pr-modal-h">Possible duplicates</div>';
   if (!d.groups.length) {
     h += '<div class="muted">None found among ' + d.checked + ' proteins with a sequence.</div>';
@@ -2308,11 +2357,8 @@ async function _prFindDuplicates() {
     h += '</tbody></table></div>';
   }
   h += '<div class="pr-modal-f"><button type="button" class="pr-btn" data-d="close">Close</button></div></div>';
-  bg.innerHTML = h;
-  document.body.appendChild(bg);
-  function finish() { document.removeEventListener('keydown', onKey); bg.remove(); }
-  function onKey(e) { if (e.key === 'Escape') finish(); }
-  document.addEventListener('keydown', onKey);
+  var m = _prModal(h, null);
+  var bg = m.bg, finish = m.finish;
   bg.addEventListener('click', function(e) {
     var o = e.target.closest('[data-open]');
     if (o) { finish(); _prMode = 'library'; _pr.openId = Number(o.getAttribute('data-open')); renderProtein(document.getElementById('content')); return; }
@@ -2328,7 +2374,7 @@ async function _prFoldVariant(id, linkId) {
     });
     toast(r.dispatched ? 'Folding on the 3090' : 'Queued (no runner dispatch)');
     await _prLoadVariants(id);
-  } catch (e) { toast('Could not fold: ' + (e.message || e), true); }
+  } catch (e) { toast('Could not fold: ' + apiErr(e).message, true); }
 }
 
 // Show a variant's model in the viewer above. A finished job that was never
@@ -2343,12 +2389,12 @@ async function _prOpenVariantModel(id, jobId, sid) {
     await renderProtein(document.getElementById('content'));
     var v = document.getElementById('pr-viewer-' + id);
     if (v && v.scrollIntoView) v.scrollIntoView({ block: 'start' });
-  } catch (e) { toast('Could not open the model: ' + (e.message || e), true); }
+  } catch (e) { toast('Could not open the model: ' + apiErr(e).message, true); }
 }
 
 function _prCandidatesHTML(id) {
   var c = _prVar.cands;
-  if (_prVar.busy) return '<div class="muted pr-hint" style="margin-top:.5rem">Searching the DNA manager\u2026</div>';
+  if (_prVar.busy) return '<div class="muted pr-hint pr-mt5">Searching the DNA manager\u2026</div>';
   if (c === null) return '';
   var fresh = c.map(function(x, i) { return { x: x, i: i }; }).filter(function(r) { return !r.x.linked; });
   var h = '<div class="pr-sec" style="margin-top:.7rem">Found in the DNA manager</div>';
@@ -2363,7 +2409,7 @@ function _prCandidatesHTML(id) {
          '<button class="pr-btn" data-act="var-link" data-id="' + id + '" data-i="' + r.i + '">' + (m ? 'Add to table as mutant' : 'Link') + '</button>' +
          (m ? '<button class="pr-btn primaryish" data-act="var-own" data-id="' + id + '" data-i="' + r.i + '" title="Its own card from the start; stays under this protein in the tree">Own protein</button>' : '') + '</div>';
   });
-  return h + (exact.length > 1 ? '<div class="pr-row" style="margin-top:.4rem"><button class="pr-btn primaryish" data-act="var-link-all" data-id="' + id + '">Link all ' + exact.length + ' exact</button></div>' : '');
+  return h + (exact.length > 1 ? '<div class="pr-row pr-mt4"><button class="pr-btn primaryish" data-act="var-link-all" data-id="' + id + '">Link all ' + exact.length + ' exact</button></div>' : '');
 }
 
 async function _prFindVariants(id) {
@@ -2374,7 +2420,7 @@ async function _prFindVariants(id) {
     var d = await api('POST', '/api/protein/proteins/' + id + '/find-variants', { kinds: ['plasmid', 'gblock'] });
     _prVar.cands = d.items || [];
     toast('Looked through ' + d.scanned + ' records');
-  } catch (e) { _prVar.cands = []; toast('Search failed: ' + (e.message || e), true); }
+  } catch (e) { _prVar.cands = []; toast('Search failed: ' + apiErr(e).message, true); }
   _prVar.busy = false;
   box = document.getElementById('pr-var-cands');
   if (box) box.innerHTML = _prCandidatesHTML(id);
@@ -2384,7 +2430,7 @@ async function _prLinkCandidates(id, indexes) {
   var p = _prById(id);
   var list = (_prVar.cands || []).filter(function(x, i) { return !x.linked && (indexes === null ? !x.mutant : indexes.indexOf(i) >= 0); });
   if (!p || !list.length) return;
-  if (!confirm('Link ' + list.length + ' record' + (list.length === 1 ? '' : 's') + ' to "' + p.name + '"?\n\nThis writes the protein, its tags and any cloning scar onto each map. A restore point is saved first for every file.')) return;
+  if (!(await uiConfirm('Link ' + list.length + ' record' + (list.length === 1 ? '' : 's') + ' to "' + p.name + '"?\n\nThis writes the protein, its tags and any cloning scar onto each map. A restore point is saved first for every file.', 'Link'))) return;
   try {
     var r = await api('POST', '/api/protein/adopt', {
       poi_sequence: p.protein_seq, protein_id: id, annotate: true, allow_mutants: true,
@@ -2393,15 +2439,15 @@ async function _prLinkCandidates(id, indexes) {
     toast('Linked ' + r.linked.length + ' \u00b7 ' + r.features_added + ' features written' + ((r.skipped || []).length ? ' \u00b7 ' + r.skipped.length + ' skipped' : ''));
     list.forEach(function(x) { x.linked = true; });
     await _prLoadVariants(id);
-  } catch (e) { toast('Could not link: ' + (e.message || e), true); }
+  } catch (e) { toast('Could not link: ' + apiErr(e).message, true); }
 }
 
 async function _prUnlink(id, linkId) {
-  if (!confirm('Unlink this record? The protein and the record are kept; only the link is removed (map features stay).')) return;
+  if (!(await uiConfirm('Unlink this record? The protein and the record are kept; only the link is removed (map features stay).', 'Unlink'))) return;
   try {
     await api('DELETE', '/api/protein/proteins/' + id + '/links/' + linkId);
     await _prLoadVariants(id);
-  } catch (e) { toast('Could not unlink: ' + (e.message || e), true); }
+  } catch (e) { toast('Could not unlink: ' + apiErr(e).message, true); }
 }
 
 // Save the WHOLE construct as a protein. Saving just the POI is "Add to
@@ -2411,7 +2457,7 @@ async function _prCreateFromCds(key) {
   if (!it) return;
   var start = it.start, end = it.end;
   if (!start || !end) { toast('No genomic span for that region', true); return; }
-  var name = prompt('Name for the new protein (whole construct):',
+  var name = await uiAsk('Name for the new protein (whole construct):',
                     it.suggested_name || it.cds_name || (it.source.name + ' ORF'));
   if (!name) return;
   var body = {
@@ -2423,25 +2469,25 @@ async function _prCreateFromCds(key) {
   try {
     try { await api('POST', '/api/protein/from-cds', body); }
     catch (e0) {
-      var inf = _prErrInfo(e0);
+      var inf = apiErr(e0);
       if (inf.code !== 'duplicate') throw e0;
-      if (!confirm(inf.message + '\n\nTo link this record to it instead, use Add to library on the card.\n\nSave the whole construct as a separate protein anyway?')) { toast('Not saved'); return; }
+      if (!(await uiConfirm(inf.message + '\n\nTo link this record to it instead, use Add to library on the card.\n\nSave the whole construct as a separate protein anyway?', 'Save anyway'))) { toast('Not saved'); return; }
       body.force = true;
       await api('POST', '/api/protein/from-cds', body);
     }
     toast('Protein created');
     _pr.loaded = false;
     await _prLoadAll();
-  } catch (e) { toast('Could not create protein: ' + _prErrInfo(e).message, true); }
+  } catch (e) { toast('Could not create protein: ' + apiErr(e).message, true); }
 }
 
 async function _prAddAsModule(id) {
   var p = _prById(id);
   if (!p) return;
-  var name = prompt('Fusion module name:', p.name || '');
+  var name = await uiAsk('Fusion module name:', p.name || '');
   if (!name) return;
   var defCat = (p.seq_len && p.seq_len >= 25) ? 'carrier' : 'tag';
-  var cat = prompt('Category (carrier, tag, protease, linker):', defCat);
+  var cat = await uiAsk('Category (carrier, tag, protease, linker):', defCat);
   if (!cat) return;
   cat = cat.trim().toLowerCase();
   if (['carrier', 'tag', 'protease', 'linker'].indexOf(cat) < 0) {
@@ -2450,7 +2496,7 @@ async function _prAddAsModule(id) {
   try {
     await api('POST', '/api/protein/proteins/' + id + '/as-module', { name: name.trim(), category: cat });
     toast('Added ' + name.trim() + ' to fusion modules \u2014 re-run the CDS scan to use it');
-  } catch (e) { toast('Could not add: ' + (e.message || e), true); }
+  } catch (e) { toast('Could not add: ' + apiErr(e).message, true); }
 }
 
 /* ── form ─────────────────────────────────────────────────────────────── */
@@ -2521,9 +2567,9 @@ async function _prSaveProtein() {
     else {
       try { saved = await api('POST', '/api/protein/proteins', body); }
       catch (e0) {
-        var inf = _prErrInfo(e0);
+        var inf = apiErr(e0);
         if (inf.code !== 'duplicate') throw e0;
-        if (!confirm(inf.message + '\n\nSave it as a separate protein anyway?')) { toast('Not saved'); return; }
+        if (!(await uiConfirm(inf.message + '\n\nSave it as a separate protein anyway?', 'Save anyway'))) { toast('Not saved'); return; }
         body.force = true;
         saved = await api('POST', '/api/protein/proteins', body);
       }
@@ -2533,7 +2579,7 @@ async function _prSaveProtein() {
     _pr.editingId = null; _pr.dnaPick = null;
     if (id) { try { await api('POST', '/api/protein/stats/refresh', { protein_id: id }); } catch (e) {} }
     await _prReload();
-  } catch (e) { toast('Save failed: ' + _prErrInfo(e).message, true); }
+  } catch (e) { toast('Save failed: ' + apiErr(e).message, true); }
 }
 
 async function _prReload() {
@@ -2581,16 +2627,16 @@ function _prJobAttachUI(id) {
   cell.innerHTML = h;
 }
 
+// Attach a finished job's best model to a protein. (This used to be a second
+// copy of _prJobAttachUI and never sent anything, so the Attach buttons did nothing.)
 async function _prJobAttach(jobId, proteinId) {
-  var row = document.getElementById('pr-job-' + jobId);
-  if (!row) return;
-  var cell = row.querySelector('td');
-  row.classList.add('open');
-  if (!_pr.proteins.length) { cell.innerHTML = '<span class="muted pr-hint">No proteins to attach to.</span>'; return; }
-  var h = '<div class="pr-row"><span class="muted pr-hint">Attach the best model to:</span><select id="pr-attach-' + jobId + '" class="pr-select">';
-  _pr.proteins.forEach(function(p) { h += '<option value="' + p.id + '">' + esc(p.name || ('#' + p.id)) + '</option>'; });
-  h += '</select><button class="pr-btn" data-act="job-attach-go" data-id="' + jobId + '">Attach</button></div>';
-  cell.innerHTML = h;
+  if (!proteinId) { toast('Choose a protein to attach the model to', true); return; }
+  try {
+    var r = await api('POST', '/api/boltz/jobs/' + jobId + '/attach', { protein_id: Number(proteinId) });
+    var p = _prById(Number(proteinId));
+    toast('Model attached' + (p ? ' to ' + p.name : '') + ' (structure #' + r.structure_id + ')');
+    await _prReload();
+  } catch (e) { toast('Attach failed: ' + apiErr(e).message, true); }
 }
 
 async function _prJobResults(id) {
@@ -2610,14 +2656,13 @@ async function _prJobResults(id) {
       if (rel) h += '<a class="pr-link" href="/api/boltz/jobs/' + id + '/results/' + encodeURI(rel) + '" target="_blank">' + esc(rel) + '</a>';
     });
     cell.innerHTML = h + '</div>';
-  } catch (e) { cell.innerHTML = '<div class="muted pr-hint">Could not load results: ' + esc(e.message || '') + '</div>'; }
+  } catch (e) { cell.innerHTML = '<div class="muted pr-hint">Could not load results: ' + esc(apiErr(e).message) + '</div>'; }
 }
 
 /* ── actions ──────────────────────────────────────────────────────────── */
 async function _prBoltzSubmit(copies, intent) {
-  var cds = _prBoltzCds;
-  var p = cds ? null : _prById(_pr.activeId);
-  if (!cds && !p) return;
+  var p = _prById(_pr.activeId);
+  if (!p) return;
   copies = Math.max(1, Math.min(8, Number(copies) || 1));
   var params = {
     copies: copies, intent: intent,
@@ -2628,22 +2673,13 @@ async function _prBoltzSubmit(copies, intent) {
   };
   var suffix = intent === 'aggregation' ? ' \u2014 self-dock x2'
              : copies > 1 ? ' \u2014 ' + copies + 'x homo-oligomer' : ' \u2014 monomer';
-  var body = { source: 'protein', parameters: params };
-  if (cds) {
-    var t = _prCdsTarget(cds);
-    body.protein_sequence = t.protein_seq;
-    body.name = (t.name || 'CDS') + suffix;
-    body.source_ref = t.ref;
-  } else {
-    body.protein_id = p.id;
-    body.name = (p.name || 'protein') + suffix;
-  }
+  var body = { source: 'protein', parameters: params, protein_id: p.id, name: (p.name || 'protein') + suffix };
   try {
     var job = await api('POST', '/api/boltz/submit', body);
     toast(job.dispatched ? 'Submitted and dispatched to the 3090' : 'Queued locally');
     try { _pr.boltzJobs = (await api('GET', '/api/boltz/jobs')).items || []; } catch (e) {}
-    if (!cds) { _prRenderDock(); }
-  } catch (e) { toast('Submit failed: ' + (e.message || e), true); }
+    _prRenderDock();
+  } catch (e) { toast('Submit failed: ' + apiErr(e).message, true); }
 }
 
 async function _prUploadStructure(id) {
@@ -2661,7 +2697,7 @@ async function _prUploadStructure(id) {
     _pr.structures = (await api('GET', '/api/protein/structures')).items || [];
     _prRenderDock();
     _prMountViewer(id);
-  } catch (e) { toast('Upload failed: ' + (e.message || e), true); }
+  } catch (e) { toast('Upload failed: ' + apiErr(e).message, true); }
 }
 
 async function _prPdbSuggest(id) {
@@ -2670,7 +2706,7 @@ async function _prPdbSuggest(id) {
     var d = await api('GET', '/api/protein/proteins/' + id + '/pdb-suggest');
     _prPdbHits = d.items || []; _prPdbTotal = d.total_hits || null;
     if (d.note) toast(d.note);
-  } catch (e) { _prPdbHits = []; toast('RCSB search failed: ' + (e.message || e), true); }
+  } catch (e) { _prPdbHits = []; toast('RCSB search failed: ' + apiErr(e).message, true); }
   _prRenderDock();
 }
 
@@ -2683,7 +2719,7 @@ async function _prPdbFetch(id, pdbId) {
     _pr.structures = (await api('GET', '/api/protein/structures')).items || [];
     _prRenderDock();
     _prMountViewer(id);
-  } catch (e) { toast('Fetch failed: ' + (e.message || e), true); }
+  } catch (e) { toast('Fetch failed: ' + apiErr(e).message, true); }
 }
 
 async function _prRefreshStats(id) {
@@ -2691,18 +2727,18 @@ async function _prRefreshStats(id) {
     var d = await api('POST', '/api/protein/stats/refresh', id ? { protein_id: Number(id) } : {});
     toast('Recomputed ' + d.updated + ' protein' + (d.updated === 1 ? '' : 's'));
     await _prReload();
-  } catch (e) { toast('Refresh failed: ' + (e.message || e), true); }
+  } catch (e) { toast('Refresh failed: ' + apiErr(e).message, true); }
 }
 
 async function _prDeleteProtein(id) {
   var p = _prById(id);
-  if (!confirm('Delete "' + (p ? p.name : id) + '"?')) return;
+  if (!(await uiConfirm('Delete "' + (p ? p.name : id) + '"?\n\nIts record links, structure files and thumbnail are removed with it. Boltz jobs are kept.', 'Delete'))) return;
   try {
     await api('DELETE', '/api/protein/proteins/' + id);
     if (Number(_pr.openId) === Number(id)) _pr.openId = null;
     toast('Deleted');
     await _prReload();
-  } catch (e) { toast('Delete failed: ' + (e.message || e), true); }
+  } catch (e) { toast('Delete failed: ' + apiErr(e).message, true); }
 }
 
 /* ── delegation ───────────────────────────────────────────────────────── */
@@ -2799,9 +2835,10 @@ function _prRootClick(ev) {
   else if (act === 'mod-del') {
     api('DELETE', '/api/protein/modules/' + btn.getAttribute('data-id')).then(function() {
       _prModules.items = null; return _prLoadModules();
-    }).catch(function(e) { toast('Delete failed: ' + (e.message || e), true); });
+    }).catch(function(e) { toast('Delete failed: ' + apiErr(e).message, true); });
   }
   else if (act === 'run-scan') _prRunCdsScan();
+  else if (act === 'families') _prFamilies();
   else if (act === 'cds-seq') {
     var key = btn.getAttribute('data-key');
     _prCds.seqFor = (_prCds.seqFor === key) ? null : key;
@@ -2810,11 +2847,6 @@ function _prRootClick(ev) {
   else if (act === 'cds-seg-show') {
     _prCds.seqFor = btn.getAttribute('data-key');
     _prCds.segByKey[btn.getAttribute('data-key')] = btn.getAttribute('data-aa');
-    renderProtein(content);
-  }
-  else if (act === 'cds-map-whole') {
-    _prCds.seqFor = btn.getAttribute('data-key');
-    _prCds.segByKey[btn.getAttribute('data-key')] = 'whole';
     renderProtein(content);
   }
   else if (act === 'cds-make') _prCreateFromCds(btn.getAttribute('data-key'));
@@ -2899,7 +2931,7 @@ function _prRootClick(ev) {
   else if (act === 'job-attach-go') _prJobAttach(id, (document.getElementById('pr-attach-' + id) || {}).value);
   else if (act === 'job-delete') {
     api('DELETE', '/api/boltz/jobs/' + id).then(function() { toast('Job deleted'); return _prReload(); })
-      .catch(function(e) { toast('Delete failed: ' + (e.message || e), true); });
+      .catch(function(e) { toast('Delete failed: ' + apiErr(e).message, true); });
   }
   else if (act === 'fold-launcher') {
     // Prefill with this protein when opened from a detail page, so a
@@ -2923,8 +2955,7 @@ function _prRootClick(ev) {
 
 function _prPanelAction(btn, act) {
   var id = btn.getAttribute('data-id');
-  if (act === 'cds-dock-close') { _prBoltzCds = null; _prClearDock(); }
-  else if (act === 'boltz-submit') _prBoltzSubmit(btn.getAttribute('data-copies'), btn.getAttribute('data-intent'));
+  if (act === 'boltz-submit') _prBoltzSubmit(btn.getAttribute('data-copies'), btn.getAttribute('data-intent'));
   else if (act === 'boltz-submit-custom') _prBoltzSubmit(Number((document.getElementById('pr-copies') || {}).value) || 2, 'multimer');
   else if (act === 'upload-structure') _prUploadStructure(id);
   else if (act === 'pdb-suggest') _prPdbSuggest(id);
@@ -2947,7 +2978,7 @@ function _prPanelAction(btn, act) {
       _pr.structures = (await api('GET', '/api/protein/structures')).items || [];
       _prRenderDock();
       if (_pr.openId) _prMountViewer(_pr.openId);
-    }).catch(function(e) { toast('Could not delete: ' + (e.message || e), true); });
+    }).catch(function(e) { toast('Could not delete: ' + apiErr(e).message, true); });
   }
 }
 
@@ -2985,6 +3016,8 @@ function _prStyles() {
   '.pr-card-name{display:block;width:100%;text-align:left;background:none;border:none;padding:0;font-family:inherit;font-weight:600;color:#4a3f35;font-size:.92rem;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
   '.pr-card-name:hover{color:#5b7a5e;text-decoration:underline}' +
   '.pr-card-sub{font-size:.71rem;color:#8a7f72;margin-top:.1rem}' +
+  // Spacing that was repeated inline. !important keeps the precedence an inline style had.
+  '.pr-mt4{margin-top:.4rem!important}.pr-mt5{margin-top:.5rem!important}.pr-mt6{margin-top:.6rem!important}.pr-hint-up{margin:-.3rem 0 .5rem!important}' +
   '.pr-ctree{border-top:1px solid #eee6d9;padding:.4rem .6rem .5rem;font-size:.72rem;display:flex;flex-direction:column;gap:.12rem;margin-top:auto}' +
   '.pr-ct{display:flex;align-items:baseline;gap:.35rem;min-width:0;color:#4a3f35}.pr-ct-a{color:#a89e8e;flex:none}' +
   '.pr-ct-n{background:none;border:none;padding:0;font:inherit;color:#4a3f35;cursor:pointer;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:0 1 auto}' +
@@ -3109,7 +3142,6 @@ function _prStyles() {
   '.pr-dlg-recs div{display:flex;justify-content:space-between;gap:.8rem;padding:.25rem .55rem;border-bottom:1px dotted #eee7dc;font-size:.8rem}.pr-dlg-recs span{color:#6b6054}' +
   '.pr-scan-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:1.2rem;align-items:start}' +
   '.pr-scan-row{display:flex;gap:.35rem;align-items:center;flex-wrap:wrap}' +
-  '.pr-scan-go{display:flex;flex-direction:column;gap:.4rem;justify-content:flex-start}' +
   '.pr-scan-summary{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;margin:0 0 .8rem;font-size:.8rem;color:#6b6054}' +
   '.pr-sum-n{font-family:"SF Mono",Monaco,Consolas,monospace;font-size:1.05rem;color:#4a3f35;font-weight:600}' +
   '.pr-sum-l{font-size:.62rem;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;margin-right:.6rem}' +

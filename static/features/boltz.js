@@ -12,17 +12,10 @@
 // button in its selection bar that opens the launcher with the region
 // already loaded, which is the same job with the selection made explicit.
 
-var _bz = { jobs: [], runner: null, detail: null };
-
-// Kept because other code may still call it; it now opens the launcher
-// rather than submitting blind.
-window._boltzSubmitFromCloning = function () {
-  if (typeof _clFoldSelection === 'function') { _clFoldSelection(); return; }
-  if (typeof openFoldLauncher === 'function') { openFoldLauncher(); return; }
-  toast('Fold launcher is not loaded', true);
-};
+var _bz = { jobs: [], runner: null, timer: null };
 
 async function renderBoltz(el) {
+  if (_bz.timer) { clearTimeout(_bz.timer); _bz.timer = null; }
   try { _bz.runner = await api('GET', '/api/boltz/runner'); } catch (e) { _bz.runner = null; }
   try { _bz.jobs = (await api('GET', '/api/boltz/jobs')).items || []; } catch (e) { _bz.jobs = []; }
 
@@ -49,40 +42,97 @@ async function renderBoltz(el) {
   h += '<div class="bz-actions">';
   h += '<span class="muted fl-hint">Ions and cofactors are ligands with a CCD code \u2014 Boltz has no separate ion type.</span>';
   h += '<span class="bz-sp"></span>';
+  h += '<span class="muted fl-hint" id="bz-go-hint"></span>';
   h += '<button class="fl-btn" data-bz="clear">Clear</button>';
   h += '<button class="fl-go" id="fl-inline-go" data-act="fl-submit" disabled>Continue and submit</button>';
   h += '</div></div>';
 
   // ── jobs
-  h += '<div class="bz-card"><div class="bz-card-h">Jobs<span class="muted fl-hint">' +
-       _bz.jobs.length + ' total</span></div>';
-  h += _bzRenderJobs();
-  h += '<div id="bz-detail"></div></div>';
+  h += '<div class="bz-card"><div id="bz-jobs">' + _bzJobsHTML() + '</div><div id="bz-detail"></div></div>';
 
   h += '</div>';
   el.innerHTML = h + _bzStyles();
 
   if (typeof _flRenderInline === 'function') _flRenderInline();
 
-  el.addEventListener('click', function(ev) {
-    var b = ev.target.closest('[data-bz]');
-    if (!b) return;
-    var a = b.getAttribute('data-bz');
-    if (a === 'refresh') renderBoltz(document.getElementById('content'));
-    else if (a === 'pop') { if (typeof openFoldLauncher === 'function') openFoldLauncher(); }
-    else if (a === 'clear') { _fl.entities = []; _flRenderInline(); }
-    else if (a === 'log') _bzShowLog(Number(b.getAttribute('data-id')));
-    else if (a === 'results') _bzShowResults(Number(b.getAttribute('data-id')));
-    else if (a === 'rerun') _bzRerun(Number(b.getAttribute('data-id')));
-    else if (a === 'del') _bzDelete(Number(b.getAttribute('data-id')));
-  });
+  // Bind to the page root THIS render just made. `el` is the long-lived content
+  // area: a listener added there on every render piled up, so one click ran
+  // the action once per render (16 log requests, 17 confirm dialogs).
+  var root = el.querySelector('.bz-page');
+  if (root) {
+    root.addEventListener('click', _bzOnClick);
+  }
+  // The builder (fold_launcher.js) enables and disables the submit button whenever it
+  // redraws, including after a lookup that finishes later; watch the button so the hint
+  // beside it always agrees with it.
+  var go = document.getElementById('fl-inline-go');
+  if (go && window.MutationObserver) new MutationObserver(_bzGoHint).observe(go, { attributes: true, attributeFilter: ['disabled'] });
+  _bzGoHint();
+  _bzSchedule();
 }
 
-function _bzChip(status) {
-  if (status === 'done') return 'ok';
-  if (status === 'error') return 'bad';
-  if (status === 'running' || status === 'waiting-gpu' || status === 'waking') return 'run';
-  return '';
+function _bzOnClick(ev) {
+  var b = ev.target.closest('[data-bz]');
+  if (!b) return;
+  var a = b.getAttribute('data-bz');
+  var id = Number(b.getAttribute('data-id'));
+  if (a === 'refresh') renderBoltz(document.getElementById('content'));
+  else if (a === 'pop') { if (typeof openFoldLauncher === 'function') openFoldLauncher(); }
+  else if (a === 'clear') { _fl.entities = []; _flRenderInline(); }
+  else if (a === 'log') _bzShowLog(id);
+  else if (a === 'results') _bzShowResults(id);
+  else if (a === 'rerun') _bzRerun(id);
+  else if (a === 'cancel') _bzCancel(id);
+  else if (a === 'del') _bzDelete(id);
+  else if (a === 'clear-finished') _bzClearFinished();
+}
+
+// Say why the submit button is disabled, instead of leaving it grey and silent.
+function _bzGoHint() {
+  var go = document.getElementById('fl-inline-go'), hint = document.getElementById('bz-go-hint');
+  if (!go || !hint || typeof _fl === 'undefined') return;
+  var why = !_fl.entities.length ? 'Add a protein, DNA, ligand or ion above to submit.' : (_fl.busy ? 'Submitting\u2026' : '');
+  hint.textContent = why;
+  go.title = why;
+}
+
+/* ── jobs table ─────────────────────────────────────────────────────────── */
+function _bzRunnerOn() { return !!(_bz.runner && _bz.runner.configured); }
+
+// Queued or running. A pending job counts only when a runner exists to pick it up;
+// with none it is just a saved YAML and nothing will change.
+function _bzActive(j) {
+  return j.status === 'waking' || j.status === 'waiting-gpu' || j.status === 'running' ||
+         (j.status === 'pending' && _bzRunnerOn());
+}
+
+// Re-read the jobs while any is active, so a status changes by itself. Only the jobs
+// table is redrawn, never the page, so a half-built job in the builder is not wiped.
+function _bzSchedule() {
+  if (_bz.timer) { clearTimeout(_bz.timer); _bz.timer = null; }
+  if (_bz.jobs.some(_bzActive)) _bz.timer = setTimeout(_bzPoll, 10000);
+}
+
+async function _bzPoll() {
+  _bz.timer = null;
+  if (!document.getElementById('bz-jobs')) return;      // the page was left: stop
+  await _bzRefreshJobs();
+}
+
+async function _bzRefreshJobs() {
+  try { _bz.jobs = (await api('GET', '/api/boltz/jobs')).items || []; } catch (e) { _bzSchedule(); return; }
+  var box = document.getElementById('bz-jobs');
+  if (box) box.innerHTML = _bzJobsHTML();
+  _bzSchedule();
+}
+
+function _bzIsFinished(j) { return j.status === 'done' || j.status === 'error' || j.status === 'cancelled'; }
+
+function _bzJobsHTML() {
+  var finished = _bz.jobs.filter(_bzIsFinished).length;
+  var h = '<div class="bz-card-h">Jobs<span class="muted fl-hint">' + _bz.jobs.length + ' total</span><span class="bz-sp"></span>';
+  if (finished) h += '<button class="fl-btn" data-bz="clear-finished" title="Remove finished jobs from this list. Result files are kept.">Clear finished (' + finished + ')</button>';
+  return h + '</div>' + _bzRenderJobs();
 }
 
 function _bzRunType(j) {
@@ -95,79 +145,146 @@ function _bzRunType(j) {
   return c > 1 ? c + '\u00d7 homo-oligomer' : 'monomer';
 }
 
+// created / updated are UTC without a zone marker.
+function _bzTime(ts) {
+  if (!ts) return null;
+  var t = Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(ts) ? ts : ts + 'Z');
+  return isNaN(t) ? null : t;
+}
+
+function _bzDur(ms) {
+  var s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return s + 's';
+  var m = Math.floor(s / 60);
+  return m < 60 ? m + 'm ' + (s % 60) + 's' : Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+}
+
+// Active jobs: how long since they were submitted. Done jobs: how long they took.
+function _bzElapsed(j) {
+  var a = _bzTime(j.created);
+  if (a === null) return '';
+  if (_bzActive(j)) return _bzDur(Date.now() - a);
+  var b = _bzTime(j.updated);
+  return (j.status === 'done' && b !== null) ? 'took ' + _bzDur(b - a) : '';
+}
+
+// The informative end of an error: for "Boltz failed: <stderr tail>" that is the last line.
+function _bzErrLine(err) {
+  var lines = String(err || '').split('\n').filter(function(l) { return l.trim(); });
+  var last = (lines[lines.length - 1] || '').trim();
+  return last.length > 160 ? last.slice(0, 159) + '\u2026' : last;
+}
+
 function _bzRenderJobs() {
   if (!_bz.jobs.length) return '<div class="muted fl-hint" style="padding:.6rem 0">No jobs yet.</div>';
   var h = '<div class="bz-table-wrap"><table class="bz-table"><thead><tr>' +
           '<th>#</th><th>Name</th><th>Run</th><th>Source</th><th>Size</th><th>Status</th><th></th>' +
           '</tr></thead><tbody>';
+  var runner = _bzRunnerOn();
   _bz.jobs.forEach(function(j) {
+    var active = _bzActive(j);
+    var cls = jobStatusClass(j.status) || (j.status === 'cancelled' ? 'off' : 'wait');
+    var label = j.status === 'waiting-gpu' ? 'queued' : (j.status || '');
+    var el = _bzElapsed(j);
     h += '<tr><td class="bz-id">' + j.id + '</td>';
-    h += '<td class="bz-name">' + esc(j.name || '') + '</td>';
+    h += '<td class="bz-name">' + esc(j.name || '') +
+         (j.error ? '<div class="bz-err" title="' + esc(String(j.error).slice(0, 500)) + '">' + esc(_bzErrLine(j.error)) + '</div>' : '') + '</td>';
     h += '<td>' + esc(_bzRunType(j)) + '</td>';
     h += '<td class="muted">' + esc(j.source || '') + (j.source_ref ? ' \u00b7 ' + esc(j.source_ref) : '') + '</td>';
     h += '<td>' + ((j.protein_sequence || '').length || '\u2014') + (j.protein_sequence ? ' aa' : '') + '</td>';
-    h += '<td><span class="bz-pill ' + _bzChip(j.status) + '">' + esc(j.status || '') + '</span>';
-    if (j.error) h += '<span class="bz-pill bad" title="' + esc(j.error.slice(0, 300)) + '">!</span>';
-    h += '</td>';
+    h += '<td><span class="bz-pill ' + cls + '"' + (j.status === 'waiting-gpu' ? ' title="Waiting for another fold or the LLM to release the GPU"' : '') + '>' + esc(label) + '</span>' +
+         (el ? '<span class="bz-el">' + esc(el) + '</span>' : '') + '</td>';
     h += '<td class="bz-acts"><a class="fl-btn" href="/api/boltz/jobs/' + j.id + '/yaml">YAML</a>';
     if (j.protein_sequence) h += '<a class="fl-btn" href="/api/boltz/jobs/' + j.id + '/fasta">FASTA</a>';
     h += '<button class="fl-btn" data-bz="log" data-id="' + j.id + '">Log</button>';
     if (j.status === 'done') h += '<button class="fl-btn" data-bz="results" data-id="' + j.id + '">Results</button>';
-    if (j.status === 'pending' || j.status === 'error') h += '<button class="fl-btn" data-bz="rerun" data-id="' + j.id + '">Re-run</button>';
-    h += '<button class="fl-btn bz-del" data-bz="del" data-id="' + j.id + '">\u00d7</button></td></tr>';
+    if (runner && (j.status === 'pending' || j.status === 'error' || j.status === 'cancelled')) h += '<button class="fl-btn" data-bz="rerun" data-id="' + j.id + '">Re-run</button>';
+    if (active) h += '<button class="fl-btn bz-cancel" data-bz="cancel" data-id="' + j.id + '" title="Stop this job. A running one is stopped on the workstation.">Cancel</button>';
+    else h += '<button class="fl-btn bz-del" data-bz="del" data-id="' + j.id + '" title="Delete this job" aria-label="Delete job ' + j.id + '">\u00d7</button>';
+    h += '</td></tr>';
   });
   return h + '</tbody></table></div>';
 }
 
-async function _bzShowLog(id) {
+// Fill the details box under the jobs table: a loading line, then the rows the loader
+// returns, an "empty" line when it returns nothing, or an error line if it throws.
+// Shared by the log and results panels.
+async function _bzFillBox(loadingText, emptyText, errorText, loader) {
   var box = document.getElementById('bz-detail');
   if (!box) return;
-  box.innerHTML = '<div class="muted fl-hint">Loading log\u2026</div>';
+  box.innerHTML = '<div class="muted fl-hint">' + loadingText + '</div>';
   try {
+    var html = await loader();
+    box.innerHTML = html || '<div class="muted fl-hint">' + emptyText + '</div>';
+  } catch (e) { box.innerHTML = '<div class="muted fl-hint">' + errorText + '</div>'; }
+}
+
+function _bzShowLog(id) {
+  return _bzFillBox('Loading log\u2026', 'No log entries for job ' + id + '.', 'Could not load the log.', async function() {
     var d = await api('GET', '/api/boltz/jobs/' + id + '/log');
     var items = d.items || [];
-    if (!items.length) { box.innerHTML = '<div class="muted fl-hint">No log entries for job ' + id + '.</div>'; return; }
+    if (!items.length) return '';
     var h = '<div class="bz-log"><div class="bz-card-h">Job ' + id + ' log</div>';
     items.forEach(function(e) {
       h += '<div class="bz-log-l ' + esc(e.level || 'info') + '"><span class="bz-ts">' +
            esc((e.ts || '').slice(11, 19)) + '</span>' + esc(e.message || '') + '</div>';
     });
-    box.innerHTML = h + '</div>';
-  } catch (e) { box.innerHTML = '<div class="muted fl-hint">Could not load the log.</div>'; }
+    return h + '</div>';
+  });
 }
 
-async function _bzShowResults(id) {
-  var box = document.getElementById('bz-detail');
-  if (!box) return;
-  box.innerHTML = '<div class="muted fl-hint">Loading results\u2026</div>';
-  try {
+function _bzShowResults(id) {
+  return _bzFillBox('Loading results\u2026', 'No result files for job ' + id + '.', 'Could not load results.', async function() {
     var d = await api('GET', '/api/boltz/jobs/' + id + '/results');
     var items = d.items || d.files || [];
-    if (!items.length) { box.innerHTML = '<div class="muted fl-hint">No result files for job ' + id + '.</div>'; return; }
+    if (!items.length) return '';
     var h = '<div class="bz-log"><div class="bz-card-h">Job ' + id + ' results <span class="muted fl-hint">' +
             esc(d.location || '') + '</span></div><div class="bz-files">';
     items.forEach(function(f) {
       var rel = (typeof f === 'string') ? f : (f.path || f.name || '');
       if (rel) h += '<a class="fl-btn" href="/api/boltz/jobs/' + id + '/results/' + encodeURI(rel) + '">' + esc(rel) + '</a>';
     });
-    box.innerHTML = h + '</div></div>';
-  } catch (e) { box.innerHTML = '<div class="muted fl-hint">Could not load results.</div>'; }
+    return h + '</div></div>';
+  });
 }
 
 async function _bzRerun(id) {
   try {
     await api('POST', '/api/boltz/jobs/' + id + '/rerun');
     toast('Job ' + id + ' re-dispatched');
-    renderBoltz(document.getElementById('content'));
-  } catch (e) { toast('Re-run failed: ' + (e.message || e), true); }
+    await _bzRefreshJobs();
+  } catch (e) { toast('Re-run failed: ' + apiErr(e).message, true); }
+}
+
+async function _bzCancel(id) {
+  if (!(await uiConfirm('Cancel job ' + id + '?\n\nA queued job will not start. A running job is stopped on the workstation.', 'Cancel job'))) return;
+  try {
+    await api('POST', '/api/boltz/jobs/' + id + '/cancel');
+    toast('Job ' + id + ' cancelled');
+    await _bzRefreshJobs();
+  } catch (e) { toast('Cancel failed: ' + apiErr(e).message, true); }
 }
 
 async function _bzDelete(id) {
-  if (!confirm('Delete job ' + id + '?')) return;
+  if (!(await uiConfirm('Delete job ' + id + '?\n\nThe job and its log are removed from this list. Result files are kept.', 'Delete'))) return;
   try {
     await api('DELETE', '/api/boltz/jobs/' + id);
-    renderBoltz(document.getElementById('content'));
-  } catch (e) { toast('Delete failed: ' + (e.message || e), true); }
+    await _bzRefreshJobs();
+  } catch (e) { toast('Delete failed: ' + apiErr(e).message, true); }
+}
+
+async function _bzClearFinished() {
+  var list = _bz.jobs.filter(_bzIsFinished);
+  if (!list.length) return;
+  var n = function(st) { return list.filter(function(j) { return j.status === st; }).length; };
+  if (!(await uiConfirm('Remove ' + list.length + ' finished job' + (list.length === 1 ? '' : 's') + ' from this list?\n\n' +
+        n('done') + ' done, ' + n('error') + ' failed, ' + n('cancelled') + ' cancelled. Queued and running jobs are not touched, and result files are kept.', 'Remove them'))) return;
+  var failed = 0;
+  for (var i = 0; i < list.length; i++) {
+    try { await api('DELETE', '/api/boltz/jobs/' + list[i].id); } catch (e) { failed++; }
+  }
+  toast('Removed ' + (list.length - failed) + ' job' + (list.length - failed === 1 ? '' : 's') + (failed ? ' \u00b7 ' + failed + ' could not be removed' : ''), failed > 0);
+  await _bzRefreshJobs();
 }
 
 function _bzStyles() {
@@ -195,6 +312,11 @@ function _bzStyles() {
   '.bz-pill.ok{background:#e9f0e8;color:#4a6b4d;border-color:#cfe0cd}' +
   '.bz-pill.bad{background:#f6ece7;color:#8a5b4a;border-color:#e6d2c7}' +
   '.bz-pill.run{background:#e8eef5;color:#41607f;border-color:#ccdae8}' +
+  '.bz-pill.wait{background:#f6f0df;color:#7a6a3a;border-color:#e6dcb8}' +
+  '.bz-pill.off{background:#efede8;color:#9a9186;border-color:#e0dbd1;text-decoration:line-through}' +
+  '.bz-err{font-weight:400;font-size:.72rem;color:#8a5b4a;margin-top:.15rem;max-width:34rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
+  '.bz-el{color:#9a9186;font-size:.7rem;margin-left:.3rem;white-space:nowrap}' +
+  '.bz-cancel:hover{color:#c0392b;border-color:#c0392b}' +
   '.bz-acts{display:flex;gap:.25rem;flex-wrap:wrap;align-items:center}' +
   '.bz-acts .fl-btn{text-decoration:none;display:inline-block}' +
   '.bz-del{color:#b3a695}.bz-del:hover{color:#c0392b}' +

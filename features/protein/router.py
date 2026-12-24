@@ -120,20 +120,7 @@ DNA_KINDS = {
 }
 DNA_OPTION_KINDS = ["part", "gblock", "plasmid", "kitpart"]
 
-CODON_TO_AA = {
-    'TTT': 'F', 'TTC': 'F', 'TTA': 'L', 'TTG': 'L', 'CTT': 'L', 'CTC': 'L',
-    'CTA': 'L', 'CTG': 'L', 'ATT': 'I', 'ATC': 'I', 'ATA': 'I', 'ATG': 'M',
-    'GTT': 'V', 'GTC': 'V', 'GTA': 'V', 'GTG': 'V', 'TCT': 'S', 'TCC': 'S',
-    'TCA': 'S', 'TCG': 'S', 'CCT': 'P', 'CCC': 'P', 'CCA': 'P', 'CCG': 'P',
-    'ACT': 'T', 'ACC': 'T', 'ACA': 'T', 'ACG': 'T', 'GCT': 'A', 'GCC': 'A',
-    'GCA': 'A', 'GCG': 'A', 'TAT': 'Y', 'TAC': 'Y', 'TAA': '*', 'TAG': '*',
-    'CAT': 'H', 'CAC': 'H', 'CAA': 'Q', 'CAG': 'Q', 'AAT': 'N', 'AAC': 'N',
-    'AAA': 'K', 'AAG': 'K', 'GAT': 'D', 'GAC': 'D', 'GAA': 'E', 'GAG': 'E',
-    'TGT': 'C', 'TGC': 'C', 'TGA': '*', 'TGG': 'W', 'CGT': 'R', 'CGC': 'R',
-    'CGA': 'R', 'CGG': 'R', 'AGT': 'S', 'AGC': 'S', 'AGA': 'R', 'AGG': 'R',
-    'GGT': 'G', 'GGC': 'G', 'GGA': 'G', 'GGG': 'G',
-}
-START_CODONS = ("ATG", "GTG", "TTG")
+from features.protein.dna_utils import CODON_TO_AA, START_CODONS, clean_dna as _clean_dna, revcomp_dna as _revcomp_dna
 
 # Average isotopic residue masses (Da) — the mass of the residue in a
 # chain, i.e. amino acid minus water. Chain MW = sum + one water.
@@ -155,15 +142,10 @@ def _table_exists(conn, name):
         (name,)).fetchone() is not None
 
 
-_COMPLEMENT = str.maketrans("ACGTRYKMBVDHNacgtrykmbvdhn", "TGCAYRMKVBHDNtgcayrmkvbhdn")
 
 
-def _revcomp_dna(seq):
-    return _clean_dna(seq).translate(_COMPLEMENT)[::-1]
 
 
-def _clean_dna(seq):
-    return "".join(ch for ch in (seq or "").upper() if ch.isalpha()).replace("U", "T")
 
 
 def _parse_gb_file(path):
@@ -270,8 +252,14 @@ def _translate_from_start(seq, coding_start=None, coding_end=None, exact=False):
         return {"ok": False, "protein": "",
                 "warnings": ["No start codon (ATG/GTG/TTG) found in the coding region."],
                 "dna_used": region, "coding_start": start_idx + 1, "coding_end": end_idx}
-    if codon != "ATG":
+    if codon != "ATG" and not exact:
+        # exact means the first codon is simply codon 1 (a Met-less protein, or a gBlock whose
+        # start codon comes from the assembly), so it is not a start codon to criticise
         warnings.append("Non-canonical start codon %s (ATG preferred)." % codon)
+    if not exact and coding_start is not None and pos > 0:
+        warnings.append("Translation starts at the first start codon, %d base%s into the region (frame %d), "
+                        "not at the region's first base. If the region begins inside the gene, translate it "
+                        "from its first base instead." % (pos, "" if pos == 1 else "s", (pos % 3) + 1))
     aa = []
     stop_pos = None
     i = pos
@@ -397,7 +385,11 @@ def _translation_for_row(row):
     # the sequence is reverse-complemented and the span is mirrored onto the
     # new coordinate frame: forward [s, e] becomes [L-e+1, L-s+1].
     cstart, cend = row.get("coding_start"), row.get("coding_end")
-    exact = bool(row.get("span_exact"))
+    # A gBlock has no start codon of its own: the BsaI overhang it is assembled
+    # into supplies it. So when a region is given on a gBlock, the region starts
+    # at codon 1 and nothing is searched for. (A plasmid keeps the start-codon
+    # search and check, because there the start codon is expected to be present.)
+    exact = bool(row.get("span_exact")) or (row.get("dna_kind") == "gblock" and bool(cstart or cend))
     # A CDS across the origin of a circular record is stored with
     # coding_start > coding_end (e.g. 2951..60). Join the two pieces in
     # forward orientation, then translate that as an ordinary span.
@@ -511,7 +503,7 @@ def _compare_proteins(ref, cand):
     else:
         aln = _aligner().align(a, b)[0]
         tb, qb = aln.aligned
-        matches, muts, indel_notes = 0, [], []
+        matches, muts = 0, []
         for (ts, te), (qs, qe) in zip(tb, qb):
             for k in range(te - ts):
                 x, y = a[ts + k], b[qs + k]
@@ -930,8 +922,27 @@ def delete_protein(protein_id: int):
         par = conn.execute("SELECT parent_id FROM proteins WHERE id=?", (protein_id,)).fetchone()
         conn.execute("UPDATE proteins SET parent_id=? WHERE parent_id=?",
                      ((par["parent_id"] if par else None), protein_id))
+        # Everything that hangs off the protein goes with it. Before, its links,
+        # structure rows and files were left behind for a protein that no longer
+        # existed. Boltz jobs are kept (they are results); they just lose the pointer.
+        stored = [r["stored_name"] for r in conn.execute(
+            "SELECT stored_name FROM protein_structures WHERE protein_id=?", (protein_id,)).fetchall()]
+        conn.execute("DELETE FROM protein_structures WHERE protein_id=?", (protein_id,))
+        if _table_exists(conn, "protein_links"):
+            conn.execute("DELETE FROM protein_links WHERE protein_id=?", (protein_id,))
+        if _table_exists(conn, "boltz_jobs"):
+            conn.execute("UPDATE boltz_jobs SET protein_id=NULL WHERE protein_id=?", (protein_id,))
         conn.execute("DELETE FROM proteins WHERE id=?", (protein_id,))
         conn.commit()
+    # Files last, after the rows are gone, so a failure here leaves only a stray file.
+    for name in stored + [None]:
+        path = os.path.join(PROTEIN_FILES_DIR, name) if name else _thumb_path(protein_id)
+        try:
+            if name is None or name:
+                if os.path.isfile(path):
+                    os.remove(path)
+        except OSError:
+            pass
     return {"ok": True}
 
 
@@ -971,6 +982,9 @@ def translate_dna_component(kind: str, dna_id: Optional[int] = None, coding_star
         raise HTTPException(404, "DNA component not found")
     # Coordinates are always forward; a minus-strand region is mirrored onto
     # the reverse complement, the same convention the proteins table uses.
+    # (cstart / cend used to be set only in the minus-strand branch, so any
+    # region on the forward strand crashed with an UnboundLocalError.)
+    cstart, cend = coding_start, coding_end
     if int(strand or 1) == -1:
         comp = dict(comp)
         fwd = _clean_dna(comp.get("sequence") or "")
@@ -980,7 +994,8 @@ def translate_dna_component(kind: str, dna_id: Optional[int] = None, coding_star
         if coding_start is not None and coding_end is not None and L:
             cstart, cend = L - int(coding_end) + 1, L - int(coding_start) + 1
     if coding_start or coding_end:
-        tr = _translate_from_start(comp["sequence"], cstart, cend)
+        # gBlock: no start codon of its own (see _translation_for_row), so codon 1 is the region's first base
+        tr = _translate_from_start(comp["sequence"], cstart, cend, exact=(kind or "").lower() == "gblock")
     elif comp.get("cds_sequence"):
         tr = _translate_from_start(comp["cds_sequence"])
         if tr.get("ok"):
@@ -1286,6 +1301,7 @@ def pdb_fetch(protein_id: int, body: PdbFetch):
 
 from features.protein import cds_scan as _cds
 from features.protein import modules as _mods
+from features.protein import families as _fam
 
 # Which tables can be scanned or searched, and how to reach their sequence.
 # Mirrors DNA_KINDS but adds the circular flag and the .gb path, both of
@@ -1296,6 +1312,11 @@ _SCAN_KINDS = {
     "gblock":  {"table": "gblocks", "seq_col": "sequence", "gb": "gblock", "circular": False},
     "part":    {"table": "parts", "seq_col": "sequence", "gb": "part", "circular": False},
 }
+
+# Kinds read from stop to stop with no start codon required (see cds_scan.frame_segments):
+# a gBlock has no start codon of its own, because the BsaI overhang it is assembled into
+# supplies it. Add "part" / "kitpart" here if they are assembly pieces that behave the same.
+FRAME_SCAN_KINDS = {"gblock"}
 
 
 def _scan_records(conn, kinds):
@@ -1328,6 +1349,7 @@ def _scan_records(conn, kinds):
                 # "use"; parts/kit_parts use "description".
                 "use": r.get("use") or "",
                 "description": r.get("description") or "",
+                "created": r.get("created") or "",
                 "notes": r.get("notes") or "",
             })
     return rows
@@ -1406,7 +1428,10 @@ def cds_scan(body: CdsScanRequest):
             continue
         found = _cds.collect_cds(rec, min_aa=min_aa,
                                  include_unannotated=bool(body.include_unannotated),
-                                 suppress_overlapping=bool(body.suppress_overlapping))
+                                 suppress_overlapping=bool(body.suppress_overlapping),
+                                 # only as a search target: as a source it would offer the
+                                 # overhang's first codons as part of a new protein
+                                 frame_scan=rec["kind"] in FRAME_SCAN_KINDS and rec["kind"] not in sources)
         by_record[(rec["kind"], rec["id"])] = found
         # Only target kinds go into the catalogue that matches are drawn
         # from; a source-only kind is still scanned but never matched against.
@@ -1571,7 +1596,6 @@ def cds_scan(body: CdsScanRequest):
                                    (by_key.get((first_kind_of(g), first_id_of(g))) or {}).get("use"),
                                    (by_key.get((first_kind_of(g), first_id_of(g))) or {}).get("description")])),
             module_lib)
-        src_row = by_key.get((first_kind_of(g), first_id_of(g))) or {}
         gblocks = sorted(_gblocks_for(g.get("group_key") or ""), key=lambda x: x["name"])
         gb_noted = [x for x in gblocks if x["use"]]
         suggested = _mods.suggest_poi_name(
@@ -2570,7 +2594,7 @@ def gb_revert(revision_id: int):
     with get_db() as conn:
         try:
             row = _gbh.revert(conn, revision_id)
-        except ValueError as e:
+        except ValueError:
             raise HTTPException(404, "Revision not found")
         conn.commit()
     return {"ok": True, "kind": row["kind"], "dna_id": row["dna_id"],
@@ -3161,6 +3185,106 @@ class FindVariantsBody(BaseModel):
     include_mutants: Optional[bool] = True
 
 
+class FamiliesBody(BaseModel):
+    kinds: Optional[list] = None            # default plasmid + gblock
+    min_part_aa: Optional[int] = 50         # shortest part worth reporting
+    common_threshold: Optional[int] = 4     # plasmids carrying a part that no gBlock has => backbone, hidden
+    show_in_library: Optional[bool] = True  # parts already saved are listed too, so they can be linked
+
+
+@router.post("/protein/families")
+def protein_families(body: FamiliesBody):
+    """READ-ONLY preview: the parts of every construct, grouped into families (a WT and what
+    hangs off it). See features/protein/families.py for the rules. Nothing is saved; the
+    browser adds what the person ticks, through /protein/adopt."""
+    kinds = [k for k in (body.kinds or ["plasmid", "gblock"]) if k in _SCAN_KINDS]
+    min_part = max(20, min(2000, int(body.min_part_aa or 50)))
+    with get_db() as conn:
+        _ensure_stat_columns(conn)
+        _modules_ready(conn)
+        conn.commit()
+        module_lib = _mods.load_modules(conn)
+        records = _scan_records(conn, kinds)
+        lib = [dict(r) for r in conn.execute(
+            "SELECT id, name, protein_seq FROM proteins WHERE protein_seq != ''").fetchall()]
+    by_key = {(r["kind"], r["id"]): r for r in records}
+
+    parts, scanned = [], 0
+    for rec in records:
+        if not rec["has_sequence"]:
+            continue
+        scanned += 1
+        for e in _cds.collect_cds(rec, min_aa=min_part, include_unannotated=True,
+                                  frame_scan=rec["kind"] in FRAME_SCAN_KINDS):
+            d = _mods.decompose(e["protein"], module_lib)
+            for seg in d.get("segments") or []:
+                if seg.get("length", 0) < min_part or not seg.get("protein"):
+                    continue
+                gs, ge = _cds.genomic_span_for_aa(e.get("start"), e.get("end"), e.get("strand", 1),
+                                                  seg["start"], seg["end"], wraps=bool(e.get("wraps")))
+                if not gs:
+                    continue
+                parts.append({"kind": rec["kind"], "id": rec["id"], "name": rec["name"], "created": rec.get("created") or "",
+                              "project": rec.get("project") or "", "use": rec.get("use") or "",
+                              "description": rec.get("description") or "", "protein": seg["protein"],
+                              "start": gs, "end": ge, "strand": e.get("strand", 1),
+                              "architecture": d.get("architecture") or "", "cds_name": e.get("name") or ""})
+    out = _fam.build_families(
+        parts, near_fn=lambda a, b: _near_duplicate(a, b), hide_threshold=int(body.common_threshold or 0))
+
+    def in_library(text):
+        k = _mods.met_key(text)
+        for lp in lib:
+            if _mods.met_key(lp["protein_seq"]) == k:
+                return {"id": lp["id"], "name": lp["name"]}
+        return None
+
+    def name_options(member):
+        recs = [by_key.get((o["kind"], o["id"])) or {} for o in member["occurrences"]]
+        recs.sort(key=lambda r: (0 if r.get("kind") == "gblock" else 1, r.get("created") or "", r.get("id") or 0))
+        # The earliest record's own note, tags dropped, first: that is where the protein was
+        # named. Then the words the notes share, then each record's note.
+        names = []
+        suggested = _mods.suggest_poi_name(recs[:6], "", module_lib)
+        for cand in [_mods.clean_name(r.get("use") or r.get("description") or "", module_lib) for r in recs[:1]] + \
+                    [suggested] + [_mods.clean_name(r.get("use") or r.get("description") or "", module_lib) for r in recs[1:]]:
+            if cand and cand not in names:
+                names.append(cand)
+        return names
+
+    for fam in out["families"]:
+        wt = fam["wt"]
+        wt["library"] = in_library(wt["protein"])
+        wt["name_options"] = name_options(wt)
+        wt["suggested_name"] = (wt["name_options"] or [""])[0]
+        for m in fam["mutants"]:
+            m["library"] = in_library(m["protein"])
+            base = wt["suggested_name"]
+            m["suggested_name"] = ("%s %s" % (base, m["mutations"]) if base and m["mutations"] else
+                                   ((m["name_options"] if "name_options" in m else name_options(m)) or [""])[0])
+            m["name_options"] = [m["suggested_name"]] + [n for n in name_options(m) if n != m["suggested_name"]]
+    out.update({"records_scanned": scanned, "parts": len(parts), "common_threshold": int(body.common_threshold or 0)})
+    return out
+
+
+def _trim_to_protein(entry, poi):
+    """A stop-to-stop segment from a gBlock can begin with a few codons of overhang before
+    the protein. Move the segment's start to where `poi` begins, so decompose sees the
+    protein at position 1. Returns a trimmed copy of the entry, or None when the protein
+    is not in it (see cds_scan.trim_to_reference)."""
+    off = _cds.trim_to_reference(entry["protein"], poi)
+    if off is None:
+        return None
+    out = dict(entry)
+    out["protein"] = entry["protein"][off:]
+    out["aa_len"] = len(out["protein"])
+    if entry.get("strand", 1) == -1:
+        out["end"] = entry["end"] - 3 * off
+    else:
+        out["start"] = entry["start"] + 3 * off
+    return out
+
+
 @router.post("/protein/proteins/{protein_id}/find-variants")
 def find_variants(protein_id: int, body: FindVariantsBody):
     """Search the DNA manager for records that carry this exact protein,
@@ -3191,7 +3315,12 @@ def find_variants(protein_id: int, body: FindVariantsBody):
         if not rec["has_sequence"]:
             continue
         scanned += 1
-        for e in _cds.collect_cds(rec, min_aa=max(10, len(poi)), include_unannotated=True):
+        for e in _cds.collect_cds(rec, min_aa=max(10, len(poi)), include_unannotated=True,
+                                  frame_scan=rec["kind"] in FRAME_SCAN_KINDS):
+            if "frame_scan" in e.get("sources", []):
+                e = _trim_to_protein(e, poi)
+                if e is None:
+                    continue
             if e["aa_len"] < len(poi) - 1:
                 continue
             loc = None

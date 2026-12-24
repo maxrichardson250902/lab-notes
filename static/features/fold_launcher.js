@@ -374,7 +374,7 @@ async function _flLoadTargets() {
     _fl.targets = await api('GET', '/api/protein/fold-targets?q=' + encodeURIComponent(_fl.q || ''));
   } catch (e) {
     _fl.targets = { proteins: [], dna: [] };
-    _fl.note = 'Could not load the library: ' + (e.message || e);
+    _fl.note = 'Could not load the library: ' + apiErr(e).message;
   }
   _flRender();
 }
@@ -385,7 +385,7 @@ async function _flPickDna(kind, id) {
     _fl.tab = 'dna';
   } catch (e) {
     _fl.dna = null;
-    _fl.note = 'Could not load that record: ' + (e.message || e);
+    _fl.note = 'Could not load that record: ' + apiErr(e).message;
   }
   _flRender();
 }
@@ -401,7 +401,7 @@ async function _flTranslateRegion(start, end, strand, quiet) {
     _flAdd({ type: 'protein', sequence: tr.protein,
              label: (d.name || d.kind) + ' ' + start + '-' + end + (Number(strand) === -1 ? ' (\u2212)' : '') });
     if ((tr.warnings || []).length && !quiet) _fl.note = tr.warnings[0];
-  } catch (e) { _fl.note = 'Translate failed: ' + (e.message || e); _flRender(); }
+  } catch (e) { _fl.note = 'Translate failed: ' + apiErr(e).message; _flRender(); }
 }
 
 async function _flSubmit() {
@@ -440,7 +440,7 @@ async function _flSubmit() {
     }
   } catch (e) {
     _fl.busy = false;
-    _fl.note = 'Submit failed: ' + (e.message || e);
+    _fl.note = 'Submit failed: ' + apiErr(e).message;
     _flRender();
   }
 }

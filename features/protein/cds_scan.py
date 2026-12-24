@@ -47,11 +47,6 @@ def _lazy_cloning():
     return find_orfs, _reverse_complement, _translate_seq
 
 
-def revcomp(seq):
-    _, rc, _ = _lazy_cloning()
-    return rc(seq)
-
-
 # ── stage 1: collecting coding sequences ─────────────────────────────────────
 
 def annotated_cds(path):
@@ -160,8 +155,88 @@ def open_orfs(seq, min_aa):
     return out
 
 
+BSAI_FWD, BSAI_REV = "GGTCTC", "GAGACC"      # the site, and the same site read on the other strand
+
+
+def bsai_region(seq):
+    """(start, end), 0-based, of the stretch of a gBlock that ends up in the construct, or
+    None when there is no BsaI site.
+
+    BsaI cuts one base beyond its site and leaves a four-base overhang, so what is ligated
+    in runs from just after "GGTCTC" plus one spacer base, to just before the spacer base in
+    front of "GAGACC". Everything outside that is vector-side junk that is cut away. With
+    only one site, the region runs from it to that end of the record."""
+    s = (seq or "").upper()
+    first_fwd, last_rev = s.find(BSAI_FWD), s.rfind(BSAI_REV)
+    if first_fwd < 0 and last_rev < 0:
+        return None
+    start = first_fwd + len(BSAI_FWD) + 1 if first_fwd >= 0 else 0
+    end = last_rev - 1 if last_rev >= 0 else len(s)
+    if end - start < 12:
+        return None
+    return start, end
+
+
+def frame_segments(seq, min_aa, region=None):
+    """Stop-free stretches of a LINEAR record, read in all six frames, with NO start
+    codon required.
+
+    A gBlock has no start codon of its own: the BsaI overhang it is assembled into
+    supplies it. A search that begins at ATG/GTG/TTG therefore either misses such a gene
+    or finds only the part after its first internal start codon (measured: 80 of 150
+    residues). Reading each frame from stop to stop finds all of it. A segment runs from
+    just after the previous stop (or the start of the record) to the next stop (or the end
+    of the record), so it can begin with a few codons of overhang; callers locate the
+    protein inside it.
+
+    Returns dicts like open_orfs: protein, start (0-based, forward), end, direction."""
+    _, rc, translate = _lazy_cloning()
+    seq = (seq or "").upper()
+    r0, r1 = region if region else (0, len(seq))
+    seq = seq[r0:r1]
+    n = len(seq)
+    out = []
+    for direction, s in ((1, seq), (-1, rc(seq) if n else "")):
+        for frame in range(3):
+            nt = s[frame:n - (n - frame) % 3]
+            if len(nt) < 3 * min_aa:
+                continue
+            prot = translate(nt)
+            at = 0
+            for j in range(len(prot) + 1):
+                if j == len(prot) or prot[j] == "*":
+                    if j - at >= min_aa:
+                        a, b = frame + at * 3, frame + j * 3
+                        out.append({"protein": prot[at:j],
+                                    "start": r0 + (a if direction == 1 else n - b),
+                                    "end": r0 + (b if direction == 1 else n - a),
+                                    "direction": direction})
+                    at = j + 1
+    return out
+
+
+def trim_to_reference(prot, ref, max_offset=15, max_diff=0.1):
+    """How many residues of overhang sit in front of `ref` inside `prot`, or None.
+
+    A stop-to-stop segment (frame_segments) can begin with a few codons of the BsaI
+    overhang before the protein. Exact match first; otherwise the offset (0..max_offset)
+    with the fewest differing residues, accepted when at most `max_diff` of them differ."""
+    core = ref[1:] if ref[:1] == "M" else ref
+    if not core:
+        return None
+    off = prot.find(core)
+    if off >= 0:
+        return off
+    best = None
+    for o in range(0, min(max_offset, max(0, len(prot) - len(core))) + 1):
+        diff = sum(1 for a, b in zip(core, prot[o:o + len(core)]) if a != b)
+        if best is None or diff < best[1]:
+            best = (o, diff)
+    return best[0] if best and best[1] <= max_diff * len(core) else None
+
+
 def collect_cds(record, min_aa=50, include_unannotated=True, max_orfs=200,
-                suppress_overlapping=True):
+                suppress_overlapping=True, frame_scan=False):
     """All coding sequences in one DNA record.
 
     `record` needs: kind, id, name, sequence, circular, gb_path.
@@ -290,6 +365,42 @@ def collect_cds(record, min_aa=50, include_unannotated=True, max_orfs=200,
                  "issues": ["No stop codon — reads through to the end of the "
                             "record, which is normal for a Golden Gate insert "
                             "that continues into a vector-encoded tag."]})
+
+    # Linear records that have no start codon of their own (gBlocks): read stop to stop.
+    if frame_scan and include_unannotated and seq and not record.get("circular"):
+        segs = []
+        for sg in frame_segments(seq, min_aa, region=bsai_region(seq)):
+            span = max(1, sg["end"] - sg["start"])
+            if sum(_overlaps(sg["start"], sg["end"], a0, a1) for a0, a1 in annotated_spans) >= 0.5 * span:
+                continue                       # the file already annotates this gene
+            segs.append(sg)
+        # The same DNA read in another frame or on the other strand also gives stop-free
+        # stretches. Keep the longest and drop any that mostly lies across a longer one.
+        segs.sort(key=lambda sg: -len(sg["protein"]))
+        chosen = []
+        for sg in segs:
+            span = max(1, sg["end"] - sg["start"])
+            if sum(_overlaps(sg["start"], sg["end"], c["start"], c["end"]) for c in chosen) >= 0.5 * span:
+                continue
+            chosen.append(sg)
+        segs = chosen
+        # A hit that starts at an internal start codon is the same gene as a segment that
+        # contains it, so the segment replaces it instead of sitting beside it.
+        strand_of = lambda sg: -1 if sg["direction"] == -1 else 1
+        kept = [r for r in results
+                if r["sources"] == ["annotation"] or not any(
+                    strand_of(sg) == r["strand"] and r["protein"].rstrip("*") in sg["protein"] for sg in segs)]
+        results[:] = kept
+        seen.clear()
+        seen.update({r["protein"]: i for i, r in enumerate(results)})
+        for sg in segs:
+            strand = strand_of(sg)
+            fwd = seq[sg["start"]:sg["end"]]
+            add({"name": "", "protein": sg["protein"], "nt": fwd if strand == 1 else rc(fwd), "strand": strand,
+                 "start": sg["start"] + 1, "end": sg["end"], "aa_len": len(sg["protein"]),
+                 "sources": ["frame_scan"], "wraps": False,
+                 "issues": ["No start codon: read from stop to stop. A gBlock has no start codon of its own; "
+                            "the BsaI overhang it is assembled into supplies it."]})
 
     for i, r in enumerate(results):
         r["cds_index"] = i
@@ -516,6 +627,15 @@ def match_cds(reference, catalogue, max_subs=25, max_matches=40, min_identity=70
             continue
         cand_prot = cand["protein"]
         cand_nt = cand.get("nt") or ""
+        if "frame_scan" in (cand.get("sources") or []):
+            # Drop the overhang codons in front of the protein, so it compares as itself, and give
+            # it the Met the vector's ATG will supply: a gBlock for a protein that begins with Met
+            # is "the same protein", not "one residue shorter".
+            off = trim_to_reference(cand_prot, ref_prot)
+            if off is not None:
+                cand_prot, cand_nt = cand_prot[off:], cand_nt[3 * off:]
+                if ref_prot[:1] == "M" and cand_prot[:1] != "M":
+                    cand_prot, cand_nt = "M" + cand_prot, "ATG" + cand_nt
         if ignore_tags:
             cand_prot = strip_tags(cand_prot) or cand_prot
             cand_nt = ""

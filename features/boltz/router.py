@@ -69,21 +69,12 @@ register_seed(_add_results_location_column)
 router = APIRouter(prefix="/api", tags=["boltz"])
 
 AA_LETTERS = set("ACDEFGHIKLMNPQRSTVWY")
-START_CODONS = ("ATG", "GTG", "TTG")
-CODON_TO_AA = {
-    'TTT': 'F', 'TTC': 'F', 'TTA': 'L', 'TTG': 'L', 'CTT': 'L', 'CTC': 'L',
-    'CTA': 'L', 'CTG': 'L', 'ATT': 'I', 'ATC': 'I', 'ATA': 'I', 'ATG': 'M',
-    'GTT': 'V', 'GTC': 'V', 'GTA': 'V', 'GTG': 'V', 'TCT': 'S', 'TCC': 'S',
-    'TCA': 'S', 'TCG': 'S', 'CCT': 'P', 'CCC': 'P', 'CCA': 'P', 'CCG': 'P',
-    'ACT': 'T', 'ACC': 'T', 'ACA': 'T', 'ACG': 'T', 'GCT': 'A', 'GCC': 'A',
-    'GCA': 'A', 'GCG': 'A', 'TAT': 'Y', 'TAC': 'Y', 'TAA': '*', 'TAG': '*',
-    'CAT': 'H', 'CAC': 'H', 'CAA': 'Q', 'CAG': 'Q', 'AAT': 'N', 'AAC': 'N',
-    'AAA': 'K', 'AAG': 'K', 'GAT': 'D', 'GAC': 'D', 'GAA': 'E', 'GAG': 'E',
-    'TGT': 'C', 'TGC': 'C', 'TGA': '*', 'TGG': 'W', 'CGT': 'R', 'CGC': 'R',
-    'CGA': 'R', 'CGG': 'R', 'AGT': 'S', 'AGC': 'S', 'AGA': 'R', 'AGG': 'R',
-    'GGT': 'G', 'GGC': 'G', 'GGA': 'G', 'GGG': 'G',
-}
-JOB_STATUSES = ("pending", "waking", "dispatched", "running", "done", "error", "cancelled")
+# Codon table, start codons and DNA cleaning are shared with the protein feature.
+from features.protein.dna_utils import CODON_TO_AA, START_CODONS, clean_dna as _clean_dna
+
+JOB_STATUSES = ("pending", "waking", "waiting-gpu", "running", "done", "error", "cancelled")
+# Statuses a job passes through while it is queued or running. Only these can be cancelled.
+ACTIVE_STATUSES = ("pending", "waking", "waiting-gpu", "running")
 
 
 # ── Config (read live, like core/llm.py) ─────────────────────────────────────
@@ -589,6 +580,68 @@ def _run_job(job_id):
             fh.close()
 
 
+def _is_cancelled(job_id):
+    row = _get_job_row(job_id)
+    return bool(row) and row["status"] == "cancelled"
+
+
+def _kill_remote(job_id):
+    """Stop this job's `boltz predict` on the workstation. Never raises: the
+    job is already marked, this only frees the GPU."""
+    try:
+        cfg = _runner_config()
+        remote = "%s/%s" % (cfg["workdir"].rstrip("/"), job_id)
+        # [b] keeps the pattern from matching the shell that runs it
+        res = _ssh_run(cfg, "pkill -f '[b]oltz predict.* --out_dir %s/output'" % remote, timeout=30)
+        _log_event(job_id, "Asked the workstation to stop this job (pkill exit %s)." % res.returncode)
+    except Exception as e:
+        _log_event(job_id, "Could not stop it on the workstation: %s" % e, "warning")
+
+
+def _ssh_run_predict(job_id, cfg, cmd):
+    """The long `boltz predict` call. On a timeout subprocess.run kills only
+    the local ssh client, so the remote process would keep the GPU after the
+    lock is released; stop it explicitly."""
+    try:
+        return _ssh_run(cfg, cmd, timeout=cfg["job_timeout"])
+    except subprocess.TimeoutExpired:
+        _kill_remote(job_id)
+        raise
+
+
+def _reconcile_stale_jobs(conn):
+    """At start-up, mark jobs that a restart left in waking / waiting-gpu /
+    running as errors. Only when nobody holds the GPU lock: then no job is
+    running in any worker, so those rows are leftovers. (A restart of ONE
+    worker while another has jobs queued but not yet running could mark
+    those as errors too; a container restart, the usual case, cannot.)
+    Takes the connection register_seed passes in: the start-up transaction is
+    still open, so get_db() would block."""
+    try:
+        fh = open(GPU_LOCK_PATH, "a")
+    except OSError:
+        return
+    try:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return
+        ids = [r[0] for r in conn.execute(
+            "SELECT id FROM boltz_jobs WHERE status IN ('waking','waiting-gpu','running')").fetchall()]
+        for jid in ids:
+            conn.execute("UPDATE boltz_jobs SET status='error', error=?, updated=? WHERE id=?",
+                         ("Interrupted by a restart", _now(), jid))
+            conn.execute("INSERT INTO boltz_job_events (job_id, ts, level, message) VALUES (?,?,?,?)",
+                         (jid, _now(), "warning", "Interrupted by a restart; marked as an error."))
+    except Exception:
+        pass        # a seed that raises would stop every worker from starting
+    finally:
+        fh.close()
+
+
+register_seed(_reconcile_stale_jobs)
+
+
 def _run_job_inner(job_id):
     """Full pipeline: wake -> transfer -> predict -> retrieve -> publish.
     Runs in a daemon thread after _begin_run() claimed the job."""
@@ -618,8 +671,12 @@ def _run_job_inner(job_id):
             time.sleep(5)
 
         # The LLM and Boltz cannot share the GPU. Wait for it, never kill it.
+        if _is_cancelled(job_id):
+            return
         _set_status(job_id, "waiting-gpu")
         _wait_for_gpu(job_id, cfg)
+        if _is_cancelled(job_id):
+            return
 
         remote = "%s/%s" % (cfg["workdir"].rstrip("/"), job_id)
         res = _ssh_run(cfg, "mkdir -p %s" % remote)
@@ -633,6 +690,8 @@ def _run_job_inner(job_id):
         _log_event(job_id, "Copying input to 3090...")
         _scp_to(cfg, staging / "input.yaml", remote + "/input.yaml")
 
+        if _is_cancelled(job_id):
+            return
         _set_status(job_id, "running")
         _log_event(job_id, "Running Boltz prediction...")
         try:
@@ -647,10 +706,9 @@ def _run_job_inner(job_id):
         # Setting it empty does NOT unset it, so -u is required.
         unset = "".join(" -u %s" % v for v in cfg["env_unset"].split(",") if v.strip())
         extra = (" " + cfg["extra_args"]) if cfg["extra_args"] else ""
-        res = _ssh_run(cfg, "cd %s && env%s %s predict input.yaml --out_dir %s/output "
+        res = _ssh_run_predict(job_id, cfg, "cd %s && env%s %s predict input.yaml --out_dir %s/output "
                             "--accelerator gpu --devices 1%s%s"
-                            % (remote, unset, cfg["remote_bin"], remote, msa_flag, extra),
-                       timeout=cfg["job_timeout"])
+                            % (remote, unset, cfg["remote_bin"], remote, msa_flag, extra))
         if res.returncode != 0:
             raise RuntimeError("Boltz failed:\n" + res.stderr[-2000:])
 
@@ -703,14 +761,14 @@ def _run_job_inner(job_id):
             conn.commit()
         _log_event(job_id, "Done. Results published (%s)." % location)
     except Exception as e:
+        if _is_cancelled(job_id):
+            return                  # the person stopped it; do not turn that into an error
         _set_status(job_id, "error", str(e)[:2000])
         _log_event(job_id, "FAILED: %s" % e, "error")
 
 
 # ── Sequence handling (unchanged from the queue-only version) ────────────────
 
-def _clean_dna(seq):
-    return "".join(ch for ch in (seq or "").upper() if ch.isalpha()).replace("U", "T")
 
 
 def _translate_dna(dna, start=None, end=None):
@@ -741,7 +799,12 @@ def _translate_dna(dna, start=None, end=None):
         i += 3
     if not aa:
         raise ValueError("Start codon is immediately followed by a stop codon")
-    return "".join(aa), {"start_codon": region[pos:pos + 3], "start_pos": start_idx + pos + 1}
+    meta = {"start_codon": region[pos:pos + 3], "start_pos": start_idx + pos + 1, "start_offset": pos}
+    if pos > 0:
+        meta["warnings"] = ["Translation starts at the first start codon, %d base%s into the region (frame %d), not at "
+                            "its first base. If the region begins inside the gene, give it from its first base."
+                            % (pos, "" if pos == 1 else "s", (pos % 3) + 1)]
+    return "".join(aa), meta
 
 
 def _validate_protein(seq):
@@ -781,6 +844,10 @@ def _make_yaml_chains(chains, settings):
     recycle = _int_param(settings.get("recycle"), 3, 0, 10)
     samples = _int_param(settings.get("diffusion_samples"), 1, 1, 20)
     seed = _int_param(settings.get("seed"), 42, 0, 999999)
+    # Boltz 2: `msa: empty` means single-sequence. There is no
+    # "single_sequence" value, and the old code emitted one — Boltz then
+    # processed the input and exited 0 without predicting anything.
+    # For a real MSA the key is omitted and --use_msa_server is passed.
     use_msa = bool(settings.get("use_msa", True))
     lines = ["version: 1", "sequences:"]
     n = 0
@@ -818,18 +885,11 @@ def _make_yaml_chains(chains, settings):
 
 
 def _make_yaml(name, sequence, settings):
-    recycle = _int_param(settings.get("recycle"), 3, 0, 10)
-    samples = _int_param(settings.get("diffusion_samples"), 1, 1, 20)
-    seed = _int_param(settings.get("seed"), 42, 0, 999999)
-    # Boltz 2: `msa: empty` means single-sequence. There is no
-    # "single_sequence" value, and the old code emitted one — Boltz then
-    # processed the input and exited 0 without predicting anything.
-    # For a real MSA the key is omitted and --use_msa_server is passed.
-    use_msa = bool(settings.get("use_msa", True))
     # `copies` drives homo-oligomer runs: a dimer is literally the same
     # sequence written twice under two chain ids. Boltz has no "count"
     # key, so the block is repeated. copies=1 reproduces the old output
-    # byte-for-byte, so existing jobs are unaffected.
+    # byte-for-byte, so existing jobs are unaffected. Everything else in
+    # `settings` is read by _make_yaml_chains.
     copies = _int_param(settings.get("copies"), 1, 1, MAX_COPIES)
     return _make_yaml_chains([{"sequence": sequence, "copies": copies}], settings)
 
@@ -838,7 +898,7 @@ def _protein_from_saved(protein_id):
     """Resolve a saved protein to (protein sequence, dna sequence, source_ref).
     Reuses the protein feature's DNA lookup; raises HTTPException on failure."""
     try:
-        from features.protein.router import _get_dna_component, _translate_from_start
+        from features.protein.router import _translation_for_row
     except Exception as e:
         raise HTTPException(503, "Protein lookup unavailable: %s" % e)
     with get_db() as conn:
@@ -848,15 +908,13 @@ def _protein_from_saved(protein_id):
     row = dict(row)
     if not row.get("dna_kind") or not row.get("dna_id"):
         raise HTTPException(400, "That protein has no DNA component linked")
-    comp = _get_dna_component(row["dna_kind"], row["dna_id"])
-    if not comp["found"]:
+    # Translate exactly as the library does: its saved span (exact or searched), the strand,
+    # and a CDS across the origin. This used to re-translate here, searching for the first
+    # ATG/GTG/TTG and ignoring the saved span, so a protein saved without its Met was folded
+    # from the wrong frame (a short Arg/Pro-rich peptide instead of the protein).
+    comp, tr = _translation_for_row(row)
+    if not comp or not comp.get("found"):
         raise HTTPException(404, "DNA component not found")
-    if row.get("coding_start") or row.get("coding_end"):
-        tr = _translate_from_start(comp["sequence"], row.get("coding_start"), row.get("coding_end"))
-    elif comp.get("cds_sequence"):
-        tr = _translate_from_start(comp["cds_sequence"])
-    else:
-        tr = _translate_from_start(comp["sequence"])
     if not tr.get("ok"):
         raise HTTPException(400, "; ".join(tr.get("warnings") or ["Could not translate"]))
     return tr["protein"], comp["sequence"], (row.get("name") or ("protein %s" % protein_id))
@@ -1077,8 +1135,8 @@ def rerun_job(job_id: int):
     row = _get_job_row(job_id)
     if not row:
         raise HTTPException(404, "Boltz job not found")
-    if row["status"] not in ("pending", "error"):
-        raise HTTPException(409, "Only pending or errored jobs can be re-run")
+    if row["status"] not in ("pending", "error", "cancelled"):
+        raise HTTPException(409, "Only pending, errored or cancelled jobs can be re-run")
     if not _runner_configured():
         raise HTTPException(400, "Boltz runner is not configured (set BOLTZ_PC_MAC, "
                                  "BOLTZ_PC_IP and BOLTZ_PC_USER)")
@@ -1109,8 +1167,28 @@ def update_job_status(job_id: int, body: StatusBody):
     return row
 
 
+@router.post("/boltz/jobs/{job_id}/cancel")
+def cancel_job(job_id: int):
+    """Stop a queued or running job. A queued job simply never starts; a
+    running one also has its `boltz predict` stopped on the workstation."""
+    row = _get_job_row(job_id)
+    if not row:
+        raise HTTPException(404, "Boltz job not found")
+    if row["status"] not in ACTIVE_STATUSES:
+        raise HTTPException(409, "Only a queued or running job can be cancelled (this one is %s)" % row["status"])
+    was_running = row["status"] == "running"
+    _set_status(job_id, "cancelled")
+    _log_event(job_id, "Cancelled by hand.")
+    if was_running and _runner_configured():
+        _kill_remote(job_id)
+    return _get_job_row(job_id)
+
+
 @router.delete("/boltz/jobs/{job_id}")
 def delete_job(job_id: int):
+    row = _get_job_row(job_id)
+    if row and row["status"] in ACTIVE_STATUSES and _runner_configured():
+        raise HTTPException(409, "This job is %s. Cancel it first." % row["status"])
     with get_db() as conn:
         conn.execute("DELETE FROM boltz_jobs WHERE id=?", (job_id,))
         conn.execute("DELETE FROM boltz_job_events WHERE job_id=?", (job_id,))

@@ -10,6 +10,92 @@ const _views = {};        // name -> async function(el)
 const _viewMeta = {};     // name -> { wide?: bool, ... }
 const _navItems = [];     // {name, label, icon, section, countId}
 
+// A Boltz job's status as a chip colour class, shared by the Boltz page and the
+// protein page: ok (done), bad (error), run (queued or running), '' (anything else).
+function jobStatusClass(status) {
+  if (status === 'done') return 'ok';
+  if (status === 'error') return 'bad';
+  if (status === 'running' || status === 'waiting-gpu' || status === 'waking') return 'run';
+  return '';
+}
+
+// api() throws the raw response text. For a FastAPI error that is JSON such as
+// {"detail":"..."} or {"detail":{code, message, ...}}. apiErr(e) unwraps it: it always
+// returns an object with .message, plus .code, .existing_id ... when the server sent them.
+function apiErr(e) {
+  var raw = (e && e.message) || String(e), d = raw;
+  try { var j = JSON.parse(raw); d = (j && j.detail !== undefined) ? j.detail : j; } catch (x) {}
+  if (d && typeof d === 'object' && !Array.isArray(d)) return d.message ? d : { message: JSON.stringify(d) };
+  if (Array.isArray(d)) d = d.map(function(x) { return (x && x.msg) || JSON.stringify(x); }).join('; ');
+  return { message: String(d) };
+}
+
+/* ── In-page dialogs, in place of the browser's confirm() and prompt() ──────
+   uiConfirm(text, okLabel)             -> Promise<boolean>
+   uiAsk(label, defaultValue, okLabel)  -> Promise<string | null>   (null = cancelled)
+   Enter accepts, Escape or a click outside cancels. */
+function _uiCss() {
+  if (document.getElementById('ui-modal-css')) return;
+  var s = document.createElement('style');
+  s.id = 'ui-modal-css';
+  s.textContent =
+    '.ui-modal-bg{position:fixed;inset:0;background:rgba(40,34,28,.45);z-index:9500;display:flex;align-items:center;justify-content:center}' +
+    '.ui-modal{background:#fffdf9;border:1px solid #d5cec0;border-radius:10px;box-shadow:0 18px 60px rgba(0,0,0,.35);width:min(460px,94vw);max-height:90vh;overflow:auto;padding:1rem 1.1rem}' +
+    '.ui-modal-t{white-space:pre-line;line-height:1.45;color:#4a3f35;font-size:.9rem}' +
+    '.ui-modal-l{display:block;font-size:.72rem;letter-spacing:.08em;text-transform:uppercase;color:#8a7f72;margin-bottom:.35rem}' +
+    '.ui-modal-in{width:100%;box-sizing:border-box;border:1px solid #d5cec0;border-radius:4px;padding:.45rem .55rem;font:inherit}' +
+    '.ui-modal-f{display:flex;justify-content:flex-end;gap:.5rem;margin-top:.9rem}';
+  document.head.appendChild(s);
+}
+
+function _uiOpen(inner, done) {
+  _uiCss();
+  var bg = document.createElement('div');
+  bg.className = 'ui-modal-bg';
+  bg.innerHTML = '<div class="ui-modal" role="dialog" aria-modal="true">' + inner + '</div>';
+  document.body.appendChild(bg);
+  function finish(v) { document.removeEventListener('keydown', onKey, true); bg.remove(); done(v); }
+  function onKey(e) {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(null); }
+    else if (e.key === 'Enter' && e.target.tagName !== 'TEXTAREA') {
+      e.preventDefault(); e.stopPropagation();
+      var ok = bg.querySelector('[data-ui="ok"]'); if (ok) ok.click();
+    }
+  }
+  document.addEventListener('keydown', onKey, true);
+  bg.addEventListener('click', function(e) {
+    var b = e.target.closest('[data-ui]');
+    if (b) {
+      var field = bg.querySelector('.ui-modal-in');
+      finish(b.getAttribute('data-ui') === 'ok' ? (field ? field.value : true) : null);
+      return;
+    }
+    if (e.target === bg) finish(null);
+  });
+  var first = bg.querySelector('.ui-modal-in') || bg.querySelector('[data-ui="ok"]');
+  if (first) { first.focus(); if (first.select) first.select(); }
+  return bg;
+}
+
+function uiConfirm(text, okLabel) {
+  return new Promise(function(resolve) {
+    _uiOpen('<div class="ui-modal-t">' + esc(String(text)) + '</div>' +
+            '<div class="ui-modal-f"><button type="button" class="btn" data-ui="no">Cancel</button>' +
+            '<button type="button" class="btn primary" data-ui="ok">' + esc(okLabel || 'OK') + '</button></div>',
+            function(v) { resolve(v === true); });
+  });
+}
+
+function uiAsk(label, defaultValue, okLabel) {
+  return new Promise(function(resolve) {
+    _uiOpen('<label class="ui-modal-l">' + esc(String(label)) + '</label>' +
+            '<input class="ui-modal-in" type="text" value="' + esc(defaultValue == null ? '' : String(defaultValue)) + '">' +
+            '<div class="ui-modal-f"><button type="button" class="btn" data-ui="no">Cancel</button>' +
+            '<button type="button" class="btn primary" data-ui="ok">' + esc(okLabel || 'OK') + '</button></div>',
+            function(v) { resolve(v === null ? null : String(v)); });
+  });
+}
+
 function registerView(name, renderFn, opts) {
   _views[name] = renderFn;
   if (opts) _viewMeta[name] = opts;

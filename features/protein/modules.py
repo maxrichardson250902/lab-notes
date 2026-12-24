@@ -26,7 +26,7 @@ recognised everywhere.
 """
 
 import re
-from core.database import register_table, get_db, ensure_column
+from core.database import register_table, ensure_column
 
 register_table("protein_modules", """CREATE TABLE IF NOT EXISTS protein_modules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -414,7 +414,7 @@ def core_of(protein, modules, min_core=20):
     return d["core"] or protein
 
 
-def suggest_name(record, cds_name, architecture_core_len=None):
+def suggest_name(record, cds_name):
     """A human name for a CDS, preferring the record's own 'use' note.
 
     Lab identifiers (pMR311, gMR24) are what the record is called; the

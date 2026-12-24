@@ -2207,3 +2207,290 @@ Renamed to `_prColsSaved`. Lesson: a top-level `var` in a feature file is a
 global; keep names in a feature's own prefix (`_pr`, `_pv`, ...). Quick recovery
 in an affected browser: `localStorage.removeItem('pr-cols'); location.reload()`.
 <!-- END (sc-fix) -->
+
+<!-- BEGIN (phase1-fixes) -->
+## Phase 1 of the cleanup plan: T03, T01, T02, T04, T05
+
+**T03 Boltz page click handler (boltz.js).** `renderBoltz` added a click listener to
+the long-lived `#content` element on every render and never removed it, so one click
+ran the action once per render (measured: 32 log requests, 33 confirm dialogs after a
+few renders). The handler is now `_bzOnClick`, bound to the `.bz-page` root the render
+just made; the old root is discarded with the old HTML.
+
+**T01 Cancel (boltz/router.py).** New `POST /api/boltz/jobs/{id}/cancel` for a job in
+pending / waking / waiting-gpu / running (409 otherwise). A queued job simply never
+starts (`_take_gpu_slot` stops waiting when the status is no longer an active one);
+a running job also has `boltz predict` stopped over ssh (`_kill_remote`, pattern
+`[b]oltz predict.* --out_dir WORKDIR/ID/output`). `_run_job_inner` checks
+`_is_cancelled` before asking for the GPU, after waiting for it, and before starting,
+and its final `except` no longer turns a cancel into an error.
+`delete_job` refuses (409) an active job when the runner is configured; with no runner
+configured, pending rows are deletable because nothing will ever run them.
+`JOB_STATUSES` now lists `waiting-gpu` (so it can be set by hand) and drops
+`dispatched`, which nothing set. There is no UI for cancel yet (that is T15).
+
+**T02 Recovery (boltz/router.py).** `_reconcile_stale_jobs(conn)` is a `register_seed`
+callback: at start-up, if it can take the GPU lock (no job running anywhere), rows in
+waking / waiting-gpu / running become `error` ("Interrupted by a restart") with a log
+event. pending and done rows are untouched. It uses the connection the seed passes in
+(the start-up transaction is open) and never raises. Limit: restarting ONE worker while
+another has jobs queued but not yet running could mark those queued jobs as errors; a
+container restart cannot. `_ssh_run_predict` kills the remote process when the long ssh
+call times out (subprocess.run only kills the local ssh client).
+
+**T04 Attach (protein.js).** `_prJobAttach` was a second copy of `_prJobAttachUI`: it
+redrew the picker and never sent anything, so both Attach buttons did nothing (measured:
+0 structures added). It now POSTs `/api/boltz/jobs/{id}/attach` and reloads.
+
+**T05 Delete protein (protein/router.py).** Deleting a protein also deletes its
+`protein_links` and `protein_structures` rows, the structure files, and its thumbnail,
+and sets `boltz_jobs.protein_id` to NULL (the jobs are kept as results). Files are
+removed after the rows are committed.
+
+**Tests (inside the container).** `scripts/boltz_queue_test.py` (extended: cancel,
+delete, timeout, restart recovery), new `scripts/protein_delete_test.py`,
+`scripts/protein_dupes_test.py`. All print `FAILED: none`. The browser checks for T03 and
+T04 were run in headless Chromium against a scratch database: not on a real workstation
+or a real Boltz run.
+<!-- END (phase1-fixes) -->
+
+<!-- BEGIN (phase2-cleanup) -->
+## Phase 2 of the cleanup plan: T07, T08, T09, T11 (dead code and duplicates)
+
+No behaviour change except where noted. Checked by the same browser and Python tests as
+phase 1, by pyflakes (clean for `features/protein` and `features/boltz`), and by comparing
+the output of the moved helpers and the Boltz YAML before and after (identical).
+
+**T07 dead code (protein.js, boltz.js).** `_prBoltzCds` was only ever assigned `null`, so
+the whole "CDS in the dock" path could never run. Removed: the variable and every branch
+that tested it (in `_prAnyOpen`, `_prRenderDock`, `_prDockClick`, `_prBoltzSubmit`,
+`_prPanelAction`), `_prCdsTarget`, `_prRenderCdsDock`, `_prAnalyzePanel`,
+`_prStructuresPanel` (a copy of `_prStructuresInline` that nothing called), the
+`isCds` branches in `_prBoltzPanel`, the `cds-map-whole` and `cds-dock-close` handler
+branches, the unused CSS rule `.pr-scan-go`, and `window._boltzSubmitFromCloning`.
+
+**T08 duplicates (protein.js).** `_prFoldMany(jobs, msa)` is the one fold loop used by
+`_prFoldAll` and `_prFoldAllWT`; `_prRelLabel(node)` is the one place that builds
+"homolog 62%" / "mutant" / "derived" (was in `_prCtRow`, `_prRelChip`, `_prChildrenHTML`).
+
+**T09 shared helpers.** `jobStatusClass(status)` in `core.js` replaces `_bzChip` (boltz.js)
+and the body of `_prJobChip` (protein.js). One fix on the way: the protein page did not
+treat `waking` as running, so a job in that state had no colour there. `_bzFillBox` in
+boltz.js is the shared loading / empty / error handling for the log and results panels.
+
+**T11 Python.** New `features/protein/dna_utils.py` holds `CODON_TO_AA`, `START_CODONS`,
+`COMPLEMENT`, `clean_dna` and `revcomp_dna`. They were defined separately in the protein
+router and (the first three, and `clean_dna`) in the Boltz router, identically; both now
+import them (the protein router keeps the old private names `_clean_dna` and
+`_revcomp_dna`). Removed the unused `cds_scan.revcomp`, the dead locals in
+`boltz/router.py` `_make_yaml` (it now only computes `copies` and calls
+`_make_yaml_chains`; the MSA comment moved there), the unused `get_db` imports in
+`gb_history.py` and `modules.py`, the unused locals `indel_notes`, `src_row` and `e`, and
+the unused parameter `architecture_core_len` of `modules.suggest_name` (no caller passed it).
+
+**Deliberately NOT done.** `POST /protein/calculate`, `/protein/calculations`,
+`/protein/batch-add` and `/protein/decompose` have no front-end caller but are waiting for
+a decision (they may be used from outside). `_trim_initiator_met` looks unused but is
+called by the external `trim-met.py` tool. Both translators and their start-codon rule are
+unchanged (T06 needs a decision).
+<!-- END (phase2-cleanup) -->
+
+<!-- BEGIN (phase3-ui) -->
+## Phase 3 of the cleanup plan: T12, T13, T15 (error text, dialogs, Boltz page)
+
+**T12 one error helper.** `apiErr(e)` in `core.js` unwraps the raw response text that
+`api()` throws (`{"detail":"..."}` or `{"detail":{code, message, ...}}`) and always
+returns an object with `.message`. All 28 + 5 `protein.js`, 4 `fold_launcher.js` and 2
+`boltz.js` toasts that printed `e.message` now use it; `_prErrInfo` was renamed to it.
+Left as they were: three `e.message` uses that are real Error objects (clipboard) or a
+substring test (`'already covers'`).
+
+**T13 in-page dialogs.** `uiConfirm(text, okLabel)` and `uiAsk(label, default, okLabel)`
+in `core.js` replace `confirm()` (12) and `prompt()` (4) in `protein.js` and `boltz.js`.
+Enter accepts, Escape or a click outside cancels; styles are injected once (`ui-modal-*`)
+so they work on any page. The wording of three prompts was adjusted because "OK / Cancel"
+no longer applies (Add as derived, Delete now says what goes with the protein).
+Not done: D8, making `_prAddDialog`, `_prBulkAddDialog` and `_prFindDuplicates` share one
+modal builder; they keep their own markup.
+
+**T15 Boltz page (boltz.js).**
+- The jobs table re-reads every 10 s while any job is queued or running (a `pending` job
+  counts only when a runner is configured), and stops when the page is left. Only the
+  `#bz-jobs` block is redrawn, so a half-built job in the builder is not wiped.
+- Every status has a pill (`wait`, `run`, `ok`, `bad`, `off`); `waiting-gpu` reads "queued".
+  The error text shows on the row (its last line, full text in the tooltip); active jobs
+  show how long they have waited, done jobs how long they took.
+- **Cancel** on active jobs (confirm first, then `POST /boltz/jobs/{id}/cancel`), the
+  delete button only on the rest, **Clear finished (N)** above the table (confirm lists
+  done / failed / cancelled; active jobs and result files are untouched). Re-run is shown
+  for pending, failed and cancelled jobs, and only when a runner is configured.
+- The submit button's hint says why it is disabled (a MutationObserver on the button).
+- Server: `POST /boltz/jobs/{id}/rerun` now also accepts a `cancelled` job.
+
+**Not done in this phase.** T14 (labels and button classes) needs a decision; T16 (inline
+styles) is low priority and visual. Checked in headless Chromium against a scratch database
+with a runner configured but unreachable (cancel on a running job logs that the workstation
+could not be reached); not against a real workstation.
+<!-- END (phase3-ui) -->
+
+<!-- BEGIN (phase4-modal-classes) -->
+## Phase 4 of the cleanup plan: shared modal shell (D8) and spacing classes (T16)
+
+No visible change. Checked by comparing the position and size of every element in nine
+states (library, duplicates dialog, detail page, Boltz dock, variants, CDS scan, modules,
+Add dialog, bulk dialog) before and after: identical in all nine; and by the earlier
+browser and Python suites.
+
+**D8 `_prModal(html, done, onKey)` (protein.js).** The backdrop, Escape-to-cancel and
+`finish(v)` shell that `_prAddDialog`, `_prBulkAddDialog` and `_prFindDuplicates` each wrote
+out by hand. Each dialog keeps its own markup and click handling; `onKey` is for any other
+key (the Add dialog uses it for Enter). `uiConfirm` / `uiAsk` in `core.js` are separate and
+are for yes/no and one-line questions.
+
+**T16 inline styles.** The survey counted 54 inline `style=` attributes in `protein.js`, but
+most are dynamic (colours and sizes computed in JS) or one-offs. Only four static ones
+repeat, 18 uses in all: `margin-top:.4rem` (x5), `.5rem` (x3), `.6rem` (x5) and
+`margin:-.3rem 0 .5rem` (x5). They are now the classes `pr-mt4`, `pr-mt5`, `pr-mt6` and
+`pr-hint-up` in `_prStyles`, with `!important` so they keep the precedence an inline style
+had. Everything else was left inline on purpose.
+
+**Still open.** T06 (translator start-codon rule), T14 (labels and button classes) and the
+calculator, `batch-add` and `decompose` endpoints wait for a decision; T10 only if a
+"database is locked" error ever appears; T17 (splitting `protein/router.py`) is for last.
+<!-- END (phase4-modal-classes) -->
+
+<!-- BEGIN (phase5-translation-rules) -->
+## Phase 5: where a translation starts (T06), decided by Max
+
+**The rules (from how the lab assembles things).**
+- A **plasmid** is expected to carry its start codon, so a region given on a plasmid is
+  searched for the first ATG/GTG/TTG and checked; the result now also says when that start
+  was not the region's first base ("... N bases into the region (frame k) ...").
+- A **gBlock** has no start codon of its own (the BsaI overhang it is assembled into supplies
+  it), so a region given on a gBlock is translated from its first base: no search, no
+  start-codon complaint. Only `dna_kind == "gblock"` gets this; kit parts, parts and other
+  kinds are unchanged (extend `_translation_for_row` and `translate_dna_component` if they
+  should behave the same).
+- Pieces between or split by fusion modules are saved by Add to library with `span_exact=1`
+  already: codon 1 is the first base.
+
+**Bugs fixed on the way.**
+1. **Boltz folded the wrong frame for a saved protein.** `_protein_from_saved` (boltz/router.py)
+   re-translated the DNA itself, searching for the first ATG/GTG/TTG and ignoring the saved
+   span, the strand and a CDS across the origin. A protein saved without its Met
+   (`AALDAAL...`) was folded as `LMPPCLRMSMQ...`, the +1 frame from a TTG. It now uses
+   `_translation_for_row`, the same translation the library shows. Reproduced and fixed with
+   the real DNA.
+2. **`GET /protein/dna/{kind}/{id}/translate` crashed for any forward-strand region**
+   (`cstart` / `cend` were only assigned in the minus-strand branch: UnboundLocalError). This
+   is the route the fold launcher uses when you pick a DNA region, so that pick failed with
+   "Translate failed". Fixed.
+3. `_translate_from_start(exact=True)` no longer warns "Non-canonical start codon GCG" for
+   codon 1 (it is not meant to be a start codon in exact mode), so Met-less proteins and
+   gBlock regions stop showing that warning in their notes.
+
+`_translate_dna` (the Paste tab) still searches, and now returns `meta.start_offset` and a
+warning when the start was not at the first base.
+
+**Jobs already folded from the wrong frame.** Boltz jobs made before this fix from the
+protein page's Boltz tab used the wrong sequence for any protein whose saved span begins
+after its Met. They can be found by comparing each job's sequence with the library's; a
+re-run uses the stored (wrong) job sequence, so delete and resubmit instead. Models they
+attached to a protein are in `protein_structures` with the job number in their name.
+
+**Test.** `scripts/translate_rules_test.py` (temporary database). Not changed: the
+calculator endpoints (kept, to be revisited when the router is split) and T17.
+<!-- END (phase5-translation-rules) -->
+
+<!-- BEGIN (phase6-gblock-search) -->
+## Phase 6: search gBlocks that have no start codon (relatives of a plasmid's protein)
+
+**Why.** A gBlock has no start codon of its own (the BsaI overhang it is assembled into
+supplies it), but the CDS search began at ATG/GTG/TTG. Measured with a 150-residue protein:
+`find-variants` did not find the matching gBlock at all, and a scan of the gBlock found only an
+80-residue fragment, starting at the first in-frame internal start codon.
+
+**What changed (protein/cds_scan.py, protein/router.py).**
+- `cds_scan.frame_segments(seq, min_aa)`: stop-free stretches of a LINEAR record in all six
+  frames, no start codon needed. `collect_cds(..., frame_scan=True)` adds them (source
+  `frame_scan`), drops segments that mostly lie across a longer one (the same DNA in another
+  frame), and replaces start-codon hits that lie inside a segment. Segments overlapping an
+  annotated CDS are skipped.
+- `cds_scan.trim_to_reference(prot, ref)`: how many overhang residues sit in front of the
+  protein in a segment (exact, or best fit with at most 10% different, offset up to 15).
+- `FRAME_SCAN_KINDS = {"gblock"}` in the router: the kinds read this way. Add "part" /
+  "kitpart" there if they are assembly pieces that behave the same.
+- `POST /protein/proteins/{id}/find-variants` ("Find more records"): gBlocks are read with
+  `frame_scan`; the segment is trimmed to where the protein begins (`_trim_to_protein`) so
+  `_locate_piece` sees it at position 1. Found: exact gBlocks, tagged gBlocks (the tag is
+  recognised), point-mutant gBlocks, gBlocks given in reverse, and other plasmids including
+  point mutants. Unrelated records and random DNA are not matched.
+- `POST /protein/cds-scan`: gBlocks are read stop to stop only as SEARCH TARGETS (kind in
+  `targets` and not in `sources`), never as a source of new proteins (that would offer the
+  overhang's first codons as part of a protein). In `match_cds` a gBlock candidate is trimmed
+  to the reference and given the Met the vector's ATG will supply, so it reads as the same
+  protein rather than "one residue shorter".
+
+**What it does not do (yet).** It finds and links the relatives of a protein you already have.
+It does not yet: search again from the gBlock's own sequence to reveal more plasmids (a second
+hop); make a found WT gBlock the PARENT of a plasmid's mutant protein (today a found record
+can be linked as a row, or given its own card UNDER the current protein); or choose the
+gBlock's sequence over the plasmid's when adding to the tree. Those rules are waiting for Max.
+
+**Test.** `scripts/relatives_search_test.py` (temporary database): pieces, find, link, scan.
+Browser check (headless Chromium): Find more records lists the gBlocks and the other plasmid,
+Link all links the exact copies, a mutant plasmid can be given its own card under the WT.
+<!-- END (phase6-gblock-search) -->
+
+<!-- BEGIN (phase7-related-parts) -->
+## Phase 7: related parts (families), BsaI-bounded gBlock reading, WT from the earliest record
+
+Rules set by Max: gBlocks are searched without a start codon and read between their BsaI sites;
+tags are ignored when matching (they show on the records); the WT of a family is the part from
+the EARLIEST record, and a gBlock always counts as earlier than a plasmid (then created, then id);
+a part that is in 4 or more plasmids and in NO gBlock is backbone and hidden, but a part a gBlock
+carries is kept however many plasmids it is in (MBP, lacZ if a gBlock has it); each non-tag part
+of a gBlock becomes its own WT (a gBlock for HIS-MBP-TEV gives MBP).
+
+**What it does.** `POST /protein/families` (read-only preview) splits every plasmid and gBlock
+into parts (the stretches no tag, protease site or linker claims), groups the same part across
+records into families, picks each WT, and reports mutants under it. The browser's "Related
+parts..." button (CDS scan view) shows it as a table to tick; nothing is saved until Add. Adding
+goes through the existing `/protein/adopt`: the WT first with every record that carries it, then
+each mutant with `parent_id` = the WT; a WT that is already saved is linked to, not duplicated
+(also when adopt reports a near-duplicate: it links to that protein instead).
+
+**Files.**
+- `protein/families.py` (new, pure logic): `rank`, `drop_shadowed`, `common_core`, `narrow`,
+  `align_mutant`, `build_families`.
+- `protein/cds_scan.py`: `bsai_region(seq)` (from just after `GGTCTC` plus one spacer base, to
+  just before the spacer in front of `GAGACC`; one site = to that end; none = whole record);
+  `frame_segments(seq, min_aa, region)` reads only that region, so vector-side junk is cut away.
+- `protein/router.py`: the endpoint; `_scan_records` now carries `created`.
+- `static/features/protein.js`: `_prFamilies`, `_prFamiliesDialog`, `_prFamiliesAdd`.
+
+**How parts are grouped.**
+1. Identical parts (start Met ignored), then parts that differ only within 10 residues of an end
+   are merged (an overhang residue, a scar, the P1' Gly after a TEV site).
+2. The protein of a merged group is the stretch ALL members share (`common_core`), so each
+   member's span is cut to exactly that (`narrow`) and the gBlock's extra Arg is not protein.
+3. Groups that are point mutants of each other (`align_mutant`: up to 8 differences, a shift of up
+   to 12 residues at the ends) form a family; the earliest group is the WT; mutants are cut to the
+   WT's window and numbered from its residue 1 (no start Met).
+4. Within one record a part that mostly lies across a longer one is dropped (`drop_shadowed`):
+   the stop-free runs in the other frames of a real gene are not genes, and would otherwise travel
+   with it as families of their own.
+5. Families with one record are left out; backbone is hidden as above.
+
+**Known differences.** Family-derived proteins are saved WITHOUT the initiator Met (their span
+starts after the ATG), like a protein located after a tag; the existing bulk add can keep a Met.
+Mutations are numbered from residue 1 of the WT core. A part in 4+ plasmids that no gBlock has
+is hidden, including a protein that really is reused in 5 plasmids; there is no "show hidden"
+toggle yet. Only BsaI (GGTCTC / GAGACC) bounds a gBlock; add other enzymes in `bsai_region`.
+
+**Tests.** `scripts/families_test.py` (temporary database): MBP kept because a gBlock carries it,
+backbone hidden, single-record parts left out, WT from the gBlock whatever the dates, point mutant
+under its WT, names from the earliest note with tags dropped, and apply through adopt. Browser
+check in headless Chromium: the dialog, tick rules, Add, and "asked again, all in library".
+Timing: 180 records, 1452 parts: 3 s.
+<!-- END (phase7-related-parts) -->
