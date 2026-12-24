@@ -70,8 +70,9 @@ var _prAnno = { lastRev: null, lastLabel: '', history: null, forKey: null };
 
 var _prCols = 6;
 try {
-  var _sc = localStorage.getItem('pr-cols');
-  if (_sc) _prCols = Math.max(1, Math.min(10, parseInt(_sc, 10) || 6));
+  // Not `_sc`: every feature is one script, so a var here is a global, and `_sc` is the keyboard-shortcut registry (window._sc).
+  var _prColsSaved = localStorage.getItem('pr-cols');
+  if (_prColsSaved) _prCols = Math.max(1, Math.min(10, parseInt(_prColsSaved, 10) || 6));
 } catch (e) {}
 
 /* ── the structure viewer: ribbon.js + ribbon-ui.js ───────────────────────

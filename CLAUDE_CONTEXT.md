@@ -2162,3 +2162,48 @@ merging has to move links, structures, Boltz jobs and children, and the map
 annotations carry the old name. Checked in headless Chromium with a seeded
 library and one real structure (1UBQ); not on a real phone, Firefox or Safari.
 <!-- END (protein-polish) -->
+
+<!-- BEGIN (boltz-queue) -->
+## Boltz: one job on the GPU at a time
+
+**What went wrong.** `_wait_for_gpu` asks "is the GPU free?" and then the job
+starts. That is check-then-act: GPU memory only fills AFTER a job has started
+loading, so N jobs submitted together all saw a free GPU and all started
+(`Fold all` / `Fold all WT` queued 13; the workstation froze). It was always
+possible (several Fold clicks in a row), the batch buttons just made it easy.
+
+**Fix (features/boltz/router.py).** `_run_job` now takes a file lock
+(`/data/boltz_gpu.lock`, override with `BOLTZ_LOCK_FILE`) before doing anything,
+then runs the old pipeline as `_run_job_inner`. A file lock on the shared volume
+holds across the 4 uvicorn workers and their threads, and the OS releases it if
+a worker dies. Waiting jobs show `waiting-gpu` with the event "Queued: another
+fold is using the GPU". A job marked error or deleted while it waits never runs.
+Order of waiting jobs is not guaranteed (flock is not FIFO).
+The existing LLM check (`_wait_for_gpu`) still runs once the job has its turn.
+
+**Limits.** Queued jobs are threads in the worker that received them: restarting
+the container drops the queue and leaves those rows stuck in `waiting-gpu` /
+`waking`; mark them error (or Re-run) afterwards. Not tested against a real
+workstation or real Boltz, only a stub pipeline (threads and processes).
+
+**Test.** `docker compose exec -T lab-notes python3 scripts/boltz_queue_test.py`
+(temporary database and lock file).
+<!-- END (boltz-queue) -->
+
+<!-- BEGIN (sc-fix) -->
+## Fix: saved "Across" setting broke every page after Protein
+
+`protein.js` had a top-level `var _sc = localStorage.getItem('pr-cols')`. All
+features are inlined into ONE script, so that `var` is a global: `window._sc`.
+`_sc` is also the keyboard-shortcut registry (shortcuts-settings in
+settings.js, `if (window._sc) return;`). Once the Across selector had been used,
+`pr-cols` was saved in the browser, `_sc` became the string "6" (truthy), the
+shortcuts module refused to install, and the next call to `_sc.label(...)` threw
+`TypeError: _sc.label is not a function`. Boot stopped there, so every view
+registered after it showed `View "x" not loaded` (20 of 28 views registered).
+It only showed in a browser that had the setting saved.
+
+Renamed to `_prColsSaved`. Lesson: a top-level `var` in a feature file is a
+global; keep names in a feature's own prefix (`_pr`, `_pv`, ...). Quick recovery
+in an affected browser: `localStorage.removeItem('pr-cols'); location.reload()`.
+<!-- END (sc-fix) -->

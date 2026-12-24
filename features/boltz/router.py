@@ -17,6 +17,7 @@ image needs no extra packages. Results are always kept in the local
 results dir as well, and mirrored to SMB when configured; the results
 endpoints serve from whichever location was published.
 """
+import fcntl
 import json
 import os
 import re
@@ -536,7 +537,59 @@ def _list_results(job_id, row):
 
 # ── Runner ────────────────────────────────────────────────────────────────────
 
+# ── One job on the GPU at a time ─────────────────────────────────────────────
+# Every job used to check "is the GPU free?" and then start. Submit several at
+# once and they all checked in the same instant, all saw a free GPU, and all
+# started: a dozen Boltz processes on one 3090 froze the workstation. The
+# check cannot be fixed by looking harder, because the GPU only fills AFTER a
+# job has started loading. So jobs take turns on a lock instead. It is a file
+# lock on the shared /data volume, so it holds across the four uvicorn workers
+# and their threads, and the OS drops it if a worker dies mid-job.
+GPU_LOCK_PATH = os.environ.get("BOLTZ_LOCK_FILE", "/data/boltz_gpu.lock")
+
+
+def _take_gpu_slot(job_id):
+    """Block until this job is next. Returns the open lock file, or None when
+    the job was cancelled (marked error, deleted) while it waited."""
+    fh = open(GPU_LOCK_PATH, "a")
+    told = False
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except OSError:
+            pass
+        row = _get_job_row(job_id)
+        if not row or row["status"] not in ("waking", "waiting-gpu", "pending"):
+            fh.close()
+            return None
+        if not told:
+            _set_status(job_id, "waiting-gpu")
+            _log_event(job_id, "Queued: another fold is using the GPU. Starting when it finishes.")
+            told = True
+        time.sleep(5)
+
+
 def _run_job(job_id):
+    """Run one job, but only when no other Boltz job holds the GPU."""
+    try:
+        fh = _take_gpu_slot(job_id)
+    except Exception as e:
+        _set_status(job_id, "error", "Could not take a place in the queue: %s" % e)
+        _log_event(job_id, "FAILED: could not take the GPU lock (%s): %s" % (GPU_LOCK_PATH, e), "error")
+        return
+    if fh is None:
+        return
+    try:
+        _run_job_inner(job_id)
+    finally:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def _run_job_inner(job_id):
     """Full pipeline: wake -> transfer -> predict -> retrieve -> publish.
     Runs in a daemon thread after _begin_run() claimed the job."""
     cfg = _runner_config()
